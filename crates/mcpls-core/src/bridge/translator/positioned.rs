@@ -482,7 +482,7 @@ pub(super) trait GotoRequest: lsp_types::Request {
 
 /// A hierarchy-walking request over an item, tied to the capability it is
 /// gated on.
-pub(super) trait ItemRequest: lsp_types::Request {
+pub(super) trait ItemRequest: SettledRequest {
     /// The capability the routed server must advertise and index for.
     const CAPABILITY: Capability;
 }
@@ -524,15 +524,43 @@ pub(super) enum Unsettled {
 pub(super) trait SettledRequest: lsp_types::Request {
     /// See [`Unsettled`].
     const UNSETTLED: Unsettled;
+
+    /// Whether `result` names nothing: `null`, or an empty list or edit.
+    fn is_empty(result: &Self::Result) -> bool;
 }
 
 impl SettledRequest for lsp_types::RenameRequest {
     const UNSETTLED: Unsettled = Unsettled::Fail;
+
+    fn is_empty(result: &Self::Result) -> bool {
+        result.as_ref().is_none_or(|edit| {
+            edit.changes
+                .as_ref()
+                .is_none_or(|changes| changes.values().all(Vec::is_empty))
+                && edit.document_changes.as_ref().is_none_or(Vec::is_empty)
+        })
+    }
 }
 
-impl SettledRequest for lsp_types::ReferencesRequest {
-    const UNSETTLED: Unsettled = Unsettled::Answer;
+macro_rules! settled_lists {
+    ($($request:ty),+ $(,)?) => {$(
+        impl SettledRequest for $request {
+            const UNSETTLED: Unsettled = Unsettled::Answer;
+
+            fn is_empty(result: &Self::Result) -> bool {
+                result.as_ref().is_none_or(Vec::is_empty)
+            }
+        }
+    )+};
 }
+
+settled_lists!(
+    lsp_types::ReferencesRequest,
+    lsp_types::CallHierarchyIncomingCallsRequest,
+    lsp_types::CallHierarchyOutgoingCallsRequest,
+    lsp_types::TypeHierarchySupertypesRequest,
+    lsp_types::TypeHierarchySubtypesRequest,
+);
 
 /// A sent positioned request's result, with the encoding context and the
 /// document it was made against.
@@ -766,9 +794,7 @@ impl Translator {
         let PositionedCall { doc, ctx, params } = self
             .position_call::<R>(file_path, position, indexing_gate, extra)
             .await?;
-        let result = self
-            .settled_request::<R>(&doc, params, R::UNSETTLED, started)
-            .await?;
+        let result = self.settled_request::<R>(&doc, params, started).await?;
         Ok(Positioned { result, ctx, doc })
     }
 
@@ -785,16 +811,20 @@ impl Translator {
     ///
     /// Returns an error if the LSP request fails. Under [`Unsettled::Fail`],
     /// returns [`Error::WorkspaceIndexing`] if the load does not finish in
-    /// time, or work is open when the second request is sent or answered.
+    /// time, work is open when the second request is sent or answered, or the
+    /// second answer is empty where the first was not.
+    ///
+    /// A second answer that is empty never replaces a non-empty first one: a
+    /// server that is still loading, or retrying after "content modified",
+    /// answers `null` for what it has just resolved.
     async fn settled_request<R>(
         &self,
         doc: &PreparedDocument,
         params: R::Params,
-        unsettled: Unsettled,
         started: Instant,
     ) -> Result<R::Result>
     where
-        R: lsp_types::Request,
+        R: SettledRequest,
         R::Params: RequestTimeout + Clone,
     {
         let client = doc.client();
@@ -816,7 +846,7 @@ impl Translator {
             .checked_add(self.indexing_ready_timeout)
             .unwrap_or(started);
         if !window.wait_idle(deadline).await {
-            return match unsettled {
+            return match R::UNSETTLED {
                 Unsettled::Fail => Err(still_indexing()),
                 Unsettled::Answer => Ok(first),
             };
@@ -825,8 +855,14 @@ impl Translator {
         // Work that begins and ends within the resend is the server's own
         // per-request progress and does not count.
         let loading = window.any_open();
-        match (budgeted::<R>(client, params).await, unsettled) {
+        match (budgeted::<R>(client, params).await, R::UNSETTLED) {
             (Ok(_), Unsettled::Fail) if loading || window.any_open() => Err(still_indexing()),
+            (Ok(second), unsettled) if R::is_empty(&second) && !R::is_empty(&first) => {
+                match unsettled {
+                    Unsettled::Fail => Err(still_indexing()),
+                    Unsettled::Answer => Ok(first),
+                }
+            }
             // ASSUMPTION: a failed resend must not add an error these tools did not have.
             (Err(error), Unsettled::Answer) => {
                 debug!(%error, "resend failed, returning the first answer");
@@ -965,8 +1001,7 @@ impl Translator {
         let lsp_item = hierarchy_item_to_lsp(item, doc.uri().clone(), &ctx).await;
         let params = R::Params::from_item(lsp_item);
         let result = if R::CAPABILITY.is_cross_file() {
-            self.settled_request::<R>(&doc, params, Unsettled::Answer, started)
-                .await?
+            self.settled_request::<R>(&doc, params, started).await?
         } else {
             budgeted::<R>(doc.client(), params).await?
         };
@@ -1177,7 +1212,8 @@ mod settled_tests {
     use crate::config::{IndexingReadyTimeoutSecs, ServerId};
     use crate::lsp::LspNotification;
     use crate::test_lsp::{
-        FakeServer, client_path, next_framed_message, write_notification, write_response,
+        FakeServer, client_path, next_framed_message, write_error_response, write_notification,
+        write_response,
     };
 
     /// What the server does around one answer.
@@ -1188,6 +1224,15 @@ mod settled_tests {
         /// Number of locations, or of text edits, answered.
         size: usize,
         delay: Duration,
+        reply: Reply,
+    }
+
+    /// The response a step sends.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Items,
+        Null,
+        ContentModified,
     }
 
     const fn quiet(size: usize) -> Step {
@@ -1196,6 +1241,7 @@ mod settled_tests {
             after: &[],
             size,
             delay: Duration::ZERO,
+            reply: Reply::Items,
         }
     }
 
@@ -1205,6 +1251,7 @@ mod settled_tests {
             after: &[("a", "end")],
             size,
             delay: Duration::ZERO,
+            reply: Reply::Items,
         }
     }
 
@@ -1214,6 +1261,7 @@ mod settled_tests {
             after: &[],
             size,
             delay: Duration::ZERO,
+            reply: Reply::Items,
         }
     }
 
@@ -1223,6 +1271,7 @@ mod settled_tests {
             after: &[],
             size,
             delay: Duration::ZERO,
+            reply: Reply::Items,
         }
     }
 
@@ -1296,12 +1345,18 @@ mod settled_tests {
                     .unwrap_or_else(|| &params["item"]["uri"]);
                 progress(&mut server, step.before).await;
                 tokio::time::sleep(step.delay).await;
-                write_response(
-                    &mut server.read_half_stdin,
-                    &message["id"],
-                    answer(&method, uri, step.size),
-                )
-                .await;
+                let writer = &mut server.read_half_stdin;
+                match step.reply {
+                    Reply::Items => {
+                        let items = answer(&method, uri, step.size);
+                        write_response(writer, &message["id"], items).await;
+                    }
+                    Reply::Null => write_response(writer, &message["id"], Value::Null).await,
+                    Reply::ContentModified => {
+                        write_error_response(writer, &message["id"], -32801, "content modified")
+                            .await;
+                    }
+                }
                 progress(&mut server, step.after).await;
             }
         });
@@ -1436,7 +1491,6 @@ mod settled_tests {
             .settled_request::<lsp_types::ReferencesRequest>(
                 &doc,
                 params,
-                Unsettled::Answer,
                 tokio::time::Instant::now(),
             )
             .await
@@ -1504,6 +1558,47 @@ mod settled_tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    }
+
+    const fn replying(reply: Reply) -> Step {
+        Step { reply, ..quiet(0) }
+    }
+
+    /// The sequence rust-analyzer sent on Windows: a full answer overlapped by
+    /// loading, then "content modified", then `null` on the client's retry.
+    #[tokio::test]
+    async fn a_null_resend_does_not_replace_the_references_already_received() {
+        let fixture = fixture(vec![
+            wrapped(2),
+            replying(Reply::ContentModified),
+            replying(Reply::Null),
+        ]);
+
+        assert_eq!(fixture.references().await.unwrap(), 2);
+        assert_eq!(fixture.requests(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_empty_resend_does_not_replace_a_non_empty_answer() {
+        let references = fixture(vec![wrapped(2), quiet(0)]);
+        assert_eq!(references.references().await.unwrap(), 2);
+
+        let calls = fixture(vec![wrapped(2), replying(Reply::Null)]);
+        let incoming = calls.translator.handle_incoming_calls(calls.item()).await;
+        assert_eq!(incoming.unwrap().calls.len(), 2);
+
+        let types = fixture(vec![wrapped(2), quiet(0)]);
+        let supertypes = types.translator.handle_supertypes(types.item()).await;
+        assert_eq!(supertypes.unwrap().items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rename_fails_retryably_when_the_resend_loses_every_edit() {
+        let fixture = fixture(vec![wrapped(1), replying(Reply::Null)]);
+
+        let error = fixture.rename().await.unwrap_err();
+
+        assert_matches!(error, Error::WorkspaceIndexing { .. });
     }
 
     #[tokio::test]

@@ -45,7 +45,7 @@ The same pattern applies to inheritance and trait relationships:
 
 Feed an item back into either tool, including items they returned, to walk up or down the tree. Not every server supports type hierarchy: rust-analyzer and typescript-language-server do not advertise it, and the TypeScript 7 native server does not support it either. Ask `get_tool_support` first.
 
-Loading is handled as for [`get_references`](code-intelligence.md#get_references): a server already known to be loading is waited for and the call fails with `-32050` if it does not finish in time, while a walk that overlaps work-done progress is repeated once that work finishes, or else returns its first answer, possibly incomplete.
+Loading is handled as for [`get_references`](code-intelligence.md#get_references): a server already known to be loading is waited for and the call fails with `-32050` if it does not finish in time, while a walk that overlaps work-done progress is repeated once that work finishes, or else returns its first answer, possibly incomplete. An empty second answer never replaces a non-empty first one.
 
 ## What's Next
 
