@@ -694,28 +694,45 @@ impl Translator {
         }
     }
 
+    /// The configured server id spelled `requested`, or every configured id
+    /// when there is none, for the log and message tools' `server` filter.
+    ///
+    /// # Errors
+    ///
+    /// The configured ids, sorted, when `requested` names none of them.
+    pub(crate) fn configured_server(
+        &self,
+        requested: &str,
+    ) -> std::result::Result<ServerId, Vec<ServerId>> {
+        let known = self.known_server_ids();
+        known
+            .iter()
+            .find(|id| id.as_str() == requested)
+            .cloned()
+            .ok_or(known)
+    }
+
     /// Handle server logs request.
     ///
     /// Logs at least as severe as `min_level` are returned, or all of them
-    /// when it is `None`.
+    /// when it is `None`; only those of `server` when it is given. Of more than
+    /// `limit` matches the newest are returned, oldest first.
     #[must_use]
     pub fn handle_server_logs(
         cache: &NotificationCache,
         limit: usize,
         min_level: Option<LogLevel>,
+        server: Option<&ServerId>,
     ) -> ServerLogsResult {
-        let logs = cache
-            .logs()
-            .iter()
-            .filter(|log| min_level.is_none_or(|min| log.level.meets(min)))
-            .take(limit)
-            .cloned()
-            .collect();
+        let mut matching = cache.logs(server);
+        matching.retain(|log| min_level.is_none_or(|min| log.level.meets(min)));
+        let logs = newest(&matching, limit);
 
         ServerLogsResult { logs }
     }
 
-    /// Handle server messages request.
+    /// Handle server messages request: the newest `limit` messages, oldest
+    /// first; only those of `server` when it is given.
     ///
     /// # Errors
     ///
@@ -723,11 +740,20 @@ impl Translator {
     pub fn handle_server_messages(
         cache: &NotificationCache,
         limit: usize,
+        server: Option<&ServerId>,
     ) -> Result<ServerMessagesResult> {
-        let all_messages = cache.messages();
-        let messages: Vec<_> = all_messages.iter().take(limit).cloned().collect();
+        let messages = newest(&cache.messages(server), limit);
         Ok(ServerMessagesResult { messages })
     }
+}
+
+/// The last `limit` of `entries`, which are ordered oldest first.
+fn newest<T: Clone>(entries: &[&T], limit: usize) -> Vec<T> {
+    entries
+        .iter()
+        .skip(entries.len().saturating_sub(limit))
+        .map(|&entry| entry.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -803,31 +829,51 @@ mod tests {
         let mut cache = NotificationCache::new();
 
         // Add some logs
-        cache.store_log(LogLevel::Error, "error msg".to_string());
-        cache.store_log(LogLevel::Warning, "warning msg".to_string());
-        cache.store_log(LogLevel::Info, "info msg".to_string());
-        cache.store_log(LogLevel::Log, "log msg".to_string());
-        cache.store_log(LogLevel::Debug, "debug msg".to_string());
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Warning,
+            "warning msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Log,
+            "log msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Debug,
+            "debug msg".to_string(),
+        );
 
         // Test with error filter
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Error));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Error), None);
         assert_eq!(logs.logs.len(), 1);
         assert_eq!(logs.logs[0].message, "error msg");
 
         // Test with warning filter (includes error and warning)
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Warning));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Warning), None);
         assert_eq!(logs.logs.len(), 2);
 
         // Test with info filter (excludes log and debug)
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Info));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Info), None);
         assert_eq!(logs.logs.len(), 3);
 
         // Test with log filter (excludes debug)
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Log));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Log), None);
         assert_eq!(logs.logs.len(), 4);
 
         // Test with debug filter (includes all)
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Debug));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Debug), None);
         assert_eq!(logs.logs.len(), 5);
     }
 
@@ -837,19 +883,23 @@ mod tests {
 
         // Add some messages
         for i in 0..10 {
-            cache.store_message(LogLevel::Info, format!("message {i}"));
+            cache.store_message(
+                &ServerId::from_static("rust"),
+                LogLevel::Info,
+                format!("message {i}"),
+            );
         }
 
         // Test limit
-        let result = Translator::handle_server_messages(&cache, 5);
+        let result = Translator::handle_server_messages(&cache, 5, None);
         assert!(result.is_ok());
         let messages = result.unwrap();
         assert_eq!(messages.messages.len(), 5);
-        assert_eq!(messages.messages[0].message, "message 0");
-        assert_eq!(messages.messages[4].message, "message 4");
+        assert_eq!(messages.messages[0].message, "message 5");
+        assert_eq!(messages.messages[4].message, "message 9");
 
         // Test limit larger than available
-        let result = Translator::handle_server_messages(&cache, 100);
+        let result = Translator::handle_server_messages(&cache, 100, None);
         assert!(result.is_ok());
         let messages = result.unwrap();
         assert_eq!(messages.messages.len(), 10);
@@ -1132,16 +1182,62 @@ mod tests {
         assert_eq!(utf16.positions_degraded, None);
     }
 
+    /// #1011: a quiet server's startup entries are never evicted, so a limit
+    /// that kept the oldest would hide every later entry of another server.
+    #[test]
+    fn test_handle_server_logs_and_messages_keep_the_newest_oldest_first() {
+        let mut cache = NotificationCache::new();
+        let (quiet, chatty) = (
+            ServerId::from_static("quiet"),
+            ServerId::from_static("chatty"),
+        );
+        for i in 0..3 {
+            cache.store_log(&quiet, LogLevel::Info, format!("quiet {i}"));
+            cache.store_message(&quiet, LogLevel::Info, format!("quiet {i}"));
+        }
+        for i in 0..2 {
+            cache.store_log(&chatty, LogLevel::Info, format!("chatty {i}"));
+            cache.store_message(&chatty, LogLevel::Info, format!("chatty {i}"));
+        }
+
+        let logs = Translator::handle_server_logs(&cache, 3, None, None).logs;
+        let messages = Translator::handle_server_messages(&cache, 3, None)
+            .unwrap()
+            .messages;
+
+        let expected = ["quiet 2", "chatty 0", "chatty 1"];
+        let logs: Vec<_> = logs.iter().map(|log| log.message.as_str()).collect();
+        let messages: Vec<_> = messages.iter().map(|m| m.message.as_str()).collect();
+        assert_eq!(logs, expected);
+        assert_eq!(messages, expected);
+    }
+
     #[test]
     fn test_handle_server_logs_no_filter() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error msg".to_string());
-        cache.store_log(LogLevel::Warning, "warning msg".to_string());
-        cache.store_log(LogLevel::Info, "info msg".to_string());
-        cache.store_log(LogLevel::Debug, "debug msg".to_string());
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Warning,
+            "warning msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Debug,
+            "debug msg".to_string(),
+        );
 
-        let logs = Translator::handle_server_logs(&cache, 10, None);
+        let logs = Translator::handle_server_logs(&cache, 10, None, None);
         assert_eq!(logs.logs.len(), 4);
     }
 
@@ -1149,11 +1245,23 @@ mod tests {
     fn test_handle_server_logs_error_filter_strict() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error msg".to_string());
-        cache.store_log(LogLevel::Warning, "warning msg".to_string());
-        cache.store_log(LogLevel::Info, "info msg".to_string());
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Warning,
+            "warning msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info msg".to_string(),
+        );
 
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Error));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Error), None);
         assert_eq!(logs.logs.len(), 1);
         assert_eq!(logs.logs[0].message, "error msg");
     }
@@ -1162,11 +1270,23 @@ mod tests {
     fn test_handle_server_logs_warning_filter_includes_errors() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error msg".to_string());
-        cache.store_log(LogLevel::Warning, "warning msg".to_string());
-        cache.store_log(LogLevel::Info, "info msg".to_string());
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Warning,
+            "warning msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info msg".to_string(),
+        );
 
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Warning));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Warning), None);
         assert_eq!(logs.logs.len(), 2);
     }
 
@@ -1174,11 +1294,23 @@ mod tests {
     fn test_handle_server_logs_info_filter_excludes_debug() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error msg".to_string());
-        cache.store_log(LogLevel::Info, "info msg".to_string());
-        cache.store_log(LogLevel::Debug, "debug msg".to_string());
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Debug,
+            "debug msg".to_string(),
+        );
 
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Info));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Info), None);
         assert_eq!(logs.logs.len(), 2);
     }
 
@@ -1186,12 +1318,28 @@ mod tests {
     fn test_handle_server_logs_debug_filter_includes_all() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error msg".to_string());
-        cache.store_log(LogLevel::Warning, "warning msg".to_string());
-        cache.store_log(LogLevel::Info, "info msg".to_string());
-        cache.store_log(LogLevel::Debug, "debug msg".to_string());
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Warning,
+            "warning msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info msg".to_string(),
+        );
+        cache.store_log(
+            &ServerId::from_static("rust"),
+            LogLevel::Debug,
+            "debug msg".to_string(),
+        );
 
-        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Debug));
+        let logs = Translator::handle_server_logs(&cache, 10, Some(LogLevel::Debug), None);
         assert_eq!(logs.logs.len(), 4);
     }
 
@@ -1200,20 +1348,24 @@ mod tests {
         let mut cache = NotificationCache::new();
 
         for i in 0..10 {
-            cache.store_log(LogLevel::Error, format!("error {i}"));
+            cache.store_log(
+                &ServerId::from_static("rust"),
+                LogLevel::Error,
+                format!("error {i}"),
+            );
         }
 
-        let logs = Translator::handle_server_logs(&cache, 5, Some(LogLevel::Error));
+        let logs = Translator::handle_server_logs(&cache, 5, Some(LogLevel::Error), None);
         assert_eq!(logs.logs.len(), 5);
-        assert_eq!(logs.logs[0].message, "error 0");
-        assert_eq!(logs.logs[4].message, "error 4");
+        assert_eq!(logs.logs[0].message, "error 5");
+        assert_eq!(logs.logs[4].message, "error 9");
     }
 
     #[test]
     fn test_handle_server_messages_empty() {
         let cache = NotificationCache::new();
 
-        let result = Translator::handle_server_messages(&cache, 10);
+        let result = Translator::handle_server_messages(&cache, 10, None);
         assert!(result.is_ok());
         let messages = result.unwrap();
         assert_eq!(messages.messages.len(), 0);
@@ -1223,12 +1375,28 @@ mod tests {
     fn test_handle_server_messages_with_different_types() {
         let mut cache = NotificationCache::new();
 
-        cache.store_message(LogLevel::Error, "error".to_string());
-        cache.store_message(LogLevel::Warning, "warning".to_string());
-        cache.store_message(LogLevel::Info, "info".to_string());
-        cache.store_message(LogLevel::Log, "log".to_string());
+        cache.store_message(
+            &ServerId::from_static("rust"),
+            LogLevel::Error,
+            "error".to_string(),
+        );
+        cache.store_message(
+            &ServerId::from_static("rust"),
+            LogLevel::Warning,
+            "warning".to_string(),
+        );
+        cache.store_message(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "info".to_string(),
+        );
+        cache.store_message(
+            &ServerId::from_static("rust"),
+            LogLevel::Log,
+            "log".to_string(),
+        );
 
-        let result = Translator::handle_server_messages(&cache, 10);
+        let result = Translator::handle_server_messages(&cache, 10, None);
         assert!(result.is_ok());
         let messages = result.unwrap();
         assert_eq!(messages.messages.len(), 4);
@@ -1252,9 +1420,13 @@ mod tests {
     fn test_handle_server_messages_zero_limit() {
         let mut cache = NotificationCache::new();
 
-        cache.store_message(LogLevel::Info, "test".to_string());
+        cache.store_message(
+            &ServerId::from_static("rust"),
+            LogLevel::Info,
+            "test".to_string(),
+        );
 
-        let result = Translator::handle_server_messages(&cache, 0);
+        let result = Translator::handle_server_messages(&cache, 0, None);
         assert!(result.is_ok());
         let messages = result.unwrap();
         assert_eq!(messages.messages.len(), 0);

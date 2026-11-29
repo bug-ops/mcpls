@@ -15,6 +15,8 @@ use lsp_types::{
     TypeHierarchyPrepareParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams,
     WorkDoneProgressParams,
 };
+use tokio::time::Instant;
+use tracing::debug;
 
 use super::Translator;
 use super::dto::{CheckedHierarchyItem, Position, PositionRange};
@@ -23,7 +25,7 @@ use super::hierarchy::{LspHierarchyItem, hierarchy_item_to_lsp};
 use super::routing::{Capability, DisclosedCapability, IndexingGate, PreparedDocument};
 use crate::bridge::{ClientPath, Indexed, IndexingSignal};
 use crate::config::ServerId;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::lsp::{LspClient, UnclassifiedError};
 
 /// The timeout applied to a request carrying these params.
@@ -350,7 +352,7 @@ where
 /// LSP request params built from a resolved document range.
 ///
 /// The range counterpart of [`FromPosition`], implemented once per
-/// range-taking request so [`Translator::range_request`] builds each of them
+/// range-taking request so [`Translator::range_call`] builds each of them
 /// through the same path.
 pub(super) trait FromRange: RequestTimeout + Sized {
     /// Request-specific input beyond the range (`()` when there is none).
@@ -507,6 +509,31 @@ capability_requests!(ItemRequest:
     lsp_types::TypeHierarchySubtypesRequest => TypeHierarchy,
 );
 
+/// What a request that overlapped project loading does when no settled answer
+/// can be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unsettled {
+    /// Fail with the retryable [`Error::WorkspaceIndexing`]: a partial answer
+    /// would be applied to the workspace.
+    Fail,
+    /// Return the best answer received.
+    Answer,
+}
+
+/// A request whose answer is partial while the server is loading the project.
+pub(super) trait SettledRequest: lsp_types::Request {
+    /// See [`Unsettled`].
+    const UNSETTLED: Unsettled;
+}
+
+impl SettledRequest for lsp_types::RenameRequest {
+    const UNSETTLED: Unsettled = Unsettled::Fail;
+}
+
+impl SettledRequest for lsp_types::ReferencesRequest {
+    const UNSETTLED: Unsettled = Unsettled::Answer;
+}
+
 /// A sent positioned request's result, with the encoding context and the
 /// document it was made against.
 ///
@@ -558,6 +585,35 @@ where
             ctx: self.ctx,
             doc: self.doc,
         }
+    }
+}
+
+/// A range request ready to send, whose params may still be completed from
+/// the opened document.
+#[must_use = "a range call does nothing until sent"]
+pub(super) struct RangeCall<R: lsp_types::Request> {
+    pub(super) doc: PreparedDocument,
+    ctx: EncodingCtx,
+    pub(super) params: R::Params,
+}
+
+impl<R> RangeCall<R>
+where
+    R: lsp_types::Request,
+    R::Params: FromRange,
+{
+    /// Sends the request and returns its result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LSP request fails.
+    pub(super) async fn send(self) -> Result<Positioned<R::Result>> {
+        let result = budgeted::<R>(self.doc.client(), self.params).await?;
+        Ok(Positioned {
+            result,
+            ctx: self.ctx,
+            doc: self.doc,
+        })
     }
 }
 
@@ -690,6 +746,103 @@ impl Translator {
             .await
     }
 
+    /// As [`Self::position_request`], but through [`Self::settled_request`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::position_call`] and [`Self::settled_request`].
+    pub(super) async fn position_request_settled<R>(
+        &self,
+        file_path: &ClientPath,
+        position: Position,
+        indexing_gate: IndexingGate,
+        extra: <R::Params as FromPosition>::Extra,
+    ) -> Result<Positioned<R::Result>>
+    where
+        R: SettledRequest,
+        R::Params: FromPosition + Clone,
+    {
+        let started = Instant::now();
+        let PositionedCall { doc, ctx, params } = self
+            .position_call::<R>(file_path, position, indexing_gate, extra)
+            .await?;
+        let result = self
+            .settled_request::<R>(&doc, params, R::UNSETTLED, started)
+            .await?;
+        Ok(Positioned { result, ctx, doc })
+    }
+
+    /// Sends `params`, and sends them once more if the server was loading while
+    /// it answered -- work already open, or begun since the document was
+    /// synced: it may have answered from a partial index.
+    ///
+    /// The indexing gate cannot see this: the project load starts with the
+    /// `didOpen` of the same call, and the tracker learns of it too late. The
+    /// wait for the load ends one indexing-ready timeout after `started`, the
+    /// start of the call, so the gate and this wait share that bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the LSP request fails. Under [`Unsettled::Fail`],
+    /// returns [`Error::WorkspaceIndexing`] if the load does not finish in
+    /// time, or work is open when the second request is sent or answered.
+    async fn settled_request<R>(
+        &self,
+        doc: &PreparedDocument,
+        params: R::Params,
+        unsettled: Unsettled,
+        started: Instant,
+    ) -> Result<R::Result>
+    where
+        R: lsp_types::Request,
+        R::Params: RequestTimeout + Clone,
+    {
+        let client = doc.client();
+        if !self.progress_settles(doc.server_id()).await {
+            return budgeted::<R>(client, params).await;
+        }
+        let window = client.progress();
+        let still_indexing = || Error::WorkspaceIndexing {
+            server_id: doc.server_id().clone(),
+            elapsed_secs: started.elapsed().as_secs(),
+        };
+
+        let loading = window.any_open();
+        let first = budgeted::<R>(client, params.clone()).await?;
+        if !loading && !window.began_since(doc.progress_mark()) && !window.any_open() {
+            return Ok(first);
+        }
+        let deadline = started
+            .checked_add(self.indexing_ready_timeout)
+            .unwrap_or(started);
+        if !window.wait_idle(deadline).await {
+            return match unsettled {
+                Unsettled::Fail => Err(still_indexing()),
+                Unsettled::Answer => Ok(first),
+            };
+        }
+
+        // Work that begins and ends within the resend is the server's own
+        // per-request progress and does not count.
+        let loading = window.any_open();
+        match (budgeted::<R>(client, params).await, unsettled) {
+            (Ok(_), Unsettled::Fail) if loading || window.any_open() => Err(still_indexing()),
+            // ASSUMPTION: a failed resend must not add an error these tools did not have.
+            (Err(error), Unsettled::Answer) => {
+                debug!(%error, "resend failed, returning the first answer");
+                Ok(first)
+            }
+            (second, _) => second,
+        }
+    }
+
+    async fn progress_settles(&self, server_id: &ServerId) -> bool {
+        match &self.notification_cache {
+            Some(cache) => cache.lock().await.progress_settles(server_id),
+            None => true,
+        }
+    }
+
     /// As [`Self::position_request`] for a name-resolving tool that discloses
     /// indexing instead of gating on it; the result is [`Indexed`].
     ///
@@ -733,19 +886,19 @@ impl Translator {
         (ctx, params)
     }
 
-    /// Gates and opens `file_path`, converts `range`, and sends the request.
+    /// Gates and opens `file_path`, converts `range`, and builds the request,
+    /// without sending it.
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::prepare_positioned_document`] and
-    /// [`LspClient::request_typed`].
-    pub(super) async fn range_request<R>(
+    /// The errors of [`Self::prepare_positioned_document`].
+    pub(super) async fn range_call<R>(
         &self,
         file_path: &ClientPath,
         indexing_gate: IndexingGate,
         range: PositionRange,
         extra: <R::Params as FromRange>::Extra,
-    ) -> Result<Positioned<R::Result>>
+    ) -> Result<RangeCall<R>>
     where
         R: lsp_types::Request,
         R::Params: FromRange,
@@ -756,11 +909,10 @@ impl Translator {
         let (ctx, params) = self
             .ranged_params::<R::Params>(doc.server_id(), doc.uri(), range, extra)
             .await;
-        let result = budgeted::<R>(doc.client(), params).await?;
-        Ok(Positioned { result, ctx, doc })
+        Ok(RangeCall { doc, ctx, params })
     }
 
-    /// As [`Self::range_request`] for a name-resolving tool that discloses
+    /// As [`Self::range_call`] and send, for a name-resolving tool that discloses
     /// indexing instead of gating on it; the result is [`Indexed`].
     ///
     /// # Errors
@@ -802,15 +954,22 @@ impl Translator {
     ) -> Result<Positioned<R::Result>>
     where
         R: ItemRequest,
-        R::Params: FromItem,
+        R::Params: FromItem + Clone,
     {
+        let started = Instant::now();
         let path = self.parse_file_uri(item.uri()).await?;
         let doc = self
             .prepare_gated_document_for_path(&path, IndexingGate::Required(R::CAPABILITY))
             .await?;
         let ctx = self.encoding_ctx(doc.server_id());
         let lsp_item = hierarchy_item_to_lsp(item, doc.uri().clone(), &ctx).await;
-        let result = budgeted::<R>(doc.client(), R::Params::from_item(lsp_item)).await?;
+        let params = R::Params::from_item(lsp_item);
+        let result = if R::CAPABILITY.is_cross_file() {
+            self.settled_request::<R>(&doc, params, Unsettled::Answer, started)
+                .await?
+        } else {
+            budgeted::<R>(doc.client(), params).await?
+        };
         Ok(Positioned { result, ctx, doc })
     }
 }
@@ -993,5 +1152,415 @@ mod tests {
             <lsp_types::CodeAction as RequestTimeout>::timeout(&client),
             client.code_action_resolve_timeout()
         );
+    }
+}
+
+/// Fake-server tests of the second request sent after project loading.
+#[cfg(test)]
+mod settled_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use std::{assert_matches, fs};
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tokio::io::BufReader;
+    use tokio::sync::Mutex;
+    use tokio::time::timeout;
+
+    use super::super::testing::{checked_hierarchy_item, pos, translator_with_capabilities};
+    use super::*;
+    use crate::bridge::{
+        LocationContext, NewName, NotificationCache, apply_lifecycle_notification,
+    };
+    use crate::config::{IndexingReadyTimeoutSecs, ServerId};
+    use crate::lsp::LspNotification;
+    use crate::test_lsp::{
+        FakeServer, client_path, next_framed_message, write_notification, write_response,
+    };
+
+    /// What the server does around one answer.
+    #[derive(Clone, Copy)]
+    struct Step {
+        before: &'static [(&'static str, &'static str)],
+        after: &'static [(&'static str, &'static str)],
+        /// Number of locations, or of text edits, answered.
+        size: usize,
+        delay: Duration,
+    }
+
+    const fn quiet(size: usize) -> Step {
+        Step {
+            before: &[],
+            after: &[],
+            size,
+            delay: Duration::ZERO,
+        }
+    }
+
+    const fn loading_until_after(size: usize) -> Step {
+        Step {
+            before: &[("a", "begin")],
+            after: &[("a", "end")],
+            size,
+            delay: Duration::ZERO,
+        }
+    }
+
+    const fn wrapped(size: usize) -> Step {
+        Step {
+            before: &[("a", "begin"), ("a", "end")],
+            after: &[],
+            size,
+            delay: Duration::ZERO,
+        }
+    }
+
+    const fn left_open(token: &'static [(&'static str, &'static str)], size: usize) -> Step {
+        Step {
+            before: token,
+            after: &[],
+            size,
+            delay: Duration::ZERO,
+        }
+    }
+
+    const STUCK: &[(&str, &str)] = &[("stuck", "begin")];
+
+    const LOAD_ON_OPEN: &[(&str, &str)] = &[("open", "begin"), ("open", "end")];
+
+    async fn progress(server: &mut FakeServer, frames: &[(&str, &str)]) {
+        for (token, kind) in frames {
+            write_notification(
+                &mut server.read_half_stdin,
+                "$/progress",
+                json!({"token": token, "value": {"kind": kind, "title": "Loading"}}),
+            )
+            .await;
+        }
+    }
+
+    fn hierarchy_item_json(uri: &Value) -> Value {
+        let range = json!({
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 2},
+        });
+        json!({"name": "a", "kind": 12, "uri": uri, "range": range, "selectionRange": range})
+    }
+
+    fn answer(method: &str, uri: &Value, size: usize) -> Value {
+        let range = json!({
+            "start": {"line": 0, "character": 0},
+            "end": {"line": 0, "character": 2},
+        });
+        if method == "textDocument/references" {
+            Value::Array(vec![json!({"uri": uri, "range": range}); size])
+        } else if method == "callHierarchy/incomingCalls" {
+            let from = hierarchy_item_json(uri);
+            Value::Array(vec![json!({"from": from, "fromRanges": [range]}); size])
+        } else if method == "typeHierarchy/supertypes" {
+            Value::Array(vec![hierarchy_item_json(uri); size])
+        } else {
+            let edits = vec![json!({"range": range, "newText": "x"}); size];
+            json!({"changes": {uri.as_str().unwrap(): edits}})
+        }
+    }
+
+    /// Answers requests from `steps` in turn, repeating the last one, and
+    /// counts them.
+    fn serve(
+        mut server: FakeServer,
+        on_open: &'static [(&'static str, &'static str)],
+        steps: Vec<Step>,
+    ) -> Arc<AtomicUsize> {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let mut pipe = std::mem::replace(&mut server.write_stdout, tokio::io::duplex(1).0);
+            let mut wire = BufReader::new(&mut pipe);
+            loop {
+                let message = next_framed_message(&mut wire).await;
+                let method = message["method"].as_str().unwrap().to_owned();
+                if message.get("id").is_none() {
+                    if method == "textDocument/didOpen" {
+                        progress(&mut server, on_open).await;
+                    }
+                    continue;
+                }
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                let step = steps[index.min(steps.len() - 1)];
+                let params = &message["params"];
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .unwrap_or_else(|| &params["item"]["uri"]);
+                progress(&mut server, step.before).await;
+                tokio::time::sleep(step.delay).await;
+                write_response(
+                    &mut server.read_half_stdin,
+                    &message["id"],
+                    answer(&method, uri, step.size),
+                )
+                .await;
+                progress(&mut server, step.after).await;
+            }
+        });
+        requests
+    }
+
+    fn caps() -> lsp_types::ServerCapabilities {
+        lsp_types::ServerCapabilities {
+            references_provider: Some(lsp_types::ReferencesProvider::Bool(true)),
+            rename_provider: Some(lsp_types::RenameProvider::Bool(true)),
+            call_hierarchy_provider: Some(lsp_types::CallHierarchyProvider::Bool(true)),
+            type_hierarchy_provider: Some(lsp_types::TypeHierarchyProvider::Bool(true)),
+            ..Default::default()
+        }
+    }
+
+    struct Fixture {
+        translator: Translator,
+        requests: Arc<AtomicUsize>,
+        path: String,
+        _dir: TempDir,
+    }
+
+    fn fixture(steps: Vec<Step>) -> Fixture {
+        fixture_loading_on_open(&[], steps)
+    }
+
+    fn fixture_loading_on_open(
+        on_open: &'static [(&'static str, &'static str)],
+        steps: Vec<Step>,
+    ) -> Fixture {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) =
+            translator_with_capabilities(&dir, &ServerId::from_static("rust"), caps());
+        let path = dir.path().join("a.rs");
+        fs::write(&path, "fn a() {}").unwrap();
+        Fixture {
+            translator: translator
+                .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(4).unwrap()),
+            requests: serve(server, on_open, steps),
+            path: path.to_string_lossy().into_owned(),
+            _dir: dir,
+        }
+    }
+
+    impl Fixture {
+        async fn references(&self) -> Result<usize> {
+            let handled = self.translator.handle_references(
+                client_path(self.path.clone()),
+                pos(1, 4),
+                true,
+                LocationContext::None,
+            );
+            let result = timeout(Duration::from_secs(30), handled).await.unwrap()?;
+            Ok(result.result.locations.len())
+        }
+
+        async fn rename(&self) -> Result<usize> {
+            let handled = self.translator.handle_rename(
+                client_path(self.path.clone()),
+                pos(1, 4),
+                NewName::try_from("b".to_owned()).unwrap(),
+            );
+            let result = timeout(Duration::from_secs(30), handled).await.unwrap()?;
+            Ok(serde_json::to_value(result).unwrap()["changes"][0]["edits"]
+                .as_array()
+                .map_or(0, Vec::len))
+        }
+
+        fn item(&self) -> CheckedHierarchyItem {
+            let uri = url::Url::from_file_path(&self.path).unwrap();
+            checked_hierarchy_item(json!({
+                "name": "a",
+                "kind": 12,
+                "uri": uri.as_str(),
+                "range": {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 3}},
+                "selectionRange":
+                    {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 3}},
+            }))
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_overlapped_by_loading_is_asked_for_again() {
+        let fixture = fixture(vec![loading_until_after(1), quiet(2)]);
+
+        assert_eq!(fixture.references().await.unwrap(), 2);
+        assert_eq!(fixture.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_server_wrapping_every_request_in_progress_is_asked_twice_and_succeeds() {
+        let fixture = fixture(vec![wrapped(1)]);
+
+        assert_eq!(fixture.references().await.unwrap(), 1);
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+        assert_eq!(fixture.references().await.unwrap(), 1);
+        assert_eq!(fixture.requests(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_load_that_began_and_ended_after_the_did_open_is_not_missed() {
+        let fixture = fixture_loading_on_open(LOAD_ON_OPEN, vec![quiet(1), quiet(2)]);
+        let call = fixture
+            .translator
+            .position_call::<lsp_types::ReferencesRequest>(
+                &client_path(fixture.path.clone()),
+                pos(1, 4),
+                IndexingGate::Required(Capability::References),
+                ReferenceContext {
+                    include_declaration: true,
+                },
+            )
+            .await
+            .unwrap();
+        let PositionedCall { doc, params, .. } = call;
+        // The load is over before the request is sent.
+        timeout(Duration::from_secs(10), async {
+            while doc.client().progress().mark() == doc.progress_mark() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let locations = fixture
+            .translator
+            .settled_request::<lsp_types::ReferencesRequest>(
+                &doc,
+                params,
+                Unsettled::Answer,
+                tokio::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(locations.map_or(0, |found| found.len()), 2);
+        assert_eq!(fixture.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_retried_rename_fails_while_an_earlier_load_is_still_running() {
+        let fixture = fixture(vec![left_open(STUCK, 1), quiet(1)]);
+        let first = fixture.rename().await.unwrap_err();
+        assert_matches!(first, Error::WorkspaceIndexing { .. });
+
+        let retried = fixture.rename().await.unwrap_err();
+
+        assert_matches!(retried, Error::WorkspaceIndexing { .. });
+    }
+
+    #[tokio::test]
+    async fn a_slow_rename_whose_load_already_ended_is_asked_for_again() {
+        let slow = Step {
+            delay: Duration::from_millis(4500),
+            ..wrapped(1)
+        };
+        let fixture = fixture(vec![slow, quiet(2)]);
+
+        assert_eq!(fixture.rename().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn hierarchy_walks_overlapped_by_loading_are_asked_for_again() {
+        let calls = fixture(vec![loading_until_after(1), quiet(2)]);
+        let incoming = calls.translator.handle_incoming_calls(calls.item()).await;
+        assert_eq!(incoming.unwrap().calls.len(), 2);
+        assert_eq!(calls.requests(), 2);
+
+        let types = fixture(vec![loading_until_after(1), quiet(2)]);
+        let supertypes = types.translator.handle_supertypes(types.item()).await;
+        assert_eq!(supertypes.unwrap().items.len(), 2);
+        assert_eq!(types.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_indexing_gate_and_the_wait_for_a_load_share_one_timeout() {
+        let mut cache = NotificationCache::new();
+        let server = ServerId::from_static("rust");
+        for kind in ["begin", "end"] {
+            let params = serde_json::from_value(
+                json!({"token": "gate", "value": {"kind": kind, "title": "Loading"}}),
+            )
+            .unwrap();
+            apply_lifecycle_notification(&mut cache, &server, LspNotification::Progress(params));
+        }
+        let mut fixture = fixture(vec![left_open(STUCK, 1)]);
+        fixture.translator = fixture
+            .translator
+            .with_notification_cache(Arc::new(Mutex::new(cache)));
+        let started = Instant::now();
+
+        assert_eq!(fixture.references().await.unwrap(), 1);
+
+        // The gate holds for the settle period (3 s) of the 4 s bound.
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_is_asked_once() {
+        let fixture = fixture(vec![quiet(1)]);
+
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+        assert_eq!(fixture.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn rename_fails_when_the_second_answer_is_still_overlapped() {
+        let fixture = fixture(vec![wrapped(1), left_open(STUCK, 1)]);
+
+        let error = fixture.rename().await.unwrap_err();
+
+        assert_matches!(error, Error::WorkspaceIndexing { .. });
+        assert_eq!(fixture.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn references_return_the_second_answer_when_it_is_still_overlapped() {
+        let fixture = fixture(vec![wrapped(1), left_open(STUCK, 2)]);
+
+        assert_eq!(fixture.references().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_load_outlasting_the_wait_keeps_the_first_references_and_fails_rename() {
+        let fixture = fixture(vec![left_open(STUCK, 1)]);
+
+        assert_eq!(fixture.references().await.unwrap(), 1);
+        assert_eq!(fixture.requests(), 1);
+
+        let fixture = self::fixture(vec![left_open(STUCK, 1)]);
+        let error = fixture.rename().await.unwrap_err();
+        assert_matches!(error, Error::WorkspaceIndexing { .. });
+        assert_eq!(fixture.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_server_reporting_server_status_is_not_asked_again() {
+        let mut cache = NotificationCache::new();
+        apply_lifecycle_notification(
+            &mut cache,
+            &ServerId::from_static("rust"),
+            LspNotification::Other {
+                method: "experimental/serverStatus".into(),
+                params: Some(json!({"quiescent": true})),
+            },
+        );
+        let mut fixture = fixture(vec![wrapped(1)]);
+        fixture.translator = fixture
+            .translator
+            .with_notification_cache(Arc::new(Mutex::new(cache)));
+
+        assert_eq!(fixture.references().await.unwrap(), 1);
+        assert_eq!(fixture.requests(), 1);
     }
 }

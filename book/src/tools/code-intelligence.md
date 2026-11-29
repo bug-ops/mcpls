@@ -68,6 +68,8 @@ Arguments: addressing as above, plus `include_declaration` (default `false`) and
 }
 ```
 
+If the server has already signalled that it is loading when the call arrives, the call waits for it, and fails with the retryable "still indexing" error (`-32050`) when it is still loading after the indexing-ready timeout (30 s by default). If work-done progress is open, or began after the file was opened, around a request that was already sent, mcpls waits for it and asks again; if it does not finish in time, the first answer is returned, possibly incomplete. The two waits share one indexing-ready timeout counted from the start of the call; the requests themselves have their own timeouts. A progress token counts as open for at most 60 s from its `begin`, and `report` does not extend that, so an answer given later in a longer load can be incomplete.
+
 Each location has `uri`, `range`, `out_of_workspace` and, with `context`, the `enclosing_symbol` (and, with `symbol_source`, the `source` of the enclosing symbol). Searching a very common symbol can be slow, and the list is capped (`truncated: true`).
 
 An empty result carries `index_coverage`: `synced_documents` is how many documents are currently synced to the server process (eviction of old documents lowers it), and `server_restarted` is `true` after a restart or respawn and stays `true` for the rest of the session. Some servers index only documents opened in the session, so the empty answer covers only what the server has indexed and is not proof that the symbol is unused. `get_definition` can still resolve such a symbol; touching the files of interest widens the answer.
@@ -79,6 +81,8 @@ Returns the outline of one file as a hierarchy of symbols (types, functions, fie
 ```json
 { "file_path": "/work/app/src/models.rs" }
 ```
+
+Symbol names are cut at 256 bytes.
 
 Use it to understand a file before reading it, or to find the exact name for a `symbol_name` argument. Each symbol has a numeric `kind` such as `5` (class or struct), `6` (method), `8` (field), `11` (interface or trait) and `12` (function).
 
@@ -101,6 +105,8 @@ With two or more servers the servers are queried concurrently, each within its o
 
 Symbols are concatenated in config order, a symbol that two servers report identically is kept once, and `kind_filter` and `limit` apply to the merged set (`truncated: true` marks a cut). A server that answers early cannot reorder the result. If no server answers, the call fails with the most specific error instead of returning an empty list, so an empty `symbols` next to a non-`answered` outcome means "that server could not say", not "no such symbol".
 
+`kind_filtered_out` is the number of symbols `kind_filter` removed; it is omitted when zero. A server may report a newer kind as an older one (a struct as a class), so when the filter removed symbols, search again without it. Symbol and container names are cut at 256 bytes.
+
 When the server itself answers with no symbols, the result carries the same `index_coverage` note as `get_references`. It is not added when `limit` or `kind_filter` emptied a non-empty server answer.
 
 ## get_document_highlights
@@ -119,6 +125,8 @@ Returns the signatures and parameter documentation for the call at a position, w
 { "file_path": "/work/app/src/billing.rs", "line": 57, "character": 31 }
 ```
 
+Documentation is bounded, see [documentation limits](#documentation-limits). Labels are never cut, because parameter offsets index into them.
+
 ## get_completions
 
 Returns completion candidates at a position. Add `trigger` (for example `.`, `:` or `->`) to mimic typing a trigger character.
@@ -130,6 +138,10 @@ Returns completion candidates at a position. Add `trigger` (for example `.`, `:`
 Each item has a `label`, a numeric `kind` (2 method, 3 function, 5 field, 6 variable, 7 class, 9 module), a `detail`, optional `documentation` and `insertText`. Completion requests are capped at 10 seconds whatever `request_timeout_seconds` says.
 
 At most 100 items are returned, for every server. When a server returns more, mcpls ranks them by how well they match the identifier typed before the cursor (prefix matches first, then subsequence matches, each group ordered by the server's `sortText`, else by label) before cutting, and sets `truncated: true`; type more of the identifier to narrow the list. A server's own `isIncomplete` flag is not reflected in `truncated`.
+
+### Documentation limits
+
+`get_completions` and `get_signature_help` keep at most 512 bytes of each documentation text and 16 KiB of documentation per call. A cut text ends with `... (truncated)`. Once the call's budget is spent, later items have no documentation. In both cases the result has `truncated: true`.
 
 ## get_inlay_hints
 

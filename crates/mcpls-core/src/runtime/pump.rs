@@ -315,8 +315,10 @@ impl Pump {
     async fn on_message(&self, message: ServerMessage) {
         let mut cache = self.notification_cache.lock().await;
         match message {
-            ServerMessage::Log(m) => cache.store_log(m.kind.into(), m.message),
-            ServerMessage::Show(m) => cache.store_message(m.kind.into(), m.message),
+            ServerMessage::Log(m) => cache.store_log(&self.server_id, m.kind.into(), m.message),
+            ServerMessage::Show(m) => {
+                cache.store_message(&self.server_id, m.kind.into(), m.message);
+            }
         }
     }
 
@@ -2157,8 +2159,12 @@ mod pump_tests {
 
         let guard = cache.lock().await;
         let expected = [crate::bridge::LogLevel::Log, crate::bridge::LogLevel::Debug];
-        let logs: Vec<_> = guard.logs().iter().map(|l| l.level).collect();
-        let shown: Vec<_> = guard.messages().iter().map(|m| m.message_type).collect();
+        let logs: Vec<_> = guard.logs(None).iter().map(|l| l.level).collect();
+        let shown: Vec<_> = guard
+            .messages(None)
+            .iter()
+            .map(|m| m.message_type)
+            .collect();
         drop(guard);
         assert_eq!(logs, expected);
         assert_eq!(shown, expected);

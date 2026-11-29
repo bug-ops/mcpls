@@ -605,6 +605,23 @@ impl ProgressKind {
     }
 }
 
+/// Hard cap on the number of distinct progress tokens tracked as open for one
+/// server.
+///
+/// 64 is far above any real server's concurrent-operation count. Bounds
+/// worst-case memory independent of eviction timing: a server flooding many
+/// distinct never-ending tokens would otherwise grow the open set without
+/// limit.
+pub const PROGRESS_OPEN_CAP: usize = 64;
+
+/// Maximum accepted length, in bytes, of a `ProgressToken::String`; a longer
+/// one has its frame rejected outright.
+///
+/// Without this, [`PROGRESS_OPEN_CAP`] bounds token *count* but not size, as a
+/// token string is otherwise bounded only by the transport's 10 MiB
+/// `MAX_CONTENT_LENGTH`.
+pub const PROGRESS_TOKEN_MAX_LEN: usize = 256;
+
 impl LspNotification {
     /// Parse a notification from method name and params.
     ///

@@ -13,7 +13,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use url::Url;
 
-use super::state::{encode_rfc3986_path_chars, file_url, uri_to_path};
+use super::state::{file_url, uri_to_path};
 use super::{ClientPath, InvalidClientPath, WorkspaceRoots};
 use crate::lsp::BoundedUri;
 use crate::util::{MAX_ECHOED_PATH_BYTES, escape_bounded};
@@ -25,7 +25,15 @@ const SCHEME: &str = "lsp-diagnostics";
 ///
 /// Three-slash form (`lsp-diagnostics:///`) is produced by appending an empty
 /// authority and the absolute path: `{PREFIX}{path}`.
-const PREFIX: &str = "lsp-diagnostics://";
+pub(crate) const PREFIX: &str = "lsp-diagnostics://";
+
+/// RFC 6570 template of a diagnostics resource URI, listed by
+/// `resources/templates/list`: `path` is the list of the absolute path's
+/// segments, so that `#`, `?` and `%` are percent-encoded.
+pub(crate) const DIAGNOSTICS_URI_TEMPLATE: &str = "lsp-diagnostics://{/path*}";
+
+/// How to expand [`DIAGNOSTICS_URI_TEMPLATE`].
+pub(crate) const DIAGNOSTICS_URI_TEMPLATE_DESCRIPTION: &str = "LSP diagnostics of a file. Expand `path` as the list of the absolute path's segments (on Windows the first is the drive, such as `C:`), not as one string.";
 
 /// Maximum number of resource URIs a single client session may subscribe to.
 ///
@@ -101,11 +109,10 @@ impl From<SubscriptionError> for crate::error::Error {
 
 /// Encode an absolute filesystem path into a `lsp-diagnostics:///…` resource URI.
 ///
-/// Percent-encoding is delegated to [`url::Url::from_file_path`], which
-/// handles spaces, unicode, `%`, `?`, `#`, and platform separators correctly,
-/// plus an additional pass for the RFC 3986 §2.2 "other reserved" characters
-/// (`[ ] ^ |`) that `url` otherwise leaves unescaped — the same encoding
-/// applied to `file://` URIs.
+/// Everything in a path segment but the RFC 3986 unreserved characters is
+/// percent-encoded, including the `:` of a Windows drive, so the URI is exactly
+/// what expanding the template of `resources/templates/list` yields and a client
+/// can compare URIs as strings.
 ///
 /// # Errors
 ///
@@ -120,17 +127,49 @@ impl From<SubscriptionError> for crate::error::Error {
 ///
 /// let uri = make_uri(Path::new("/home/user/main.rs")).unwrap();
 /// assert!(uri.starts_with("lsp-diagnostics:///"));
+/// # #[cfg(unix)]
+/// assert_eq!(
+///     make_uri(Path::new("/ws/@types/a+b.ts")).unwrap(),
+///     "lsp-diagnostics:///ws/%40types/a%2Bb.ts"
+/// );
 /// ```
 pub fn make_uri(path: &Path) -> Result<String, ResourceUriError> {
     let file_url =
         file_url(path).ok_or_else(|| ResourceUriError::InvalidPath(path.display().to_string()))?;
 
-    // Replace the "file" scheme with our custom scheme while keeping the
-    // percent-encoded path and authority (empty) components.
-    let encoded = encode_rfc3986_path_chars(&file_url);
-    let after_scheme = encoded.strip_prefix(file_url.scheme()).unwrap_or(&encoded);
-    let uri = format!("{SCHEME}{after_scheme}");
-    Ok(uri)
+    Ok(resource_uri_of(&file_url))
+}
+
+/// The resource URI of a `file://` URL. `url` has already encoded `%` and
+/// everything non-ASCII; this encodes the reserved characters it leaves bare.
+fn resource_uri_of(file_url: &Url) -> String {
+    let mut uri = format!("{SCHEME}://{}", file_url.authority());
+    for byte in file_url.path().bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b'%' => {
+                uri.push(char::from(byte));
+            }
+            _ => {
+                uri.push('%');
+                for nibble in [byte >> 4, byte & 0xF] {
+                    uri.extend(
+                        char::from_digit(u32::from(nibble), 16)
+                            .map(|digit| digit.to_ascii_uppercase()),
+                    );
+                }
+            }
+        }
+    }
+    uri
+}
+
+/// The spelling [`make_uri`] gives the path `raw` names, or `raw` itself when it
+/// names none, so that two spellings of one URI match without touching the
+/// filesystem.
+fn spelling_key(raw: &str) -> String {
+    parse_uri(raw)
+        .and_then(|path| make_uri(path.as_path()))
+        .unwrap_or_else(|_| raw.to_owned())
 }
 
 /// Decode a `lsp-diagnostics:///…` resource URI back to an absolute filesystem path.
@@ -435,8 +474,8 @@ impl ResourceSubscriptions {
     /// Record that `raw_uri` (the client-supplied URI, before
     /// canonicalization) currently corresponds to `canonical_uri`, so a
     /// later [`Self::unsubscribe`] for the same raw URI still resolves even
-    /// if canonicalization fails by then (#499). A no-op when the two are
-    /// equal, or when `canonical_uri` is not (or is no longer) an actual
+    /// if canonicalization fails by then (#499). A no-op when the two spell
+    /// the same path, or when `canonical_uri` is not (or is no longer) an actual
     /// subscribed entry -- the latter also closes a race against a
     /// concurrent [`Self::unsubscribe`] landing between a caller's own
     /// `subscribe`/`record_alias` pair.
@@ -462,6 +501,7 @@ impl ResourceSubscriptions {
         raw_uri: String,
         canonical_uri: &DiagnosticsResourceUri,
     ) {
+        let raw_uri = spelling_key(&raw_uri);
         if raw_uri == canonical_uri.as_str() {
             return;
         }
@@ -486,7 +526,8 @@ impl ResourceSubscriptions {
     /// A recorded alias for `raw` (see `Self::record_alias`, crate-private)
     /// wins, so a symlink retargeted since subscribing still removes the entry
     /// it was subscribed under. Otherwise `canonical` (when the caller could
-    /// canonicalize the client URI) is tried, then `raw` verbatim.
+    /// canonicalize the client URI) is tried, then `raw` itself. Percent-encoding
+    /// differences between spellings of `raw` do not matter.
     ///
     /// Returns the canonical URI that was removed, or `None` if no
     /// subscription matched -- the caller needs it to purge the same entry
@@ -496,18 +537,15 @@ impl ResourceSubscriptions {
         canonical: Option<&DiagnosticsResourceUri>,
         raw: &str,
     ) -> Option<DiagnosticsResourceUri> {
+        let raw = spelling_key(raw);
         let mut state = self.0.write().await;
         let removed = state
             .aliases
-            .remove(raw)
+            .remove(&raw)
             .and_then(|aliased| state.canonical.take(&aliased))
             .or_else(|| canonical.and_then(|c| state.canonical.take(c)))
             // Lookup key only: `take` returns the stored entry, never this value.
-            .or_else(|| {
-                state
-                    .canonical
-                    .take(&DiagnosticsResourceUri(raw.to_owned()))
-            });
+            .or_else(|| state.canonical.take(&DiagnosticsResourceUri(raw)));
         if let Some(removed) = &removed {
             state.aliases.retain(|_, c| c != removed);
         }
@@ -530,8 +568,113 @@ impl ResourceSubscriptions {
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::fmt::Write as _;
 
     use super::*;
+
+    /// RFC 6570 expansion of [`DIAGNOSTICS_URI_TEMPLATE`] for a list value:
+    /// each item is `/`-prefixed with everything but unreserved characters
+    /// percent-encoded.
+    fn expand_template<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
+        let mut uri = DIAGNOSTICS_URI_TEMPLATE
+            .strip_suffix("{/path*}")
+            .unwrap()
+            .to_owned();
+        for item in items {
+            uri.push('/');
+            for byte in item.bytes() {
+                match byte {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                        uri.push(char::from(byte));
+                    }
+                    _ => write!(uri, "%{byte:02X}").unwrap(),
+                }
+            }
+        }
+        uri
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_template_expansion_parses_back_to_the_same_path() {
+        let segments = ["ws", "dir:1", "a b#?%.rs", "\u{fc}\u{4e2d}.rs"];
+        let path = PathBuf::from(format!("/{}", segments.join("/")));
+
+        let parsed = parse_uri(&expand_template(segments)).unwrap();
+
+        assert_eq!(parsed.as_path(), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn make_uri_spells_a_path_as_the_template_expansion_does() {
+        let segments = ["ws", "@types", "a+b:(c)[d]=e,f;g!$&'*", "% #?", "\u{fc}.rs"];
+        let path = PathBuf::from(format!("/{}", segments.join("/")));
+
+        assert_eq!(make_uri(&path).unwrap(), expand_template(segments));
+    }
+
+    #[test]
+    fn a_drive_letter_is_spelled_as_the_template_expansion_does() {
+        let file_url = Url::parse("file:///C:/ws/a%20b+c.rs").unwrap();
+
+        assert_eq!(
+            resource_uri_of(&file_url),
+            expand_template(["C:", "ws", "a b+c.rs"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsubscribe_matches_any_spelling_of_a_vanished_file() {
+        let canonical = DiagnosticsResourceUri::for_test("lsp-diagnostics:///gone/%40a.rs");
+        let subscriptions = ResourceSubscriptions::new();
+        subscriptions.subscribe(canonical.clone()).await.unwrap();
+        subscriptions
+            .record_alias("lsp-diagnostics:///link/@a.rs".to_owned(), &canonical)
+            .await;
+
+        let by_alias = subscriptions
+            .unsubscribe(None, "lsp-diagnostics:///link/%40a.rs")
+            .await;
+        subscriptions.subscribe(canonical.clone()).await.unwrap();
+        let by_canonical = subscriptions
+            .unsubscribe(None, "lsp-diagnostics:///gone/@a.rs")
+            .await;
+
+        assert_eq!(by_alias.as_ref(), Some(&canonical));
+        assert_eq!(by_canonical, Some(canonical));
+        assert!(subscriptions.is_empty().await);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_string_given_to_the_list_template_never_names_another_path() {
+        let path = "/ws/a b#?.rs";
+
+        let parsed = parse_uri(&expand_template([path]));
+
+        assert!(
+            parsed
+                .as_ref()
+                .map_or(true, |parsed| parsed.as_path() == Path::new(path)),
+            "{parsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_template_expansion_parses_back_to_the_same_path() {
+        let parsed = parse_uri(&expand_template(["C:", "ws", "a b#?.rs"])).unwrap();
+
+        assert_eq!(parsed.as_path(), Path::new(r"C:\ws\a b#?.rs"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_string_given_to_the_list_template_is_rejected() {
+        assert!(parse_uri(&expand_template([r"C:\ws\a.rs"])).is_err());
+    }
     #[cfg(unix)]
     use crate::test_lsp::client_path;
 
@@ -1029,9 +1172,9 @@ mod tests {
         subs.subscribe(canonical.clone()).await.unwrap();
 
         let raws = [
-            "lsp-diagnostics:///%66ile.rs",
-            "lsp-diagnostics:///fil%65.rs",
-            "lsp-diagnostics:///file%2Ers",
+            "lsp-diagnostics:///link-a/file.rs",
+            "lsp-diagnostics:///link-b/file.rs",
+            "lsp-diagnostics:///link-c/file.rs",
         ];
         for raw in raws {
             subs.record_alias(raw.to_owned(), &canonical).await;

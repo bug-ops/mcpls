@@ -25,6 +25,7 @@ Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still init
 | `capability_not_advertised` | The server does not advertise the feature |
 | `initializing` | The server has not finished starting; in a per-server route (below) it also names the `server` |
 | `unavailable` | Only in a per-server route: the member failed to start or its process died; the check never restarts it, so call `restart_server` |
+| `not_started` | The routed server is not running. The route names the `server`, a `reason` (`failed_to_start` or `refused`) and a `message`, the same error a call to the tool returns. The full text appears once, on the first tool that reports it; later tools carry `same message as under` followed by that tool's name |
 | `no_server` | No server is routed for this tool |
 
 A tool that is sent to several servers at once, today `workspace_symbol_search` when two or more servers are eligible, lists one route per eligible server in config order instead of grouping by language. Each route names its `server`, carries no `languages` list (a grouped route lists its `languages`), and has the status `supported`, `capability_not_advertised`, `initializing` or `unavailable`:
@@ -46,21 +47,27 @@ A tool that is sent to several servers at once, today `workspace_symbol_search` 
 
 ## get_server_logs
 
-Returns recent log messages from the language servers. Arguments: `limit` (default 50) and `min_level`, exactly one of `error`, `warning`, `info`, `log` or `debug` in lowercase. Levels run from most to least severe in that order, and `min_level` keeps entries at least as severe as the value you give. Each entry reports its `level` in the same five spellings: LSP `Log` messages read `log`, and an unrecognized message type reads `debug`.
+Returns recent log messages from the language servers. Arguments: `limit` (default 50), `server` and `min_level`, exactly one of `error`, `warning`, `info`, `log` or `debug` in lowercase. Levels run from most to least severe in that order, and `min_level` keeps entries at least as severe as the value you give. Each entry reports its `level` in the same five spellings: LSP `Log` messages read `log`, and an unrecognized message type reads `debug`.
 
 ```json
 { "limit": 20, "min_level": "warning" }
 ```
 
+When more than `limit` entries match, the newest are returned, listed oldest first. `server` and `min_level` are applied before the limit.
+
+Each entry names the `server` that sent it. Pass `server` (a server id) to see one server's entries; an id that is not configured is rejected with `-32602` and the list of configured ids. Each server has its own buffer of 100 entries, so a chatty server cannot push out another's.
+
 Use it when completion or hover fails, to see messages such as a project that could not be loaded.
 
 ## get_server_messages
 
-Returns the user-facing messages servers sent with `window/showMessage`, such as status updates and prompts. Argument: `limit` (default 20). It has no `min_level`. Each message's `message_type` uses the same five levels as the server logs; an LSP `Debug` message or a custom type reads `debug`.
+Returns the user-facing messages servers sent with `window/showMessage`, such as status updates and prompts. Arguments: `limit` (default 20) and `server`, which filters as in `get_server_logs`. It has no `min_level`. Each message names its `server`, and each server has its own buffer of 50 messages. Each message's `message_type` uses the same five levels as the server logs; an LSP `Debug` message or a custom type reads `debug`.
 
 ```json
 { "limit": 10 }
 ```
+
+When more than `limit` messages match, the newest are returned, listed oldest first. `server` is applied before the limit.
 
 ## restart_server
 

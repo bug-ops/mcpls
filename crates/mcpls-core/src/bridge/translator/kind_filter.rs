@@ -134,6 +134,8 @@ pub enum Rejection {
 /// # Examples
 ///
 /// ```
+/// use std::assert_matches;
+///
 /// use mcpls_core::bridge::{
 ///     CodeActionKindFilter, KindFilterField, KindFilterInput, Rejection,
 /// };
@@ -141,7 +143,7 @@ pub enum Rejection {
 /// let bad = KindFilterInput::<CodeActionKindFilter>::from("nope".to_owned());
 /// let error = bad.into_known(KindFilterField::KindFilter).unwrap_err();
 /// assert_eq!(error.field, KindFilterField::KindFilter);
-/// assert!(matches!(error.rejection, Rejection::Unknown(_)));
+/// assert_matches!(error.rejection, Rejection::Unknown(_));
 /// assert!(error.to_string().starts_with("Invalid kind_filter: 'nope'"));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]

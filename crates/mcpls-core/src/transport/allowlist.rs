@@ -430,6 +430,15 @@ impl AllowedHost {
         self.port.map(PinnedPort::get)
     }
 
+    /// Whether `authority` names this host, on the pinned port when there is
+    /// one; the same rule `rmcp` applies to `Host`.
+    pub(super) fn admits(&self, authority: &axum::http::uri::Authority) -> bool {
+        authority.host().eq_ignore_ascii_case(&self.host)
+            && self
+                .port()
+                .is_none_or(|port| authority.port_u16() == Some(port))
+    }
+
     /// An IP literal on any port: a client reaching a `:80` or `:443` bind
     /// sends no port in `Host`.
     fn ip_literal(ip: std::net::IpAddr) -> Self {

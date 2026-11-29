@@ -13,6 +13,8 @@ use super::routing::{Capability, IndexingGate};
 use crate::bridge::encoding::{LabelOffsets, PositionEncoding, ServerColumn, Utf16Column};
 use crate::bridge::{ClientPath, Indexed};
 use crate::error::Result;
+use crate::redaction::Redactions;
+use crate::util::truncate_string;
 
 /// Convert LSP `Documentation` to a plain string.
 fn extract_documentation(doc: lsp_types::Documentation) -> String {
@@ -20,6 +22,59 @@ fn extract_documentation(doc: lsp_types::Documentation) -> String {
         lsp_types::Documentation::String(s) => s,
         lsp_types::Documentation::MarkupContent(m) => m.value,
     }
+}
+
+/// Most documentation bytes kept for one completion item, signature or parameter.
+const MAX_DOC_ITEM_BYTES: usize = 512;
+
+/// Most documentation bytes one completion or signature help result carries,
+/// not counting the truncation markers.
+const MAX_DOC_BYTES_PER_CALL: usize = 16 * 1024;
+
+/// Bounds the documentation of one result, spending the per-call budget in
+/// the order the texts appear.
+struct DocBudget<'a> {
+    remaining: usize,
+    truncated: bool,
+    redactions: &'a Redactions,
+}
+
+impl<'a> DocBudget<'a> {
+    const fn new(redactions: &'a Redactions) -> Self {
+        Self {
+            remaining: MAX_DOC_BYTES_PER_CALL,
+            truncated: false,
+            redactions,
+        }
+    }
+
+    /// The text of `doc` cut to [`MAX_DOC_ITEM_BYTES`], or `None` once the
+    /// budget is spent.
+    fn admit(&mut self, doc: Option<lsp_types::Documentation>) -> Option<String> {
+        let mut text = extract_documentation(doc?);
+        // Before the cut: a secret split by it would escape the redaction of the response.
+        self.redactions.redact_in_place(&mut text);
+        let cut = (text.len() > MAX_DOC_ITEM_BYTES).then(|| cut_point(&text));
+        let kept = cut.unwrap_or(text.len());
+        let Some(remaining) = self.remaining.checked_sub(kept) else {
+            self.remaining = 0;
+            self.truncated = true;
+            return None;
+        };
+        self.remaining = remaining;
+        self.truncated |= cut.is_some();
+        Some(truncate_string(text, kept))
+    }
+}
+
+/// Where to cut an over-long `text`: its last blank line in the second half of
+/// the item cap, else the last character boundary within the cap.
+fn cut_point(text: &str) -> usize {
+    let end = text.floor_char_boundary(MAX_DOC_ITEM_BYTES);
+    text[..end]
+        .rfind("\n\n")
+        .filter(|&blank| blank >= MAX_DOC_ITEM_BYTES / 2)
+        .unwrap_or(end)
 }
 
 /// Most completion items returned per call, for every server.
@@ -144,6 +199,7 @@ fn signature_parameters(
     params: Vec<lsp_types::ParameterInformation>,
     signature_label: &str,
     encoding: PositionEncoding,
+    docs: &mut DocBudget<'_>,
 ) -> Vec<SignatureParameter> {
     if params.len() > MAX_SIGNATURE_PARAMETERS {
         tracing::warn!(
@@ -195,7 +251,7 @@ fn signature_parameters(
             };
             SignatureParameter {
                 label,
-                documentation: param.documentation.map(extract_documentation),
+                documentation: docs.admit(param.documentation),
             }
         })
         .collect()
@@ -243,23 +299,25 @@ impl Translator {
             .document_tracker
             .line_text(doc.path(), position.lsp_line())
             .map_or_default(|line| typed_prefix(&line, position.lsp_character()).to_owned());
-        let (items, truncated) = cap_completions(items, &prefix);
+        let (items, capped) = cap_completions(items, &prefix);
 
-        let result = CompletionsResult {
-            items: items
-                .into_iter()
-                .map(|item| Completion {
-                    label: item.label,
-                    kind: item.kind.map(lsp_kind_to_u32),
-                    detail: item.detail,
-                    documentation: item.documentation.map(extract_documentation),
-                })
-                .collect(),
-            truncated,
+        let redactions = self.server_text_redactions();
+        let mut docs = DocBudget::new(&redactions);
+        let items = items
+            .into_iter()
+            .map(|item| Completion {
+                label: item.label,
+                kind: item.kind.map(lsp_kind_to_u32),
+                detail: item.detail,
+                documentation: docs.admit(item.documentation),
+            })
+            .collect();
+
+        Ok(CompletionsResult {
+            items,
+            truncated: capped || docs.truncated,
             positions_degraded: ctx.positions_degraded(),
-        };
-
-        Ok(result)
+        })
     }
 
     /// Handle signature help request (`textDocument/signatureHelp`).
@@ -288,34 +346,41 @@ impl Translator {
             .disclosed_position_request::<lsp_types::SignatureHelpRequest>(&file_path, position, ())
             .await?;
 
-        let result = match response {
-            Some(sig_help) => SignatureHelpResult {
-                signatures: sig_help
+        let redactions = self.server_text_redactions();
+        let mut docs = DocBudget::new(&redactions);
+        let (signatures, active_signature, active_parameter) = match response {
+            Some(sig_help) => (
+                sig_help
                     .signatures
                     .into_iter()
-                    .map(|sig| SignatureInfo {
-                        parameters: signature_parameters(
-                            sig.parameters.unwrap_or_default(),
-                            &sig.label,
-                            ctx.encoding,
-                        ),
-                        documentation: sig.documentation.map(extract_documentation),
-                        label: sig.label,
+                    .map(|sig| {
+                        let documentation = docs.admit(sig.documentation);
+                        SignatureInfo {
+                            parameters: signature_parameters(
+                                sig.parameters.unwrap_or_default(),
+                                &sig.label,
+                                ctx.encoding,
+                                &mut docs,
+                            ),
+                            documentation,
+                            label: sig.label,
+                        }
                     })
                     .collect(),
-                active_signature: sig_help.active_signature,
-                active_parameter: sig_help.active_parameter.and_then(|ap| match ap {
+                sig_help.active_signature,
+                sig_help.active_parameter.and_then(|ap| match ap {
                     lsp_types::ActiveParameter::Int(n) => Some(n),
                     lsp_types::ActiveParameter::Null => None,
                 }),
-                positions_degraded: ctx.positions_degraded(),
-            },
-            None => SignatureHelpResult {
-                signatures: vec![],
-                active_signature: None,
-                active_parameter: None,
-                positions_degraded: ctx.positions_degraded(),
-            },
+            ),
+            None => (vec![], None, None),
+        };
+        let result = SignatureHelpResult {
+            signatures,
+            active_signature,
+            active_parameter,
+            truncated: docs.truncated,
+            positions_degraded: ctx.positions_degraded(),
         };
 
         Ok(Indexed::new(result, indexing))
@@ -906,14 +971,21 @@ mod tests {
         }
     }
 
+    fn parameters_of(
+        params: Vec<lsp_types::ParameterInformation>,
+        label: &str,
+        encoding: PositionEncoding,
+    ) -> Vec<SignatureParameter> {
+        let redactions = Redactions::default();
+        signature_parameters(params, label, encoding, &mut DocBudget::new(&redactions))
+    }
+
     fn one_param(
         param: lsp_types::ParameterInformation,
         label: &str,
         encoding: PositionEncoding,
     ) -> SignatureParameter {
-        signature_parameters(vec![param], label, encoding)
-            .pop()
-            .unwrap()
+        parameters_of(vec![param], label, encoding).pop().unwrap()
     }
 
     /// #511: tuple offsets are in the negotiated encoding's units, so the
@@ -961,6 +1033,95 @@ mod tests {
         assert_eq!(param.label.as_deref(), Some("a: u8"));
     }
 
+    fn doc(text: impl Into<String>) -> lsp_types::Documentation {
+        lsp_types::Documentation::String(text.into())
+    }
+
+    #[test]
+    fn test_doc_budget_cuts_at_a_late_blank_line_and_marks_the_result() {
+        let redactions = Redactions::default();
+        let mut docs = DocBudget::new(&redactions);
+        let head = "a".repeat(300);
+
+        let kept = docs.admit(Some(doc(format!("{head}\n\n{}", "b".repeat(600)))));
+
+        assert_eq!(kept, Some(format!("{head}... (truncated)")));
+        assert!(docs.truncated);
+    }
+
+    #[test]
+    fn test_doc_budget_ignores_an_early_blank_line() {
+        let redactions = Redactions::default();
+        let mut docs = DocBudget::new(&redactions);
+
+        let kept = docs.admit(Some(doc(format!("a\n\n{}", "é".repeat(600)))));
+
+        let kept = kept.unwrap();
+        assert!(kept.starts_with("a\n\néé"));
+        assert!(kept.len() <= MAX_DOC_ITEM_BYTES + "... (truncated)".len());
+    }
+
+    #[test]
+    fn test_doc_budget_keeps_short_documentation_unmarked() {
+        let redactions = Redactions::default();
+        let mut docs = DocBudget::new(&redactions);
+
+        assert_eq!(docs.admit(Some(doc("short"))), Some("short".to_owned()));
+        assert_eq!(docs.admit(None), None);
+        assert!(!docs.truncated);
+    }
+
+    #[test]
+    fn test_doc_budget_redacts_before_cutting() {
+        let secret = "s3cr3t-value-0123456789";
+        let redactions = Redactions::new([("API_TOKEN".to_owned(), secret.to_owned())]);
+        let mut docs = DocBudget::new(&redactions);
+        let lead = "a".repeat(MAX_DOC_ITEM_BYTES - 8);
+
+        let kept = docs
+            .admit(Some(doc(format!("{lead}{secret}{lead}"))))
+            .unwrap();
+
+        assert!(!kept.contains("s3cr"), "{kept}");
+    }
+
+    #[test]
+    fn test_doc_budget_omits_documentation_once_spent() {
+        let redactions = Redactions::default();
+        let mut docs = DocBudget::new(&redactions);
+
+        let kept: Vec<_> = (0..100)
+            .map(|_| docs.admit(Some(doc("d".repeat(9 * 1024)))))
+            .collect();
+
+        let admitted = MAX_DOC_BYTES_PER_CALL / MAX_DOC_ITEM_BYTES;
+        assert!(kept[..admitted].iter().all(Option::is_some));
+        assert!(kept[admitted..].iter().all(Option::is_none));
+        assert_eq!(docs.admit(Some(doc("x"))), None);
+        assert!(docs.truncated);
+    }
+
+    #[test]
+    fn test_signature_help_budget_keeps_labels_and_cuts_documentation() {
+        let label = format!("f({})", "p".repeat(2000));
+        let params = vec![
+            lsp_types::ParameterInformation {
+                label: lsp_types::ParameterInformationLabel::String(label.clone()),
+                documentation: Some(doc("d".repeat(9 * 1024))),
+            };
+            64
+        ];
+
+        let out = parameters_of(params, &label, PositionEncoding::Utf16);
+
+        assert!(
+            out.iter()
+                .all(|p| p.label.as_deref() == Some(label.as_str()))
+        );
+        assert!(out[0].documentation.is_some());
+        assert!(out[63].documentation.is_none());
+    }
+
     #[test]
     fn test_signature_parameter_unresolved_label_is_omitted_when_serialized() {
         let param = one_param(tuple_param(5, 1), "abcdef", PositionEncoding::Utf16);
@@ -974,7 +1135,7 @@ mod tests {
     fn test_signature_parameters_whole_label_pairs_are_bounded() {
         let label = "x".repeat(1000);
         let params = vec![tuple_param(0, 1000); MAX_SIGNATURE_PARAMETERS * 4];
-        let out = signature_parameters(params, &label, PositionEncoding::Utf16);
+        let out = parameters_of(params, &label, PositionEncoding::Utf16);
         assert_eq!(out.len(), MAX_SIGNATURE_PARAMETERS);
         let resolved: usize = out
             .iter()
@@ -999,7 +1160,7 @@ mod tests {
             tuple_param(2, 15),
             tuple_param(8, 15),
         ];
-        let out = signature_parameters(params, label, PositionEncoding::Utf16);
+        let out = parameters_of(params, label, PositionEncoding::Utf16);
         let labels: Vec<_> = out.iter().map(|p| p.label.as_deref()).collect();
         assert_eq!(
             labels,

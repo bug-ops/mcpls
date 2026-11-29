@@ -638,7 +638,7 @@ impl Translator {
 
     /// Every server a restart may address: registered, still expected, or
     /// failed at startup. Sorted by id.
-    fn known_server_ids(&self) -> Vec<ServerId> {
+    pub(super) fn known_server_ids(&self) -> Vec<ServerId> {
         let mut ids: Vec<ServerId> = lock_std(&self.servers).ids().cloned().collect();
         ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         ids

@@ -14,7 +14,7 @@ mcpls writes logs to standard error, so they never mix with the MCP stream on st
 mcpls --log-level debug 2> mcpls-debug.log
 ```
 
-`MCPLS_LOG` accepts `trace`, `debug`, `info`, `warn`, `error`, `off`, or comma-separated `target=level` directives such as `info,mcpls_core=debug`. An unknown level is rejected at startup. Add `--log-json` for JSON lines.
+`MCPLS_LOG` accepts `trace`, `debug`, `info`, `warn`, `error`, `off`, or comma-separated `target=level` directives such as `info,mcpls_core=debug`. An unknown level is rejected at startup. Add `--log-json` for JSON lines. Text logs are coloured only when standard error is a terminal and `NO_COLOR` is unset or empty.
 
 From inside the assistant, the `get_server_logs` tool shows what the language servers logged.
 
@@ -141,12 +141,12 @@ Unknown keys, bad values and unsupported patterns fail at startup with a message
 - A TOML syntax error.
 - A missing `language_id`, `command` or other required field.
 - A `file_patterns` entry in an unsupported form, such as `**/*.{ts,tsx}`, `src/**` or `.eslintrc`.
-- A `workspace.roots` entry that does not exist.
+- A `workspace.roots` entry that does not exist, or that names a file instead of a directory.
 - Two servers for one language without distinct `name` values, or two catch-all servers.
 
 ### Position out of bounds or document not found
 
-Lines and columns start at 1, and the file must exist under a workspace root. Use an absolute path.
+Lines and columns start at 1, and the file must exist under a workspace root. Use an absolute path. A directory passed as `file_path` is rejected with `-32602` as not a regular file.
 
 ## Unexpected results
 
@@ -156,7 +156,7 @@ Check `availability`. `pending` means the server has not published for the file 
 
 ### A tool reports capability_not_advertised
 
-The routed server does not support that feature: for example, type hierarchy on rust-analyzer. Run `get_tool_support` to see coverage per language. If every server for a language lists `handles`, add the routing value the tool needs to one of them ([`handles`](../reference/config.md#handles)).
+The routed server does not support that feature: for example, type hierarchy on rust-analyzer. Run `get_tool_support` to see coverage per language; a `not_started` route says why a server is not running. If every server for a language lists `handles`, add the routing value the tool needs to one of them ([`handles`](../reference/config.md#handles)).
 
 ### enclosing_symbol is not_computed or unavailable
 
@@ -167,7 +167,7 @@ The routed server does not support that feature: for example, type hierarchy on 
 | `file_cap` | Too many distinct files; narrow the query or raise `workspace.max_documents` |
 | `tracker_limit` | The file could not be opened; raise `workspace.max_documents` |
 | `out_of_workspace` | The file is outside every root and is never opened |
-| `deadline` | The 30 second budget ran out before this file |
+| `deadline` | The 30 second budget or the per-call lookup budget ran out |
 
 ### Was not started: the workspace is untrusted
 

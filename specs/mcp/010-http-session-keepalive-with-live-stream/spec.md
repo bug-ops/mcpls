@@ -131,11 +131,11 @@ THEN  the session expires through the mcpls reaper IdleTimeout after the stream 
 | Stateless request path (no `Mcp-Session-Id`, `server/discover`, one service instance per request) | No session, no rmcp session worker and no `keep_alive` apply; behaviour unchanged. Stateless `subscriptions/listen` streams stay governed by `MAX_LISTEN_STREAMS` (#551) |
 | `--http-stream-liveness off` / `StreamLiveness::Disabled` | No probe means no answer signal. FR-008 governs; at minimum the change SHALL NOT make a vanished peer holding an open stream more durable than it is today |
 | Client holds the GET stream open but never answers probes | Stream closed at interval + deadline (90 s); session expires 300 s later via reaper; unchanged (control case) |
-| Client answers probes on a shadow GET stream while the primary is dead | Probe state is per stream and per session (mcp/006 FR-004, FR-007); the primary's timeout closes the standalone stream in rmcp and the session then follows FR-005. A live shadow SHALL NOT keep the session alive on its own [NEEDS CLARIFICATION: shadow streams receive no notifications; confirm `SessionActivity` open-stream counting already treats them as open and whether that is acceptable] |
+| Superseded by #1008 (one standalone stream per session, so no shadow streams): client answers probes on a shadow GET stream while the primary is dead | Probe state is per stream and per session (mcp/006 FR-004, FR-007); the primary's timeout closes the standalone stream in rmcp and the session then follows FR-005. A live shadow SHALL NOT keep the session alive on its own [NEEDS CLARIFICATION: shadow streams receive no notifications; confirm `SessionActivity` open-stream counting already treats them as open and whether that is acceptable] |
 | Open request-wise POST stream whose peer vanished (long tool call, no probe) | Cut `ResponseStreamDeadline` (default 1 hour) after it opens (total lifetime bound), after which the reaper expires the session after the idle timeout; while the write is stuck the cut cannot fire and slot and permit wait for TCP (#600) ([[mcp/012-http-typed-limits-origins-stream-deadline/spec|mcp/012]] FR-008..FR-010, #587) |
 | Long-running request (> 5 min) from a live client | Not expired by rmcp's timer during the wait (it counts as an open stream for the reaper); this is an intended side effect and is covered by the NFR-001 bound for vanished peers |
 | Session never initialized | rmcp `init_timeout` (60 s) is a separate timer and stays as is |
-| Client reconnects its GET with `Last-Event-ID` | Stream open and resume count as activity as today; no regression to the primary/shadow handling of mcp/006 |
+| Client reconnects its GET with `Last-Event-ID` | Stream open and resume count as activity as today; the resume replaces the session's standalone stream (mcp/006 FR-007, #1008) |
 | Probe reply arrives for a session already closed or reaped | Ignored without error (`session_liveness` returns `None`); the client's next POST gets 404 and re-initializes |
 | Clock jump or paused runtime | Expiry uses `tokio::time::Instant`; behaviour as the existing reaper |
 | `IdleTimeout` set lower than the probe interval (internal `HttpConfig::session_idle_timeout`) | Reaper still skips sessions with an open stream, so a short idle timeout does not reap an answering listener. [NEEDS CLARIFICATION: is a minimum ratio to the probe interval worth enforcing at the type level?] |
@@ -193,7 +193,7 @@ Release build with `--features transport-http`, HEAD `ad90190`.
 > - [ ] Issue number: #573
 > - [x] FR-008: the `Disabled`-mode bound: option (b), recorded as a Breaking change
 > - [x] Edge case: a request-wise POST stream held by a vanished peer is bounded by the 1 hour response stream lifetime bound ([[mcp/012-http-typed-limits-origins-stream-deadline/spec|mcp/012]], #587), and by TCP while a write to a non-reading peer is stuck (#600)
-> - [ ] Edge cases: shadow-stream accounting
+> - [x] Edge cases: shadow-stream accounting: moot since #1008, a session holds one standalone stream (mcp/006 FR-007)
 > - [ ] NFR-007: distinct log line for an rmcp-originated expiry
 > - [ ] Whether a CLI/config setting for the session idle timeout is wanted
 

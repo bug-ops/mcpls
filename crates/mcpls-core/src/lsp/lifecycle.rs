@@ -12,11 +12,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use lsp_types::{
-    ClientCapabilities, ClientInfo, DidChangeConfigurationNotification,
+    ClientCapabilities, ClientInfo, CompletionItemKind, DidChangeConfigurationNotification,
     DidChangeConfigurationParams, ExitNotification, GeneralClientCapabilities, InitializeParams,
     InitializeRequest, InitializeResult, InitializedNotification, InitializedParams,
-    PositionEncodingKind, Request, ServerCapabilities, ShutdownRequest, StaleRequestSupportOptions,
-    SymbolKind, WorkspaceFolder,
+    PositionEncodingKind, Request, ResourceOperationKind, ServerCapabilities, ShutdownRequest,
+    StaleRequestSupportOptions, SymbolKind, WorkspaceFolder,
 };
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -200,6 +200,11 @@ fn advertised_symbol_kinds() -> Vec<SymbolKind> {
         .iter()
         .map(|&(kind, _)| kind)
         .collect()
+}
+
+/// Every LSP 3.17 completion item kind, which the result passes through as a number.
+fn advertised_completion_item_kinds() -> Vec<CompletionItemKind> {
+    (1..=25_u32).map(CompletionItemKind::from).collect()
 }
 
 /// Windows-only additions to [`ENV_PASSTHROUGH`].
@@ -974,6 +979,131 @@ impl LspServer {
         }
     }
 
+    /// Code actions as `CodeAction` objects, with `data` and a resolvable `edit`.
+    fn code_action_capabilities() -> lsp_types::CodeActionClientCapabilities {
+        lsp_types::CodeActionClientCapabilities {
+            dynamic_registration: Some(false),
+            data_support: Some(true),
+            resolve_support: Some(lsp_types::ClientCodeActionResolveOptions {
+                properties: vec!["edit".to_string()],
+            }),
+            // Declare supported action kinds so the server returns
+            // CodeAction objects (not just legacy Command objects).
+            code_action_literal_support: Some(lsp_types::ClientCodeActionLiteralOptions {
+                code_action_kind: lsp_types::ClientCodeActionKindOptions {
+                    value_set: std::iter::once(lsp_types::CodeActionKind::Empty)
+                        .chain(
+                            crate::bridge::CodeActionKindFilter::ALL
+                                .map(lsp_types::CodeActionKind::from),
+                        )
+                        .collect(),
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The `textDocument` half of [`Self::client_capabilities`]: one entry per
+    /// request mcpls sends, since a server may gate a provider on it. Never
+    /// declare `diagnostic`, which would flip servers to pull diagnostics.
+    fn text_document_capabilities() -> lsp_types::TextDocumentClientCapabilities {
+        lsp_types::TextDocumentClientCapabilities {
+            completion: Some(lsp_types::CompletionClientCapabilities {
+                dynamic_registration: Some(false),
+                completion_item_kind: Some(lsp_types::ClientCompletionItemOptionsKind {
+                    value_set: Some(advertised_completion_item_kinds()),
+                }),
+                ..Default::default()
+            }),
+            signature_help: Some(lsp_types::SignatureHelpClientCapabilities {
+                dynamic_registration: Some(false),
+                ..Default::default()
+            }),
+            inlay_hint: Some(lsp_types::InlayHintClientCapabilities {
+                dynamic_registration: Some(false),
+                ..Default::default()
+            }),
+            implementation: Some(lsp_types::ImplementationClientCapabilities {
+                dynamic_registration: Some(false),
+                link_support: Some(true),
+            }),
+            type_definition: Some(lsp_types::TypeDefinitionClientCapabilities {
+                dynamic_registration: Some(false),
+                link_support: Some(true),
+            }),
+            // typescript-language-server advertises `callHierarchyProvider` only when declared.
+            call_hierarchy: Some(lsp_types::CallHierarchyClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            type_hierarchy: Some(lsp_types::TypeHierarchyClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            document_highlight: Some(lsp_types::DocumentHighlightClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            formatting: Some(lsp_types::DocumentFormattingClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            range_formatting: Some(lsp_types::DocumentRangeFormattingClientCapabilities {
+                dynamic_registration: Some(false),
+                ..Default::default()
+            }),
+            synchronization: Some(lsp_types::TextDocumentSyncClientCapabilities {
+                dynamic_registration: Some(false),
+                did_save: Some(true),
+                ..Default::default()
+            }),
+            document_symbol: Some(lsp_types::DocumentSymbolClientCapabilities {
+                dynamic_registration: Some(false),
+                symbol_kind: Some(lsp_types::ClientSymbolKindOptions {
+                    value_set: Some(advertised_symbol_kinds()),
+                }),
+                hierarchical_document_symbol_support: Some(true),
+                ..Default::default()
+            }),
+            hover: Some(lsp_types::HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![
+                    lsp_types::MarkupKind::Markdown,
+                    lsp_types::MarkupKind::PlainText,
+                ]),
+            }),
+            definition: Some(lsp_types::DefinitionClientCapabilities {
+                dynamic_registration: Some(false),
+                link_support: Some(true),
+            }),
+            declaration: Some(lsp_types::DeclarationClientCapabilities {
+                dynamic_registration: Some(false),
+                link_support: Some(true),
+            }),
+            references: Some(lsp_types::ReferenceClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            // clangd and typescript-language-server answer `prepareProvider` only
+            // when the client advertises `prepareSupport`.
+            rename: Some(lsp_types::RenameClientCapabilities {
+                dynamic_registration: Some(false),
+                prepare_support: Some(true),
+                prepare_support_default_behavior: Some(
+                    lsp_types::PrepareSupportDefaultBehavior::Identifier,
+                ),
+                ..Default::default()
+            }),
+            folding_range: Some(Self::folding_range_capabilities()),
+            // typescript-language-server publishes nothing unless this object is present;
+            // only `versionSupport`, the one field the diagnostics cache retains.
+            publish_diagnostics: Some(lsp_types::PublishDiagnosticsClientCapabilities {
+                version_support: Some(true),
+                ..Default::default()
+            }),
+            selection_range: Some(lsp_types::SelectionRangeClientCapabilities {
+                dynamic_registration: Some(false),
+            }),
+            code_action: Some(Self::code_action_capabilities()),
+            ..Default::default()
+        }
+    }
+
     /// Build the `capabilities` mcpls advertises in the `initialize`
     /// request, given the configured position-encoding preference order.
     ///
@@ -1012,83 +1142,27 @@ impl LspServer {
                 }),
                 ..Default::default()
             }),
-            text_document: Some(lsp_types::TextDocumentClientCapabilities {
-                synchronization: Some(lsp_types::TextDocumentSyncClientCapabilities {
-                    dynamic_registration: Some(false),
-                    did_save: Some(true),
+            text_document: Some(Self::text_document_capabilities()),
+            workspace: Some(lsp_types::WorkspaceClientCapabilities {
+                workspace_folders: Some(true),
+                configuration: settings.map(|_| true),
+                // No failure handling or change annotations: edits are only described, never applied.
+                workspace_edit: Some(lsp_types::WorkspaceEditClientCapabilities {
+                    document_changes: Some(true),
+                    resource_operations: Some(vec![
+                        ResourceOperationKind::Create,
+                        ResourceOperationKind::Rename,
+                        ResourceOperationKind::Delete,
+                    ]),
                     ..Default::default()
                 }),
-                document_symbol: Some(lsp_types::DocumentSymbolClientCapabilities {
+                symbol: Some(lsp_types::WorkspaceSymbolClientCapabilities {
                     dynamic_registration: Some(false),
                     symbol_kind: Some(lsp_types::ClientSymbolKindOptions {
                         value_set: Some(advertised_symbol_kinds()),
                     }),
-                    hierarchical_document_symbol_support: Some(true),
                     ..Default::default()
                 }),
-                hover: Some(lsp_types::HoverClientCapabilities {
-                    dynamic_registration: Some(false),
-                    content_format: Some(vec![
-                        lsp_types::MarkupKind::Markdown,
-                        lsp_types::MarkupKind::PlainText,
-                    ]),
-                }),
-                definition: Some(lsp_types::DefinitionClientCapabilities {
-                    dynamic_registration: Some(false),
-                    link_support: Some(true),
-                }),
-                declaration: Some(lsp_types::DeclarationClientCapabilities {
-                    dynamic_registration: Some(false),
-                    link_support: Some(true),
-                }),
-                references: Some(lsp_types::ReferenceClientCapabilities {
-                    dynamic_registration: Some(false),
-                }),
-                // clangd and typescript-language-server answer `prepareProvider` only
-                // when the client advertises `prepareSupport`.
-                rename: Some(lsp_types::RenameClientCapabilities {
-                    dynamic_registration: Some(false),
-                    prepare_support: Some(true),
-                    prepare_support_default_behavior: Some(
-                        lsp_types::PrepareSupportDefaultBehavior::Identifier,
-                    ),
-                    ..Default::default()
-                }),
-                folding_range: Some(Self::folding_range_capabilities()),
-                // typescript-language-server publishes nothing unless this object is present;
-                // only `versionSupport`, the one field the diagnostics cache retains.
-                publish_diagnostics: Some(lsp_types::PublishDiagnosticsClientCapabilities {
-                    version_support: Some(true),
-                    ..Default::default()
-                }),
-                selection_range: Some(lsp_types::SelectionRangeClientCapabilities {
-                    dynamic_registration: Some(false),
-                }),
-                code_action: Some(lsp_types::CodeActionClientCapabilities {
-                    dynamic_registration: Some(false),
-                    data_support: Some(true),
-                    resolve_support: Some(lsp_types::ClientCodeActionResolveOptions {
-                        properties: vec!["edit".to_string()],
-                    }),
-                    // Declare supported action kinds so the server returns
-                    // CodeAction objects (not just legacy Command objects).
-                    code_action_literal_support: Some(lsp_types::ClientCodeActionLiteralOptions {
-                        code_action_kind: lsp_types::ClientCodeActionKindOptions {
-                            value_set: std::iter::once(lsp_types::CodeActionKind::Empty)
-                                .chain(
-                                    crate::bridge::CodeActionKindFilter::ALL
-                                        .map(lsp_types::CodeActionKind::from),
-                                )
-                                .collect(),
-                        },
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            workspace: Some(lsp_types::WorkspaceClientCapabilities {
-                workspace_folders: Some(true),
-                configuration: settings.map(|_| true),
                 ..Default::default()
             }),
             // Required per LSP 3.17 before a server may send $/progress at all -- see this fn's doc.
@@ -1686,7 +1760,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::bridge::PositionEncoding;
+    use crate::bridge::{Capability, PositionEncoding};
     use crate::config::{FilePattern, HostOs, LanguageId, TimeoutSecs, ToolSet};
     use crate::lsp::JsonRpcError;
 
@@ -1851,6 +1925,188 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    /// Exhaustive on purpose: a new [`Capability`] does not compile until the
+    /// client capability of its request is named here.
+    #[test]
+    fn test_client_capabilities_declare_the_request_of_every_capability() {
+        let capabilities = LspServer::client_capabilities(&PositionEncodings::DEFAULT, None);
+        let text = capabilities.text_document.unwrap();
+        let symbol = capabilities.workspace.unwrap().symbol;
+
+        for capability in Capability::ALL {
+            let declared = match capability {
+                Capability::Completions => text.completion.is_some(),
+                Capability::SignatureHelp => text.signature_help.is_some(),
+                Capability::InlayHints => text.inlay_hint.is_some(),
+                Capability::Hover => text.hover.is_some(),
+                Capability::Definition => text.definition.is_some(),
+                Capability::References => text.references.is_some(),
+                Capability::Implementation => text.implementation.is_some(),
+                Capability::TypeDefinition => text.type_definition.is_some(),
+                Capability::CallHierarchy => text.call_hierarchy.is_some(),
+                Capability::Rename => text.rename.is_some(),
+                Capability::FormatDocument => text.formatting.is_some(),
+                Capability::CodeActions => text.code_action.is_some(),
+                Capability::DocumentSymbols => text.document_symbol.is_some(),
+                Capability::WorkspaceSymbols => symbol.is_some(),
+                Capability::Declaration => text.declaration.is_some(),
+                Capability::TypeHierarchy => text.type_hierarchy.is_some(),
+                Capability::PrepareRename => text
+                    .rename
+                    .as_ref()
+                    .is_some_and(|rename| rename.prepare_support == Some(true)),
+                Capability::DocumentHighlights => text.document_highlight.is_some(),
+                Capability::FormatRange => text.range_formatting.is_some(),
+                Capability::SelectionRange => text.selection_range.is_some(),
+                Capability::FoldingRange => text.folding_range.is_some(),
+            };
+            assert!(declared, "{capability:?}");
+        }
+    }
+
+    #[test]
+    fn test_client_capabilities_declare_every_symbol_and_completion_item_kind() {
+        let capabilities = LspServer::client_capabilities(&PositionEncodings::DEFAULT, None);
+
+        let symbol_kinds = capabilities
+            .workspace
+            .and_then(|w| w.symbol)
+            .and_then(|s| s.symbol_kind)
+            .and_then(|k| k.value_set);
+        assert_eq!(symbol_kinds, Some(advertised_symbol_kinds()));
+        let item_kinds = capabilities
+            .text_document
+            .and_then(|t| t.completion)
+            .and_then(|c| c.completion_item_kind)
+            .and_then(|k| k.value_set)
+            .unwrap();
+        assert_eq!(item_kinds.len(), 25);
+        assert!(
+            !item_kinds
+                .iter()
+                .any(|kind| matches!(kind, CompletionItemKind::Custom(_)))
+        );
+    }
+
+    #[test]
+    fn test_client_capabilities_declare_document_changes_and_file_operations() {
+        let edit = LspServer::client_capabilities(&PositionEncodings::DEFAULT, None)
+            .workspace
+            .and_then(|w| w.workspace_edit)
+            .unwrap();
+
+        assert_eq!(edit.document_changes, Some(true));
+        assert_eq!(
+            edit.resource_operations,
+            Some(vec![
+                ResourceOperationKind::Create,
+                ResourceOperationKind::Rename,
+                ResourceOperationKind::Delete,
+            ])
+        );
+    }
+
+    fn expected_text_document_capabilities() -> serde_json::Value {
+        let unregistered = serde_json::json!({ "dynamicRegistration": false });
+        let linked = serde_json::json!({ "dynamicRegistration": false, "linkSupport": true });
+        let symbol_kinds: Vec<u32> = (1..=26).collect();
+        let completion_item_kinds: Vec<u32> = (1..=25).collect();
+        serde_json::json!({
+        "synchronization": { "dynamicRegistration": false, "didSave": true },
+        "completion": {
+            "dynamicRegistration": false,
+            "completionItemKind": { "valueSet": completion_item_kinds },
+        },
+        "hover": {
+            "dynamicRegistration": false,
+            "contentFormat": ["markdown", "plaintext"],
+        },
+        "signatureHelp": unregistered,
+        "declaration": linked,
+        "definition": linked,
+        "typeDefinition": linked,
+        "implementation": linked,
+        "references": unregistered,
+        "documentHighlight": unregistered,
+        "documentSymbol": {
+            "dynamicRegistration": false,
+            "symbolKind": { "valueSet": symbol_kinds },
+            "hierarchicalDocumentSymbolSupport": true,
+        },
+        "codeAction": {
+            "dynamicRegistration": false,
+            "dataSupport": true,
+            "resolveSupport": { "properties": ["edit"] },
+            "codeActionLiteralSupport": {
+                "codeActionKind": { "valueSet": [
+                    "",
+                    "quickfix",
+                    "refactor",
+                    "refactor.extract",
+                    "refactor.inline",
+                    "refactor.move",
+                    "refactor.rewrite",
+                    "source",
+                    "source.organizeImports",
+                    "source.fixAll",
+                ] },
+            },
+        },
+        "formatting": unregistered,
+        "rangeFormatting": unregistered,
+        "rename": {
+            "dynamicRegistration": false,
+            "prepareSupport": true,
+            "prepareSupportDefaultBehavior": 1,
+        },
+        "foldingRange": {
+            "dynamicRegistration": false,
+            "lineFoldingOnly": false,
+            "foldingRangeKind": { "valueSet": ["comment", "imports", "region"] },
+            "foldingRange": { "collapsedText": true },
+        },
+        "selectionRange": unregistered,
+        "publishDiagnostics": { "versionSupport": true },
+        "callHierarchy": unregistered,
+        "typeHierarchy": unregistered,
+        "inlayHint": unregistered,
+        })
+    }
+
+    /// The whole `initialize` capability object, so that dropping or adding any
+    /// field is a deliberate change.
+    #[test]
+    fn test_client_capabilities_match_the_declared_object() {
+        let capabilities = LspServer::client_capabilities(&PositionEncodings::DEFAULT, None);
+
+        let symbol_kinds: Vec<u32> = (1..=26).collect();
+        let retried: Vec<String> = CONTENT_MODIFIED_RETRY_METHODS
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let expected = serde_json::json!({
+            "general": {
+                "positionEncodings": ["utf-8", "utf-16"],
+                "staleRequestSupport": { "cancel": false, "retryOnContentModified": retried },
+            },
+            "textDocument": expected_text_document_capabilities(),
+            "workspace": {
+                "workspaceFolders": true,
+                "workspaceEdit": {
+                    "documentChanges": true,
+                    "resourceOperations": ["create", "rename", "delete"],
+                },
+                "symbol": {
+                    "dynamicRegistration": false,
+                    "symbolKind": { "valueSet": symbol_kinds },
+                },
+            },
+            "window": { "workDoneProgress": true },
+            "experimental": { "serverStatusNotification": true },
+        });
+        assert_eq!(serde_json::to_value(capabilities).unwrap(), expected);
     }
 
     #[test]

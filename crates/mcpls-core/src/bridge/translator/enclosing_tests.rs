@@ -394,6 +394,39 @@ async fn test_references_out_of_workspace_location_is_not_opened() {
     expect_no_more_requests(&mut fx.server).await;
 }
 
+/// Many items under one deep symbol chain spend the call's `name_path` budget:
+/// later items keep only the innermost name and the summary says so.
+#[tokio::test]
+async fn test_references_past_the_name_path_budget_report_cut_short() {
+    let mut fx = fixture(full_caps(), None);
+    let main = fx.write("main.rs", "fn main() {}\n");
+    let file = fx.write("a.rs", "fn a() {}\n");
+    let span = lsp_range((0, 0), (0, 10));
+    let name = "n".repeat(256);
+    let chain = (0..8).fold(Vec::new(), |children, _| {
+        vec![document_symbol(&name, &span, &children)]
+    });
+    let items = 600;
+    let references: Vec<Value> = (0..items).map(|_| location(&file_uri(&file), 0)).collect();
+
+    let result = run_references(
+        &mut fx,
+        &main,
+        LocationContext::EnclosingSymbol,
+        json!(references),
+        vec![("a.rs", Some(json!(chain)))],
+    )
+    .await;
+
+    let segments = |index| match outcome(&result, index) {
+        EnclosingSymbolOutcome::Resolved(symbol) => symbol.name_path.len(),
+        other => panic!("unresolved: {other:?}"),
+    };
+    assert_eq!(segments(0), 8);
+    assert_eq!(segments(items - 1), 1);
+    assert!(result.enrichment.unwrap().cut_short);
+}
+
 #[tokio::test]
 async fn test_references_file_cap_skips_later_files_and_reports_cut_short() {
     let limits = ResourceLimits {

@@ -19,7 +19,7 @@ related:
 > [!info] Metadata
 > **Type**: enhancement (retroactive)
 > **Priority**: P3
-> **Issues**: #905, #904 (shipped in #908, #923, #920)
+> **Issues**: #905, #904 (shipped in #908, #923, #920); #1014
 
 ## 1. Overview
 
@@ -46,6 +46,8 @@ CI and the release workflow fail on those defects before a tag is published.
 | FR-004 | THE script SHALL have a self-test, `scripts/test-check-release-bump.sh`, run in CI and shellchecked | must |
 | FR-005 | CI SHALL run `scripts/check-tracing-messages.py`, which rejects a production `trace!`/`debug!`/`info!`/`warn!`/`error!`/`event!` whose message is not a constant literal (values belong in structured fields; test modules are exempt), and `scripts/test-check-tracing-messages.sh` as its self-test | must |
 | FR-006 | LINT suppressions SHALL be `#[expect(.., reason = ..)]`, with `clippy::allow_attributes` enabled so a stale suppression fails the build, and the workspace SHALL deny the cargo lint `unused_dependencies` | must |
+| FR-007 | A weekly and manually dispatchable job (not a required check) SHALL run `cargo update` for the workspace and the fuzz crate, then build and test the workspace with all features and check the fuzz crate, so a newer compatible dependency release that breaks the build is found (#1014, #954). A patch release of the 0.10 line carrying the #954 fix is tracked in #1024 | must |
+| FR-008 | THE test suite SHALL fail on an unbounded repetition of the position-conversion pass (test-only work counters) and on a changed set of declared client capabilities (#1014) | must |
 
 ## 3. Non-Functional Requirements
 

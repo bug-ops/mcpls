@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use lsp_types::{Diagnostic as LspDiagnostic, Uri};
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -27,7 +27,7 @@ use bounds::{MAX_ENTRY_TEXT_BYTES, cap_diagnostics_entry_size};
 use pulled_index::{PulledIndex, point};
 pub use pulled_index::{ReportedSeverity, reported_code};
 
-/// Maximum number of log entries to store.
+/// Maximum number of log entries stored per server.
 const MAX_LOG_ENTRIES: usize = 100;
 
 /// Global budget for distinct-URI diagnostic entries, shared work-conservingly
@@ -505,7 +505,7 @@ pub fn diagnostics_cache_key(uri: &DiagnosticsResourceUri) -> Option<Diagnostics
 /// far a misbehaving server can fan a single file out.
 const MAX_SOURCES_PER_FILE: usize = 8;
 
-/// Maximum number of server messages to store.
+/// Maximum number of server messages stored per server.
 const MAX_SERVER_MESSAGES: usize = 50;
 
 /// Most empty-entry removals remembered for replay on `subscriptions/listen`:
@@ -909,15 +909,23 @@ impl DiagnosticSources {
     }
 }
 
+/// Wire schema of a [`Timestamp`] field: an RFC 3339 string.
+fn date_time_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({ "type": "string", "format": "date-time" })
+}
+
 /// A log entry from the LSP server.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LogEntry {
+    /// Id of the server that sent the entry.
+    pub server: ServerId,
     /// Log level.
     pub level: LogLevel,
     /// Log message.
     pub message: String,
     /// Timestamp when the log was received.
-    pub timestamp: DateTime<Utc>,
+    #[schemars(schema_with = "date_time_schema")]
+    pub timestamp: Timestamp,
 }
 
 /// Severity of a server log or message, mirroring the LSP `MessageType` levels.
@@ -983,12 +991,51 @@ impl From<lsp_types::MessageType> for LogLevel {
 /// A message from the LSP server.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ServerMessage {
+    /// Id of the server that sent the message.
+    pub server: ServerId,
     /// Message type.
     pub message_type: LogLevel,
     /// Message content.
     pub message: String,
     /// Timestamp when the message was received.
-    pub timestamp: DateTime<Utc>,
+    #[schemars(schema_with = "date_time_schema")]
+    pub timestamp: Timestamp,
+}
+
+/// Entries of one kind, at most `CAP` per server so a chatty server evicts only
+/// its own, merged back into arrival order on read.
+#[derive(Debug)]
+struct ServerFeed<T, const CAP: usize> {
+    next_seq: u64,
+    by_server: HashMap<ServerId, VecDeque<(u64, T)>>,
+}
+
+impl<T, const CAP: usize> ServerFeed<T, CAP> {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            by_server: HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, server: ServerId, entry: T) {
+        let queue = self.by_server.entry(server).or_default();
+        if queue.len() >= CAP {
+            queue.pop_front();
+        }
+        queue.push_back((self.next_seq, entry));
+        self.next_seq = self.next_seq.saturating_add(1);
+    }
+
+    /// Oldest first; the entries of `server` only when it is given.
+    fn entries(&self, server: Option<&ServerId>) -> Vec<&T> {
+        let mut entries: Vec<&(u64, T)> = server.map_or_else(
+            || self.by_server.values().flatten().collect(),
+            |server| self.by_server.get(server).into_iter().flatten().collect(),
+        );
+        entries.sort_unstable_by_key(|(seq, _)| *seq);
+        entries.into_iter().map(|(_, entry)| entry).collect()
+    }
 }
 
 /// Cache for LSP server notifications.
@@ -1065,10 +1112,10 @@ pub struct NotificationCache {
     /// Tracker whose synced versions tell whether a push supersedes a pulled
     /// slot; see [`Self::attach_documents`].
     documents: Option<Arc<DocumentTracker>>,
-    /// Recent log entries (FIFO queue with max size).
-    logs: VecDeque<LogEntry>,
-    /// Recent server messages (FIFO queue with max size).
-    messages: VecDeque<ServerMessage>,
+    /// Recent log entries, bounded per server.
+    logs: ServerFeed<LogEntry, MAX_LOG_ENTRIES>,
+    /// Recent server messages, bounded per server.
+    messages: ServerFeed<ServerMessage, MAX_SERVER_MESSAGES>,
     /// Server ids whose `textDocument/publishDiagnostics` push notifications
     /// are known to be dark: `Translator::respawn_if_dead` replaced a crashed
     /// process for this id, and the replacement's notification receiver is
@@ -1111,8 +1158,8 @@ impl NotificationCache {
             recent_evictions: EvictionRecord::default(),
             eviction_marks: EvictionMarks::default(),
             documents: None,
-            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
-            messages: VecDeque::with_capacity(MAX_SERVER_MESSAGES),
+            logs: ServerFeed::new(),
+            messages: ServerFeed::new(),
             push_degraded: HashSet::new(),
             indexing: IndexingTracker::new(),
         }
@@ -2084,38 +2131,63 @@ impl NotificationCache {
         keys
     }
 
-    /// Store a log entry.
+    /// Drops every pushed and pulled entry of the file `uri` names, whatever
+    /// spelling it was published under, for a file that no longer exists.
     ///
-    /// Maintains a maximum of `MAX_LOG_ENTRIES` entries, removing oldest when full.
-    /// `message` is truncated to `MAX_ENTRY_TEXT_BYTES` before storing.
-    pub(crate) fn store_log(&mut self, level: LogLevel, message: String) {
-        let entry = LogEntry {
-            level,
-            message: truncate_string(message, MAX_ENTRY_TEXT_BYTES),
-            timestamp: Utc::now(),
-        };
-
-        if self.logs.len() >= MAX_LOG_ENTRIES {
-            self.logs.pop_front();
+    /// An empty entry stays replayable to a late `subscriptions/listen`, and
+    /// capacity eviction marks are left alone. Returns whether anything was
+    /// removed, so the caller knows whether to announce the resource.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsp_types::Uri;
+    /// use mcpls_core::bridge::NotificationCache;
+    ///
+    /// let mut cache = NotificationCache::new();
+    /// assert!(!cache.forget_file(&Uri::from("file:///gone.rs".to_owned())));
+    /// ```
+    pub fn forget_file(&mut self, uri: &Uri) -> bool {
+        let keys = self.source_keys(&DiagnosticsKey::of(uri));
+        for key in &keys {
+            self.evict_entry(key);
         }
-        self.logs.push_back(entry);
+        !keys.is_empty()
     }
 
-    /// Store a server message.
+    /// Store a log entry sent by `server`.
     ///
-    /// Maintains a maximum of `MAX_SERVER_MESSAGES` entries, removing oldest when full.
-    /// `message` is truncated to `MAX_ENTRY_TEXT_BYTES` before storing.
-    pub(crate) fn store_message(&mut self, message_type: LogLevel, message: String) {
+    /// Maintains a maximum of `MAX_LOG_ENTRIES` entries per server, removing
+    /// that server's oldest when full. `message` is truncated to
+    /// `MAX_ENTRY_TEXT_BYTES` before storing.
+    pub(crate) fn store_log(&mut self, server: &ServerId, level: LogLevel, message: String) {
+        let entry = LogEntry {
+            server: server.clone(),
+            level,
+            message: truncate_string(message, MAX_ENTRY_TEXT_BYTES),
+            timestamp: Timestamp::now(),
+        };
+        self.logs.push(server.clone(), entry);
+    }
+
+    /// Store a message sent by `server`.
+    ///
+    /// Maintains a maximum of `MAX_SERVER_MESSAGES` entries per server,
+    /// removing that server's oldest when full. `message` is truncated to
+    /// `MAX_ENTRY_TEXT_BYTES` before storing.
+    pub(crate) fn store_message(
+        &mut self,
+        server: &ServerId,
+        message_type: LogLevel,
+        message: String,
+    ) {
         let msg = ServerMessage {
+            server: server.clone(),
             message_type,
             message: truncate_string(message, MAX_ENTRY_TEXT_BYTES),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         };
-
-        if self.messages.len() >= MAX_SERVER_MESSAGES {
-            self.messages.pop_front();
-        }
-        self.messages.push_back(msg);
+        self.messages.push(server.clone(), msg);
     }
 
     /// Record a workspace-readiness signal from an unrecognized/custom LSP
@@ -2164,6 +2236,13 @@ impl NotificationCache {
     /// [`crate::bridge::indexing::IndexingTracker::set_policy`].
     pub(crate) fn set_indexing_policy(&mut self, server_id: ServerId, policy: IndexingPolicy) {
         self.indexing.set_policy(server_id, policy);
+    }
+
+    /// Whether a `$/progress` overlap of a request to `server_id` is worth
+    /// waiting out -- see
+    /// [`crate::bridge::indexing::IndexingTracker::progress_settles`].
+    pub(crate) fn progress_settles(&self, server_id: &ServerId) -> bool {
+        self.indexing.progress_settles(server_id)
     }
 
     /// Current tracked workspace-indexing readiness for `server_id`.
@@ -2217,6 +2296,22 @@ impl NotificationCache {
         self.entries
             .get(&SlotKey::pushed(DiagnosticsKey::of(uri)))
             .map(CachedEntry::info)
+    }
+
+    /// The pushed publishes `server` made for the file `uri` names, under
+    /// every spelling, each as the server sent it (at most 8, unmerged).
+    pub(crate) fn pushed_diagnostics_of(
+        &self,
+        uri: &Uri,
+        server: &ServerId,
+    ) -> Vec<DiagnosticInfo> {
+        self.source_keys(&DiagnosticsKey::of(uri))
+            .into_iter()
+            .filter(|key| key.provenance == Provenance::Pushed)
+            .filter_map(|key| self.entries.get(&key))
+            .filter(|entry| entry.owner == *server)
+            .map(CachedEntry::info)
+            .collect()
     }
 
     /// Snapshot of every entry cached for the file `uri` names, to be
@@ -2333,18 +2428,32 @@ impl NotificationCache {
             .map(|entry| &entry.owner)
     }
 
-    /// All stored log entries.
-    #[inline]
+    /// Stored log entries, oldest first; only those of `server` when given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcpls_core::bridge::NotificationCache;
+    ///
+    /// assert!(NotificationCache::new().logs(None).is_empty());
+    /// ```
     #[must_use]
-    pub const fn logs(&self) -> &VecDeque<LogEntry> {
-        &self.logs
+    pub fn logs(&self, server: Option<&ServerId>) -> Vec<&LogEntry> {
+        self.logs.entries(server)
     }
 
-    /// All stored server messages.
-    #[inline]
+    /// Stored server messages, oldest first; only those of `server` when given.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcpls_core::bridge::NotificationCache;
+    ///
+    /// assert!(NotificationCache::new().messages(None).is_empty());
+    /// ```
     #[must_use]
-    pub const fn messages(&self) -> &VecDeque<ServerMessage> {
-        &self.messages
+    pub fn messages(&self, server: Option<&ServerId>) -> Vec<&ServerMessage> {
+        self.messages.entries(server)
     }
 
     /// Clear all diagnostics owned by a single server.
@@ -2519,7 +2628,7 @@ impl NotificationCache {
     #[must_use]
     #[cfg(test)]
     pub(crate) fn logs_count(&self) -> usize {
-        self.logs.len()
+        self.logs(None).len()
     }
 
     /// Get the number of stored server messages.
@@ -2527,7 +2636,7 @@ impl NotificationCache {
     #[must_use]
     #[cfg(test)]
     pub(crate) fn messages_count(&self) -> usize {
-        self.messages.len()
+        self.messages(None).len()
     }
 }
 
@@ -2620,6 +2729,33 @@ mod tests {
     /// is left at its default of `1` (full `MAX_DIAGNOSTIC_ENTRIES` budget).
     fn test_server() -> ServerId {
         ServerId::from_static("test-server")
+    }
+
+    #[test]
+    fn a_chatty_server_evicts_only_its_own_entries_and_the_merge_keeps_arrival_order() {
+        let (chatty, quiet) = (test_server(), ServerId::from_static("python"));
+        let mut cache = NotificationCache::new();
+        cache.store_log(&quiet, LogLevel::Info, "first".to_owned());
+        for i in 0..MAX_LOG_ENTRIES * 2 {
+            cache.store_log(&chatty, LogLevel::Info, format!("chatty {i}"));
+        }
+        cache.store_log(&quiet, LogLevel::Info, "last".to_owned());
+
+        let all = cache.logs(None);
+        let quiet_only: Vec<_> = cache
+            .logs(Some(&quiet))
+            .into_iter()
+            .map(|entry| (entry.server.clone(), entry.message.as_str()))
+            .collect();
+
+        assert_eq!(all.len(), MAX_LOG_ENTRIES + 2);
+        assert_eq!(all[0].message, "first");
+        assert_eq!(all[1].message, format!("chatty {MAX_LOG_ENTRIES}"));
+        assert_eq!(all[all.len() - 1].message, "last");
+        assert_eq!(
+            quiet_only,
+            [(quiet.clone(), "first"), (quiet.clone(), "last")]
+        );
     }
 
     #[test]
@@ -3225,13 +3361,49 @@ mod tests {
     }
 
     #[test]
+    fn test_forget_file_removes_pushed_and_pulled_entries_of_one_file() {
+        let mut cache = NotificationCache::new();
+        let gone = Uri::from("file:///gone.rs");
+        let kept = Uri::from("file:///kept.rs");
+        for uri in [&gone, &kept] {
+            cache.store_published_diagnostics(
+                &test_server(),
+                &PublishedDiagnosticsUri::for_test(uri.clone(), uri.clone()),
+                None,
+                Vec::new(),
+            );
+        }
+        cache.store_pulled_for_test(&test_server(), &gone, Vec::new());
+
+        assert!(cache.forget_file(&gone));
+
+        assert!(!cache.has_diagnostics(&gone));
+        assert!(cache.has_diagnostics(&kept));
+        assert!(!cache.forget_file(&gone));
+        cache.assert_consistent();
+    }
+
+    #[test]
+    fn test_log_timestamp_round_trips_as_rfc3339() {
+        let mut cache = NotificationCache::new();
+        cache.store_log(&test_server(), LogLevel::Info, "x".to_string());
+        let entry = &cache.logs(None)[0];
+
+        let json = serde_json::to_value(entry).unwrap();
+        let text = json["timestamp"].as_str().unwrap();
+        assert!(text.ends_with('Z'), "{text}");
+        let back: LogEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(back.timestamp, entry.timestamp);
+    }
+
+    #[test]
     fn test_store_and_get_logs() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error message".to_string());
-        cache.store_log(LogLevel::Info, "info message".to_string());
+        cache.store_log(&test_server(), LogLevel::Error, "error message".to_string());
+        cache.store_log(&test_server(), LogLevel::Info, "info message".to_string());
 
-        let logs = cache.logs();
+        let logs = cache.logs(None);
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[0].level, LogLevel::Error);
         assert_eq!(logs[0].message, "error message");
@@ -3245,16 +3417,16 @@ mod tests {
 
         // Add more than MAX_LOG_ENTRIES
         for i in 0..MAX_LOG_ENTRIES + 10 {
-            cache.store_log(LogLevel::Info, format!("message {i}"));
+            cache.store_log(&test_server(), LogLevel::Info, format!("message {i}"));
         }
 
         assert_eq!(cache.logs_count(), MAX_LOG_ENTRIES);
 
         // Oldest entries should be removed (FIFO)
-        let logs = cache.logs();
-        assert_eq!(logs.front().unwrap().message, "message 10");
+        let logs = cache.logs(None);
+        assert_eq!(logs.first().unwrap().message, "message 10");
         assert_eq!(
-            logs.back().unwrap().message,
+            logs.last().unwrap().message,
             format!("message {}", MAX_LOG_ENTRIES + 9)
         );
     }
@@ -3267,9 +3439,9 @@ mod tests {
         let mut cache = NotificationCache::new();
         let oversized = "a".repeat(MAX_ENTRY_TEXT_BYTES + 100);
 
-        cache.store_log(LogLevel::Info, oversized.clone());
+        cache.store_log(&test_server(), LogLevel::Info, oversized.clone());
 
-        let stored = &cache.logs()[0].message;
+        let stored = &cache.logs(None)[0].message;
         assert!(stored.len() < oversized.len());
         assert!(stored.ends_with("... (truncated)"));
     }
@@ -3279,19 +3451,19 @@ mod tests {
         let mut cache = NotificationCache::new();
         let message = "a".repeat(MAX_ENTRY_TEXT_BYTES);
 
-        cache.store_log(LogLevel::Info, message.clone());
+        cache.store_log(&test_server(), LogLevel::Info, message.clone());
 
-        assert_eq!(cache.logs()[0].message, message);
+        assert_eq!(cache.logs(None)[0].message, message);
     }
 
     #[test]
     fn test_store_and_get_messages() {
         let mut cache = NotificationCache::new();
 
-        cache.store_message(LogLevel::Error, "error msg".to_string());
-        cache.store_message(LogLevel::Warning, "warning msg".to_string());
+        cache.store_message(&test_server(), LogLevel::Error, "error msg".to_string());
+        cache.store_message(&test_server(), LogLevel::Warning, "warning msg".to_string());
 
-        let messages = cache.messages();
+        let messages = cache.messages(None);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].message_type, LogLevel::Error);
         assert_eq!(messages[0].message, "error msg");
@@ -3305,16 +3477,16 @@ mod tests {
 
         // Add more than MAX_SERVER_MESSAGES
         for i in 0..MAX_SERVER_MESSAGES + 10 {
-            cache.store_message(LogLevel::Info, format!("message {i}"));
+            cache.store_message(&test_server(), LogLevel::Info, format!("message {i}"));
         }
 
         assert_eq!(cache.messages_count(), MAX_SERVER_MESSAGES);
 
         // Oldest entries should be removed (FIFO)
-        let messages = cache.messages();
-        assert_eq!(messages.front().unwrap().message, "message 10");
+        let messages = cache.messages(None);
+        assert_eq!(messages.first().unwrap().message, "message 10");
         assert_eq!(
-            messages.back().unwrap().message,
+            messages.last().unwrap().message,
             format!("message {}", MAX_SERVER_MESSAGES + 9)
         );
     }
@@ -3325,9 +3497,9 @@ mod tests {
         let mut cache = NotificationCache::new();
         let oversized = "a".repeat(MAX_ENTRY_TEXT_BYTES + 100);
 
-        cache.store_message(LogLevel::Info, oversized.clone());
+        cache.store_message(&test_server(), LogLevel::Info, oversized.clone());
 
-        let stored = &cache.messages()[0].message;
+        let stored = &cache.messages(None)[0].message;
         assert!(stored.len() < oversized.len());
         assert!(stored.ends_with("... (truncated)"));
     }
@@ -3336,12 +3508,12 @@ mod tests {
     fn test_log_levels() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Error, "error".to_string());
-        cache.store_log(LogLevel::Warning, "warning".to_string());
-        cache.store_log(LogLevel::Info, "info".to_string());
-        cache.store_log(LogLevel::Debug, "debug".to_string());
+        cache.store_log(&test_server(), LogLevel::Error, "error".to_string());
+        cache.store_log(&test_server(), LogLevel::Warning, "warning".to_string());
+        cache.store_log(&test_server(), LogLevel::Info, "info".to_string());
+        cache.store_log(&test_server(), LogLevel::Debug, "debug".to_string());
 
-        let logs = cache.logs();
+        let logs = cache.logs(None);
         assert_eq!(logs[0].level, LogLevel::Error);
         assert_eq!(logs[1].level, LogLevel::Warning);
         assert_eq!(logs[2].level, LogLevel::Info);
@@ -3352,12 +3524,12 @@ mod tests {
     fn test_message_types() {
         let mut cache = NotificationCache::new();
 
-        cache.store_message(LogLevel::Error, "error".to_string());
-        cache.store_message(LogLevel::Warning, "warning".to_string());
-        cache.store_message(LogLevel::Info, "info".to_string());
-        cache.store_message(LogLevel::Log, "log".to_string());
+        cache.store_message(&test_server(), LogLevel::Error, "error".to_string());
+        cache.store_message(&test_server(), LogLevel::Warning, "warning".to_string());
+        cache.store_message(&test_server(), LogLevel::Info, "info".to_string());
+        cache.store_message(&test_server(), LogLevel::Log, "log".to_string());
 
-        let messages = cache.messages();
+        let messages = cache.messages(None);
         assert_eq!(messages[0].message_type, LogLevel::Error);
         assert_eq!(messages[1].message_type, LogLevel::Warning);
         assert_eq!(messages[2].message_type, LogLevel::Info);
@@ -3394,12 +3566,12 @@ mod tests {
     #[test]
     fn test_log_entry_and_server_message_serialize_levels_lowercase() {
         let mut cache = NotificationCache::new();
-        cache.store_log(LogLevel::Log, "l".to_string());
-        cache.store_message(LogLevel::Debug, "m".to_string());
+        cache.store_log(&test_server(), LogLevel::Log, "l".to_string());
+        cache.store_message(&test_server(), LogLevel::Debug, "m".to_string());
 
-        let entry = serde_json::to_value(&cache.logs()[0]).unwrap();
+        let entry = serde_json::to_value(cache.logs(None)[0]).unwrap();
         assert_eq!(entry["level"], "log");
-        let message = serde_json::to_value(&cache.messages()[0]).unwrap();
+        let message = serde_json::to_value(cache.messages(None)[0]).unwrap();
         assert_eq!(message["message_type"], "debug");
     }
 
@@ -3416,11 +3588,11 @@ mod tests {
     fn test_timestamp_ordering() {
         let mut cache = NotificationCache::new();
 
-        cache.store_log(LogLevel::Info, "first".to_string());
+        cache.store_log(&test_server(), LogLevel::Info, "first".to_string());
         std::thread::sleep(std::time::Duration::from_millis(10));
-        cache.store_log(LogLevel::Info, "second".to_string());
+        cache.store_log(&test_server(), LogLevel::Info, "second".to_string());
 
-        let logs = cache.logs();
+        let logs = cache.logs(None);
         assert!(logs[0].timestamp < logs[1].timestamp);
     }
 
@@ -3498,13 +3670,13 @@ mod tests {
         let mut cache = NotificationCache::new();
 
         for i in 0..MAX_LOG_ENTRIES {
-            cache.store_log(LogLevel::Info, format!("message {i}"));
+            cache.store_log(&test_server(), LogLevel::Info, format!("message {i}"));
         }
         assert_eq!(cache.logs_count(), MAX_LOG_ENTRIES);
 
-        cache.store_log(LogLevel::Info, "overflow".to_string());
+        cache.store_log(&test_server(), LogLevel::Info, "overflow".to_string());
         assert_eq!(cache.logs_count(), MAX_LOG_ENTRIES);
-        assert_eq!(cache.logs().front().unwrap().message, "message 1");
+        assert_eq!(cache.logs(None).first().unwrap().message, "message 1");
     }
 
     #[test]
@@ -3512,13 +3684,13 @@ mod tests {
         let mut cache = NotificationCache::new();
 
         for i in 0..MAX_SERVER_MESSAGES {
-            cache.store_message(LogLevel::Info, format!("message {i}"));
+            cache.store_message(&test_server(), LogLevel::Info, format!("message {i}"));
         }
         assert_eq!(cache.messages_count(), MAX_SERVER_MESSAGES);
 
-        cache.store_message(LogLevel::Info, "overflow".to_string());
+        cache.store_message(&test_server(), LogLevel::Info, "overflow".to_string());
         assert_eq!(cache.messages_count(), MAX_SERVER_MESSAGES);
-        assert_eq!(cache.messages().front().unwrap().message, "message 1");
+        assert_eq!(cache.messages(None).first().unwrap().message, "message 1");
     }
 
     #[test]
@@ -4234,6 +4406,26 @@ mod tests {
             .iter()
             .map(|d| message_as_str(&d.message).to_owned())
             .collect()
+    }
+
+    /// #1005: every spelling of the routed server, nobody else's.
+    #[test]
+    fn test_pushed_diagnostics_of_reads_every_spelling_of_one_server() {
+        let mut cache = NotificationCache::new();
+        let (server, other) = (test_server(), ServerId::from_static("other"));
+        let from = |line| vec![diagnostic_at(line, "e")];
+        cache.store_published_diagnostics(&server, &published("alias.rs"), None, from(1));
+        cache.store_published_diagnostics(&server, &published("main.rs"), None, from(2));
+        cache.store_published_diagnostics(&other, &published("other.rs"), None, from(3));
+
+        let mut uris: Vec<_> = cache
+            .pushed_diagnostics_of(&file_uri("main.rs"), &server)
+            .into_iter()
+            .map(|info| info.uri.as_ref().to_owned())
+            .collect();
+        uris.sort();
+
+        assert_eq!(uris, ["file:///ws/alias.rs", "file:///ws/main.rs"]);
     }
 
     /// The rust-analyzer probe sequence: errors arrive on the alias path and

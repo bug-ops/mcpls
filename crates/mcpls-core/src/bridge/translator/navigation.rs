@@ -646,7 +646,7 @@ impl Translator {
             ctx,
             doc,
         } = self
-            .position_request::<lsp_types::ReferencesRequest>(
+            .position_request_settled::<lsp_types::ReferencesRequest>(
                 &file_path,
                 position,
                 IndexingGate::Required(Capability::References),

@@ -24,7 +24,7 @@ related:
 > [!info] Metadata
 > **Type**: enhancement (retroactive, hardening)
 > **Priority**: P3
-> **Related issues**: #519, #606, #607, #730
+> **Related issues**: #519, #606, #607, #730, #971, #998, #1007
 > **Baseline commit**: c408aa5 (31 tools)
 
 > [!abstract]
@@ -76,7 +76,7 @@ SO THAT one call cannot flood my context or the mcpls process
 
 | ID | Requirement | Priority |
 |----|-------------|----------|
-| FR-001 | THE `tab_size` parameter of the formatting tools SHALL be a `TabSize` holding a value from 1 to `MAX_TAB_SIZE` (32), defaulting to 4; any other value SHALL fail deserialization of the call | must |
+| FR-001 | THE `tab_size` parameter of the formatting tools SHALL be an optional `TabSize` holding a value from 1 to `MAX_TAB_SIZE` (32); any other value SHALL fail deserialization of the call. `insert_spaces` is optional too. Each omitted field (explicit values win, per field) SHALL be inferred from the file's indentation, examining at most 500 lines and 64 KiB (tabs, or space steps of 2, 3, 4 or 8), and falls back to 4 spaces when the file shows none (#1007, breaking: `handle_format_document` / `handle_format_range` take `IndentationRequest`) | must |
 | FR-002 | WHEN a positioned tool receives a `line` greater than the last line of the tracked document THE SYSTEM SHALL fail with `PositionBeyondDocument`, naming the requested line and the document's last line, classified as invalid params, and SHALL NOT forward the request to the server | must |
 | FR-003 | THE SYSTEM SHALL NOT reject a `character` past the end of its line; it is forwarded and the server clamps it (LSP 3.17 `Position`) | must |
 | FR-004 | THE rename `new_name` parameter SHALL be a `NewName`: a blank or whitespace-only value and a value longer than `MAX_NEW_NAME_LENGTH` (1,000 bytes) SHALL fail deserialization, and surrounding whitespace of an accepted value SHALL be kept | must |
@@ -91,10 +91,13 @@ SO THAT one call cannot flood my context or the mcpls process
 | FR-007 | THE call hierarchy, type hierarchy, inlay hint, location and workspace-edit handlers SHALL expand a server answer through one `ItemBudget`, capped at `MAX_NORMALIZED_LOCATIONS` (10,000) items per call | must |
 | FR-008 | THE selection range chain SHALL be bounded by `MAX_SELECTION_CHAIN` (32) levels through the same budget type | must |
 | FR-009 | WHEN a budget is exhausted THE response SHALL carry `truncated: true`; a response that was not cut SHALL carry `truncated: false` | must |
-| FR-010 | WHEN a workspace edit holds a non-empty `changes` map THE SYSTEM SHALL give it precedence, SHALL tally the `documentChanges` text-document edits it shadows (those naming a URI `changes` does not) in `shadowed_by_changes`, and SHALL skip text document edits that are empty | must |
+| FR-010 | WHEN a workspace edit holds a non-empty `documentChanges` THE SYSTEM SHALL give it precedence over the `changes` map (LSP 3.17), SHALL tally the `changes` entries it shadows (those naming a URI `documentChanges` does not) in `dropped.shadowed`, and SHALL skip text document edits that are empty (precedence reversed and field renamed from `shadowed_by_changes` by #971) | must |
 | FR-011 | WHEN a code action's edits are dropped by the item cap THE per-action `dropped.exceeds_item_cap` SHALL say so | must |
 | FR-012 | WHILE an LSP request for a document is outstanding THE document SHALL be pinned so tracker eviction never picks it, for the whole round trip | must |
 | FR-013 | THE `get_completions` result SHALL hold at most `MAX_COMPLETION_ITEMS` (100) items for every server; WHEN a server returns more THE SYSTEM SHALL rank them before the cut by how well `filterText` (else label) matches the identifier before the cursor (prefix, then subsequence, then the rest; within a tier by `sortText`, else label), keep the first 100 and set `truncated: true`. At or under 100 items the server's order is unchanged, and the server's `isIncomplete` is not folded into `truncated` (see [[config/004-clangd-launch-defaults-result-limits/spec\|config/004]]) | must |
+| FR-019 | THE `rename_symbol` result and a code action's edit SHALL list `changes` as an ordered list of `WorkspaceChange`, to be applied in order: text edits of a document, or a `FileOperation` (`create`, `rename`, `delete` with their LSP options). Each file operation costs one item of the budget of FR-007; `unsupported_file_operation` is removed (#971, breaking) | must |
+| FR-020 | THE SYSTEM SHALL refuse a text edit or file operation that touches a protected path: a configured workspace root (canonical or alias) or an ancestor of one, or anything at or below a `.git` entry of a root (ASCII case-insensitive). Every URI an operation names is checked, both as written and with its longest existing prefix canonicalized; a path that cannot be resolved counts as protected. A refused entry is tallied in `dropped.out_of_workspace`; a non-empty `dropped` means the edit is incomplete and must not be applied blindly (#971) | must |
+| FR-021 | THE documentation of completion items, signatures and parameters SHALL be cut to 512 B per text (preferably at a late blank line, with a truncation marker) and to 16 KiB per call, after which items carry none; `truncated: true` SHALL report it. Labels are never cut. Redaction SHALL be applied before the cut, so a secret split by it cannot escape (#998). Limitation: completion `detail` is not bounded (#1022) | must |
 
 ### Transport input
 
@@ -118,6 +121,8 @@ SO THAT one call cannot flood my context or the mcpls process
 | Case | Behavior |
 |------|----------|
 | `tab_size` of 0 or 33 | Invalid params naming the accepted range |
+| Formatting without options on a tab-indented file | `insert_spaces: false` is inferred |
+| File operation on a workspace root, its ancestor or `.git` | Refused and tallied in `dropped.out_of_workspace` |
 | `line` 0 | Rejected by the positional type before the document check |
 | `line` equal to the document's last line | Accepted |
 | Empty document | Its single empty line is line 1 |

@@ -110,7 +110,7 @@ SO THAT no output or LSP traffic changes unless I opt in
 | NFR-002 | Cost | No allocation proportional to a document or a line beyond the 16 KiB item cap while slicing. At most `MAX_SCANNED_BYTES_PER_CALL` (16 MiB) of document text is examined per call, plus the one cut that crosses it; examined means the bytes read up to each line terminator plus the line-index walk to the first line |
 | NFR-003 | Type safety | `SourceOutcome`, `SourceSkipReason` and `LocationContext` are `#[non_exhaustive]` enums; `same_as.item` is an index newtype that in mcpls output names an `included` item; spans are typed (`SpanRule`), not flags |
 | NFR-004 | Tool surface | The addition fits the `tools/list` budget after the raise recorded in [[mcp/014-tools-list-payload-size/spec|mcp/014]] (about 800 B per location tool) |
-| NFR-005 | Time | The pass reuses the `enclosing_symbol` deadline; slicing is in-memory, and the only file reads are the budgeted line reads of FR-002. Slicing is synchronous but bounded by the per-call scan budget of NFR-002 (milliseconds), so it fits inside the deadline without cancellation points |
+| NFR-005 | Time | The pass reuses the `enclosing_symbol` deadline; slicing is in-memory, and the only file reads are the budgeted line reads of FR-002. The synchronous part has no cancellation points and is bounded by two per-call budgets: text slicing by the scan budget of NFR-002, and symbol resolution by the step budget of [[bridge/007-enclosing-symbol-context/spec\|bridge/007]] FR-021 (levels indexed once per file, 4,000,000 steps). Items past the step budget get `source` `not_computed{call_budget}`, with `cut_short` set (#983) |
 
 ## 5. Rules
 

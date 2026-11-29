@@ -14,7 +14,7 @@
 //!
 //! See `specs/lsp/007-lsp-child-process-lifetime`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, PipeReader, PipeWriter, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -367,12 +367,12 @@ struct Anchor {
 }
 
 impl Anchor {
-    fn start(stderr_hold: &PipeReader) -> io::Result<Self> {
+    fn start(stderr_hold: &PipeReader, server: &Command) -> io::Result<Self> {
         let (stdin, hold) = std::io::pipe()?;
         let child = Command::new("/bin/sh")
             .args(["-c", ANCHOR_SCRIPT])
             .env_clear()
-            .env("PATH", helper_path())
+            .env("PATH", helper_path(server))
             .current_dir("/")
             .process_group(0)
             .stdin(Stdio::from(stdin))
@@ -396,11 +396,22 @@ fn child_pid(child: &Child) -> io::Result<Pid> {
         .ok_or_else(|| io::Error::other("helper process has no pid"))
 }
 
-fn helper_path() -> OsString {
+/// The helpers' `PATH`: the system directories, then the `PATH` the server
+/// itself is given, or mcpls's own when `server` names none.
+///
+/// Following the server keeps untrusted mode's sanitized `PATH` in force for
+/// the programs the helpers run by name (#1001).
+fn helper_path(server: &Command) -> OsString {
+    let given = server
+        .as_std()
+        .get_envs()
+        .find_map(|(name, value)| (name == "PATH").then_some(value))
+        .flatten()
+        .map(OsStr::to_os_string);
     let mut path = OsString::from("/usr/bin:/bin:/usr/sbin:/sbin");
-    if let Some(inherited) = std::env::var_os("PATH") {
+    if let Some(rest) = given.or_else(|| std::env::var_os("PATH")) {
         path.push(":");
-        path.push(inherited);
+        path.push(rest);
     }
     path
 }
@@ -416,6 +427,7 @@ impl Watchdog {
     fn start(
         anchor: &Anchor,
         leader: Pid,
+        command: &Command,
         server: ServerFds<'_>,
         options: &Options,
     ) -> io::Result<Self> {
@@ -428,7 +440,7 @@ impl Watchdog {
             .arg(SWEEP_AWK)
             .arg(scan_polls(options.scan_timeout).to_string())
             .env_clear()
-            .env("PATH", helper_path())
+            .env("PATH", helper_path(command))
             .current_dir("/")
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(theirs)))
@@ -484,7 +496,7 @@ pub(super) fn spawn(mut command: Command, options: &Options) -> io::Result<Spawn
     let (stderr_rx, stderr_tx) = std::io::pipe()?;
     command.stderr(Stdio::from(stderr_tx));
 
-    let mut anchor = start_anchor(&stderr_rx);
+    let mut anchor = start_anchor(&stderr_rx, &command);
     let child = match spawn_leader(&mut command, &mut anchor, &stderr_rx) {
         Ok(child) => child,
         Err(e) => {
@@ -494,7 +506,7 @@ pub(super) fn spawn(mut command: Command, options: &Options) -> io::Result<Spawn
             return Err(e);
         }
     };
-    let lifeline = anchor.map(|anchor| bind(anchor, &child, options));
+    let lifeline = anchor.map(|anchor| bind(anchor, &child, &command, options));
     drop(command);
     drop(guard);
 
@@ -514,8 +526,8 @@ pub(super) fn spawn(mut command: Command, options: &Options) -> io::Result<Spawn
     }
 }
 
-fn start_anchor(stderr_hold: &PipeReader) -> Option<Anchor> {
-    match Anchor::start(stderr_hold) {
+fn start_anchor(stderr_hold: &PipeReader, server: &Command) -> Option<Anchor> {
+    match Anchor::start(stderr_hold, server) {
         Ok(anchor) => Some(anchor),
         Err(e) => {
             if first_warning(&ANCHOR_WARNED) {
@@ -552,7 +564,7 @@ fn spawn_leader(
             if let Some(dead) = anchor.take() {
                 discard(dead);
             }
-            *anchor = start_anchor(stderr_hold);
+            *anchor = start_anchor(stderr_hold, command);
             apply_group(command, anchor.as_ref());
             command.spawn()
         }
@@ -575,13 +587,13 @@ fn discard(mut anchor: Anchor) {
     }
 }
 
-fn bind(anchor: Anchor, child: &Child, options: &Options) -> Lifeline {
+fn bind(anchor: Anchor, child: &Child, command: &Command, options: &Options) -> Lifeline {
     let watchdog = child_pid(child).and_then(|leader| {
         let fds = ServerFds {
             stdin: child.stdin.as_ref().map(AsFd::as_fd),
             stdout: child.stdout.as_ref().map(AsFd::as_fd),
         };
-        Watchdog::start(&anchor, leader, fds, options)
+        Watchdog::start(&anchor, leader, command, fds, options)
     });
     let watchdog = match watchdog {
         Ok(watchdog) => Some(watchdog),

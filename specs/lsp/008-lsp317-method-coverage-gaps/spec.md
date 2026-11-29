@@ -74,7 +74,7 @@ related:
 - **Prepare rename outcomes (FR-021, FR-022).** `status` is `renameable` (range, optional
   placeholder), `default_behavior` (no range invented) or `not_renameable` (optional
   `server_message`). A `null` answer, `defaultBehavior: false`, or a JSON-RPC `-32602` or `-32001`
-  (`UnknownErrorCode`, what clangd answers for "no symbol here") error reads as `not_renameable`; a `-32602` that mcpls classifies as an out-of-range position
+  (`UnknownErrorCode`, what clangd answers for "no symbol here") error reads as `not_renameable`, as does a `-32603` whose message contains "cannot rename" (any case; typescript-language-server, #1009); a `-32602` that mcpls classifies as an out-of-range position
   (rust-analyzer's "Invalid offset" text) is checked first and stays a caller-fault error.
 - **Highlights (FR-025).** `kind` is `text`, `read` or `write`; an omitted or custom kind maps to
   `text`.
@@ -319,7 +319,7 @@ several is decided in the plan (see Open Questions).
 | FR-023 | WHEN the routed server advertises `renameProvider` without preparation support THE SYSTEM SHALL report prepare rename as not supported while `rename_symbol` stays supported | should |
 | FR-024 | WHEN an agent requests highlights at a 1-based position THE SYSTEM SHALL return every range the server reports for `textDocument/documentHighlight`, each with its kind (text, read, or write) | should |
 | FR-025 | WHEN the server omits a highlight kind THE SYSTEM SHALL surface it as the LSP default (text), not as an absent or unknown value | should |
-| FR-026 | WHEN an agent requests formatting for a 1-based line and column range, plus tab size (1 to 32, `TabSize`; any other value is rejected as invalid params, #606) and insert-spaces options THE SYSTEM SHALL return the text edits the server reports for `textDocument/rangeFormatting`, under the same options semantics as `format_document` | should |
+| FR-026 | WHEN an agent requests formatting for a 1-based line and column range, plus optional tab size and insert-spaces (inferred from the file when omitted, [[mcp/018-bounded-tool-inputs-and-results/spec\|mcp/018]] FR-001, #1007; tab size 1 to 32, `TabSize`; any other value is rejected as invalid params, #606) and insert-spaces options THE SYSTEM SHALL return the text edits the server reports for `textDocument/rangeFormatting`, under the same options semantics as `format_document` | should |
 | FR-027 | WHEN the start of a formatting range is after its end, or either lies outside the document THE SYSTEM SHALL reject the request with an invalid-parameters error and issue no LSP request; a line beyond the end of the document is rejected, a character past the end of its line is forwarded (the server clamps it) | should |
 | FR-028 | WHEN the routed server does not advertise the capability a Group C tool needs (`documentHighlightProvider`, `documentRangeFormattingProvider`, or rename preparation) THE SYSTEM SHALL return the typed capability-not-supported error | should |
 | FR-029 | WHEN a not-renameable answer is returned as a normal result THE SYSTEM SHALL log the underlying server error response below ERROR (an expected outcome), while a position rejected as invalid stays an ERROR-logged tool error | should |
@@ -377,6 +377,7 @@ No persistent state. New or extended concepts:
 | Cyclic or very deep hierarchy (interfaces, diamond inheritance) | Each call returns one level; the agent decides how deep to walk. Bounded by FR-015 |
 | Server advertises `renameProvider` as plain `true` | Prepare rename reported unsupported (FR-023); `rename_symbol` unaffected |
 | prepareRename returns `null` | "Not renameable" outcome (FR-021), not an error |
+| prepareRename fails with `-32603` "You cannot rename this element." | "Not renameable" outcome with the server message (#1009) |
 | Highlight request on whitespace or comment | Empty result |
 | Range formatting range spans zero characters | Valid; server decides, edits may be empty |
 | Range formatting range in a file larger than the tracked-document limit | Same behavior as `format_document` today |

@@ -1,8 +1,8 @@
 //! Workspace-indexing readiness tracking.
 //!
-//! Extracted from `bridge::notifications` (already ~2900 lines) so the
-//! settle/latch transition logic below -- the part most likely to grow a
-//! subtle off-by-one -- has its own directly unit-testable surface. See
+//! Kept apart from `bridge::notifications` so the settle/latch transition
+//! logic below -- the part most likely to grow a subtle off-by-one -- has its
+//! own directly unit-testable surface. See
 //! [`IndexingTracker`] for the entry point; [`NotificationCache`](super::NotificationCache)
 //! owns one and delegates every indexing-related call to it.
 //!
@@ -10,7 +10,7 @@
 //! rust-analyzer's custom `experimental/serverStatus` notification (#421,
 //! [`IndexingTracker::observe_server_status`]), and the generic LSP
 //! `$/progress` `begin`/`end` sequence every spec-compliant server may send
-//! once mcpls advertises `window.workDoneProgress` (this issue,
+//! once mcpls advertises `window.workDoneProgress` (#422,
 //! [`IndexingTracker::observe_progress`]). [`IndexingSignalSource`] keeps
 //! them from fighting over the same entry -- see that type's docs.
 
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::config::ServerId;
-use crate::lsp::types::ProgressKind;
+use crate::lsp::types::{PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind};
 
 /// How a server's tracked [`IndexingState`] is reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,9 +80,9 @@ pub enum IndexingState {
 /// unconditionally -- the same fail-open path a server that has simply never
 /// sent a recognized signal already takes -- rather than adding a new branch
 /// to the gate itself. Exists for a server whose `$/progress`/`serverStatus`
-/// shape doesn't fit this tracker's assumptions (Accepted cost 1/3 in the
-/// design): per-server granularity is enough, since `Error::WorkspaceIndexing`
-/// already names the offending `server_id`.
+/// shape doesn't fit this tracker's assumptions: per-server granularity is
+/// enough, since `Error::WorkspaceIndexing` already names the offending
+/// `server_id`.
 ///
 /// # Examples
 ///
@@ -106,7 +106,7 @@ pub enum IndexingPolicy {
 impl IndexingPolicy {
     /// Whether this is the default [`Self::Auto`] policy.
     ///
-    /// Used as `LspServerConfig::indexing`'s `skip_serializing_if` (M4):
+    /// Used as `LspServerConfig::indexing`'s `skip_serializing_if`:
     /// without it, the generated default `mcpls.toml` would write `indexing
     /// = "auto"` into every one of its ~30 builtin server entries, unlike
     /// every other optional field in that struct, which is omitted at its
@@ -125,7 +125,7 @@ impl IndexingPolicy {
 /// Which signal source a server has reported.
 ///
 /// Both sources feed the same per-server state, so once one has spoken it must
-/// not be silently overwritten by stale reasoning from the other (S2/#421): a
+/// not be silently overwritten by stale reasoning from the other (#421): a
 /// ready rust-analyzer `serverStatus` reading must not be knocked back to
 /// `Loading` by a later `$/progress` sequence it never asked for, and
 /// conversely a `ServerStatus` signal -- authoritative, since it is
@@ -172,7 +172,7 @@ impl From<StatusReading> for IndexingState {
 
 /// A tracked [`IndexingState`] plus the bookkeeping its source needs.
 ///
-/// `last_updated` is the *only* timestamp of either variant (N5): both signal
+/// `last_updated` is the *only* timestamp of either variant: both signal
 /// sources refresh it on every accepted update, so [`IndexingTracker::state`]'s
 /// staleness check (`INDEXING_STALENESS_BOUND`) works identically for either
 /// source without a second, source-specific clock to keep in sync. For a
@@ -199,7 +199,7 @@ struct ProgressEntry {
     /// Progress tokens with an outstanding `begin` and no matching `end`
     /// yet, each paired with when its `begin` was accepted.
     ///
-    /// A `HashMap`, not a `HashSet` (S1 / security HIGH): a single lost
+    /// A `HashMap`, not a `HashSet`: a single lost
     /// `end` -- realistic, since `try_send` drops frames once the
     /// lifecycle lane is full -- used to leave a token in the set forever,
     /// pinning [`IndexingTracker::state`] at `Loading` for the process
@@ -214,7 +214,7 @@ struct ProgressEntry {
     open: HashMap<ProgressToken, Instant>,
     /// When `open` most recently became empty, if it ever has. `None` means
     /// "never been empty" -- critically different from "became empty a long
-    /// time ago" (N2): both `state` and `latch` reads must treat them
+    /// time ago": both `state` and `latch` reads must treat them
     /// differently, or a fresh entry's very first `begin` reads/latches as
     /// though progress had already settled.
     empty_since: Option<Instant>,
@@ -289,9 +289,8 @@ pub const PROGRESS_SETTLE: Duration = Duration::from_secs(3);
 /// How long a `Progress`-sourced entry's `open` set must stay empty before a
 /// `begin` write latches it `Ready` forever, instead of re-gating.
 ///
-/// Deliberately a *separate*, larger threshold than [`PROGRESS_SETTLE`]
-/// (N1): collapsing them into one 3s threshold reintroduced the exact
-/// regression this two-threshold split fixes. gopls's own multi-phase load
+/// Deliberately a *separate*, larger threshold than [`PROGRESS_SETTLE`].
+/// gopls's own multi-phase load
 /// routinely leaves a several-second gap between ending one phase and
 /// beginning the next -- with a single 3s threshold, that ordinary gap
 /// would permanently latch the tracker `Ready` after the *first* phase,
@@ -300,30 +299,6 @@ pub const PROGRESS_SETTLE: Duration = Duration::from_secs(3);
 /// workspace-load phase -- followed by a real per-request sequence
 /// (formatting, one completion) -- crosses it.
 pub const PROGRESS_LATCH_IDLE: Duration = Duration::from_secs(30);
-
-/// Hard cap on the number of distinct tokens tracked in one server's
-/// `open` set (security HIGH).
-///
-/// 64 is far above any real server's concurrent-operation count. Bounds
-/// worst-case memory independent of eviction timing -- a server flooding
-/// many distinct never-ending tokens within a single
-/// `INDEXING_STALENESS_BOUND` window would otherwise grow `open` without
-/// limit before the time-based eviction in `observe_progress` ever gets a
-/// chance to shrink it. Once reached, `observe_progress` stops inserting
-/// and `state` fails open (`Unknown`) rather than trusting an accumulator
-/// this large.
-const PROGRESS_OPEN_CAP: usize = 64;
-
-/// Maximum accepted length, in bytes, of a `ProgressToken::String` before
-/// [`IndexingTracker::observe_progress`] rejects the frame outright
-/// (security HIGH).
-///
-/// Without this, [`PROGRESS_OPEN_CAP`] bounds token *count* but not size --
-/// a server-chosen token string is otherwise bounded only by the
-/// transport's 10 MiB `MAX_CONTENT_LENGTH`, so the count cap alone could
-/// still admit up to `PROGRESS_OPEN_CAP * 10 MiB` of retained token bytes.
-/// A few hundred bytes is far more than any real progress token needs.
-const PROGRESS_TOKEN_MAX_LEN: usize = 256;
 
 /// Everything known about one server's indexing readiness, so no per-server
 /// fact can exist without the others.
@@ -380,6 +355,16 @@ impl IndexingTracker {
             .is_some_and(ServerIndexing::is_disabled)
     }
 
+    /// Whether a `$/progress` overlap of a request says anything about
+    /// `server_id`'s answer: false when the policy is
+    /// [`IndexingPolicy::Disabled`] or the server reports `serverStatus`,
+    /// which the readiness gate already waits on.
+    pub(crate) fn progress_settles(&self, server_id: &ServerId) -> bool {
+        !self.servers.get(server_id).is_some_and(|server| {
+            server.is_disabled() || server.seen == Some(IndexingSignalSource::ServerStatus)
+        })
+    }
+
     /// Record a workspace-readiness signal from an unrecognized/custom LSP
     /// notification (`LspNotification::Other`).
     ///
@@ -391,7 +376,7 @@ impl IndexingTracker {
     /// source -- rather than erroring: a malformed frame must not mark
     /// this server `ServerStatus`-sourced and thereby permanently disable
     /// its `$/progress` path via [`Self::observe_progress`]'s stickiness
-    /// check (N6).
+    /// check.
     ///
     /// Once a `ServerStatus`-sourced entry reaches [`IndexingState::Ready`]
     /// it never regresses on its own (sticky); a `ServerStatus` signal
@@ -443,7 +428,7 @@ impl IndexingTracker {
     /// Record a `$/progress` notification toward `server_id`'s readiness.
     ///
     /// A no-op once a well-formed `experimental/serverStatus` signal has
-    /// been seen for this server (P2b/S2): that source is authoritative and
+    /// been seen for this server: that source is authoritative and
     /// sticky, so a `$/progress` sequence arriving after it (e.g.
     /// rust-analyzer's own pre-`serverStatus` startup progress, or a later
     /// per-request sequence) must never resurrect or override it.
@@ -453,10 +438,11 @@ impl IndexingTracker {
     /// thresholds this balances):
     /// - an unparseable frame (`report`, or missing/unrecognized `kind`) is
     ///   ignored outright, as is a `ProgressToken::String` longer than
-    ///   [`PROGRESS_TOKEN_MAX_LEN`] (security HIGH);
+    ///   [`PROGRESS_TOKEN_MAX_LEN`], so that [`PROGRESS_OPEN_CAP`] cannot be
+    ///   multiplied into unbounded memory;
     /// - once `latched`, every later frame is ignored;
     /// - every accepted frame first evicts tokens whose `begin` is older
-    ///   than `INDEXING_STALENESS_BOUND` from `open` (S1) -- otherwise a
+    ///   than `INDEXING_STALENESS_BOUND` from `open` -- otherwise a
     ///   single lost `end` leaves a token in `open` forever, and unrelated
     ///   later frames on the same server keep refreshing `last_updated`
     ///   and masking the entry-wide staleness self-heal that would
@@ -466,16 +452,16 @@ impl IndexingTracker {
     ///   `PROGRESS_LATCH_IDLE` check only fires when `empty_since` is
     ///   `Some`**; a fresh entry's very first `begin` has `empty_since ==
     ///   None` ("never been empty", not "empty forever ago") and must
-    ///   always open normally, never latch (N2) -- otherwise the entire
+    ///   always open normally, never latch -- otherwise the entire
     ///   feature silently no-ops on the very first workspace load. Anything
     ///   short of the latch threshold inserts the token (unless
-    ///   [`PROGRESS_OPEN_CAP`] is already reached, security HIGH: the frame
+    ///   [`PROGRESS_OPEN_CAP`] is already reached, in which case the frame
     ///   is then dropped rather than grown further) and clears
     ///   `empty_since` normally, including the ordinary inter-phase gap a
     ///   multi-phase load leaves between `PROGRESS_SETTLE` and
-    ///   `PROGRESS_LATCH_IDLE` (N1) -- that gap must re-gate, not latch;
+    ///   `PROGRESS_LATCH_IDLE` -- that gap must re-gate, not latch;
     /// - `end`: sets `empty_since` **only if this token was actually open**
-    ///   (`open.remove` returned `Some`) and `open` is now empty (N3) -- an
+    ///   (`open.remove` returned `Some`) and `open` is now empty -- an
     ///   unmatched `end` (a dropped `begin`, or one arriving after latching)
     ///   must not fabricate a settle window on an already-empty entry.
     pub(crate) fn observe_progress(&mut self, server_id: &ServerId, params: &ProgressParams) {
@@ -500,7 +486,7 @@ impl IndexingTracker {
         if let ProgressToken::String(token) = &params.token
             && token.len() > PROGRESS_TOKEN_MAX_LEN
         {
-            // Reject outright, before PROGRESS_OPEN_CAP could be multiplied by an oversized token (security HIGH).
+            // Reject outright, before PROGRESS_OPEN_CAP could be multiplied by an oversized token.
             return;
         }
 
@@ -521,7 +507,7 @@ impl IndexingTracker {
         }
 
         let now = Instant::now();
-        // Age out tokens whose `begin` never got a matching `end` (S1) -- see `ProgressEntry::open`'s doc.
+        // Age out tokens whose `begin` never got a matching `end` -- see `ProgressEntry::open`'s doc.
         entry
             .open
             .retain(|_, began| began.elapsed() < INDEXING_STALENESS_BOUND);
@@ -565,11 +551,11 @@ impl IndexingTracker {
     /// `Progress`-sourced entry applies the same staleness bound to
     /// `last_updated` regardless of `open`/`latched` as a coarse entry-wide
     /// gate, then: `latched` reads `Ready` unconditionally; `open.len() >=
-    /// PROGRESS_OPEN_CAP` reads `Unknown` (security HIGH -- too many
+    /// PROGRESS_OPEN_CAP` reads `Unknown` (too many
     /// concurrently open tokens to track reliably, matching
     /// `observe_progress`'s refusal to grow `open` further); otherwise any
     /// token in `open` individually younger than `INDEXING_STALENESS_BOUND`
-    /// reads `Loading` (S1: computed here, not just via write-time
+    /// reads `Loading` (computed here, not just via write-time
     /// eviction, so a token that went stale purely with the passage of time
     /// between writes still stops pinning `Loading` on the very next read).
     /// If `open` is truly empty, reads `Loading` for [`PROGRESS_SETTLE`]
@@ -691,6 +677,26 @@ mod tests {
     }
 
     #[test]
+    fn test_progress_settles_unless_disabled_or_server_status() {
+        let mut tracker = IndexingTracker::new();
+        let id = test_server();
+        assert!(tracker.progress_settles(&id));
+        tracker.observe_progress(&id, &progress("begin", 1));
+        assert!(tracker.progress_settles(&id));
+        tracker.observe_server_status(
+            &id,
+            SERVER_STATUS_METHOD,
+            Some(&serde_json::json!({ "quiescent": true })),
+        );
+        assert!(!tracker.progress_settles(&id));
+        tracker.reset(&id, IndexingReset::Forget);
+        assert!(!tracker.progress_settles(&id));
+
+        tracker.set_policy(id.clone(), IndexingPolicy::Disabled);
+        assert!(!tracker.progress_settles(&id));
+    }
+
+    #[test]
     fn test_state_defaults_unknown() {
         let tracker = IndexingTracker::new();
         assert_eq!(tracker.state(&test_server()), IndexingState::Unknown);
@@ -732,7 +738,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Unknown);
     }
 
-    /// N6: a malformed `serverStatus` payload must not mark the entry's
+    /// A malformed `serverStatus` payload must not mark the entry's
     /// source, or it would permanently disable that server's `$/progress`
     /// path via `observe_progress`'s stickiness check even though no
     /// well-formed `ServerStatus` signal was ever actually seen.
@@ -821,7 +827,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Loading);
     }
 
-    /// N2: a fresh entry's very first `begin` must open (`Loading`), never
+    /// A fresh entry's very first `begin` must open (`Loading`), never
     /// latch straight to `Ready` -- the `empty_since == None` ("never been
     /// empty") case must not satisfy the latch-idle check.
     #[test]
@@ -832,7 +838,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Loading);
     }
 
-    /// N3: an `end` for a token that was never open must not create (or
+    /// An `end` for a token that was never open must not create (or
     /// refresh) `empty_since` on an already-empty entry.
     #[tokio::test(start_paused = true)]
     async fn test_unmatched_end_does_not_create_empty_since() {
@@ -858,7 +864,7 @@ mod tests {
         );
     }
 
-    /// Fix 8 (code-review round 2): a fresh entry whose first-ever
+    /// A fresh entry whose first-ever
     /// `$/progress` frame is an `end` (e.g. its matching `begin` was
     /// dropped by a full lifecycle lane) must read `Unknown`, not `Ready`
     /// -- `empty_since == None` means "no load-to-quiescent transition has
@@ -907,7 +913,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Ready);
     }
 
-    /// N1 (gopls regression guard): a `begin` after a gap strictly between
+    /// gopls regression guard: a `begin` after a gap strictly between
     /// `PROGRESS_SETTLE` and `PROGRESS_LATCH_IDLE` must re-gate as `Loading`,
     /// not latch -- this is the ordinary inter-phase gap shape gopls uses.
     #[tokio::test(start_paused = true)]
@@ -926,7 +932,7 @@ mod tests {
         );
     }
 
-    /// S1 (core): a phase gap shorter than `PROGRESS_SETTLE` must not read
+    /// A phase gap shorter than `PROGRESS_SETTLE` must not read
     /// `Ready` mid-gap.
     #[tokio::test(start_paused = true)]
     async fn test_phase_gap_shorter_than_settle_does_not_read_ready() {
@@ -991,7 +997,7 @@ mod tests {
         );
     }
 
-    /// N5: a multi-phase load whose *individual* phases each refresh
+    /// A multi-phase load whose *individual* phases each refresh
     /// `last_updated` stays gated past the raw 60s bound, as long as no
     /// single phase itself runs that long uninterrupted.
     #[tokio::test(start_paused = true)]
@@ -1009,7 +1015,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Loading);
     }
 
-    /// S1 (security HIGH regression guard): a lost `end` must not pin
+    /// A lost `end` must not pin
     /// `state` at `Loading` for the process lifetime, even while unrelated
     /// later frames on the *same* server keep refreshing `last_updated` --
     /// the exact mechanism that let this bug survive the pre-existing
@@ -1046,7 +1052,7 @@ mod tests {
         );
     }
 
-    /// Security HIGH: reaching `PROGRESS_OPEN_CAP` distinct open tokens
+    /// Reaching `PROGRESS_OPEN_CAP` distinct open tokens
     /// must fail open (`Unknown`) instead of growing `open` further or
     /// staying `Loading` forever.
     #[test]
@@ -1073,7 +1079,7 @@ mod tests {
         );
     }
 
-    /// Security HIGH: an oversized `ProgressToken::String` must be rejected
+    /// An oversized `ProgressToken::String` must be rejected
     /// outright, before it can multiply `PROGRESS_OPEN_CAP` by up to
     /// `MAX_CONTENT_LENGTH` (10 MiB) per token.
     #[test]
@@ -1122,7 +1128,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Unknown);
     }
 
-    /// S2 (#421 regression guard): a settled `$/progress` sequence followed
+    /// #421 regression guard: a settled `$/progress` sequence followed
     /// by `quiescent: false` must still report `Loading` -- the
     /// `ServerStatus` source must be able to override a `Progress` entry in
     /// any state, not just while that entry itself reads `Loading`.
@@ -1143,7 +1149,7 @@ mod tests {
         assert_eq!(tracker.state(&server), IndexingState::Loading);
     }
 
-    /// P2b: once a `ServerStatus` signal has been seen, later `$/progress`
+    /// Once a `ServerStatus` signal has been seen, later `$/progress`
     /// frames are ignored entirely -- rust-analyzer's own pre-`serverStatus`
     /// `$/progress` chatter (or a later per-request sequence) must never
     /// resurrect or override the authoritative source.

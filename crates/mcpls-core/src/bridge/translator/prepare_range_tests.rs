@@ -15,7 +15,7 @@ use super::dto::{
     FormatDocumentResult, Position2D, PrepareRenameOutcome, PrepareRenameResult, TabSize,
 };
 use super::testing::*;
-use crate::bridge::{IndexingPolicy, WorkspaceRoots};
+use crate::bridge::{IndentationRequest, IndexingPolicy, WorkspaceRoots};
 use crate::config::{
     FileExtension, LanguageId, LspServerConfig, ServerCommand, ServerId, TimeoutSecs, ToolKind,
     ToolRouter, ToolSet,
@@ -505,8 +505,7 @@ async fn capability_error_wins_over_a_line_beyond_the_document() {
         .handle_format_range(
             file(),
             bounded(pos(1, 1), pos(99, 1)),
-            TabSize::default(),
-            true,
+            IndentationRequest::default(),
         )
         .await
         .unwrap_err();
@@ -585,6 +584,16 @@ async fn prepare_rename_other_server_errors_propagate() {
         err,
         Error::LspServerError(JsonRpcError { code: -32603, .. })
     );
+}
+
+#[tokio::test]
+async fn prepare_rename_internal_error_saying_cannot_rename_is_not_renameable() {
+    let message = "Request failed with message: You Cannot Rename this element.";
+    let result = prepare_rename_with(Answer::Error(-32603, message))
+        .await
+        .unwrap();
+
+    assert_matches!(result.outcome, PrepareRenameOutcome::NotRenameable { .. });
 }
 
 #[tokio::test]
@@ -720,8 +729,10 @@ async fn format_range_with(
                 .handle_format_range(
                     client_path(path),
                     bounded(pos(2, 1), pos(3, 6)),
-                    TabSize::try_from(2).unwrap(),
-                    false,
+                    IndentationRequest {
+                        tab_size: Some(TabSize::try_from(2).unwrap()),
+                        insert_spaces: Some(false),
+                    },
                 )
                 .await
         })
@@ -809,8 +820,7 @@ async fn format_range_with_a_line_beyond_the_document_is_rejected_before_the_req
             translator.handle_format_range(
                 client_file(),
                 bounded(start, end),
-                TabSize::default(),
-                true,
+                IndentationRequest::default(),
             ),
         )
         .await
@@ -836,8 +846,7 @@ async fn format_range_end_character_past_the_line_end_is_forwarded() {
                 .handle_format_range(
                     client_path(path),
                     bounded(pos(1, 1), pos(2, 999)),
-                    TabSize::default(),
-                    true,
+                    IndentationRequest::default(),
                 )
                 .await
         })
@@ -880,8 +889,7 @@ async fn format_range_without_capability_is_rejected() {
         .handle_format_range(
             client_path(path.to_string_lossy().into_owned()),
             bounded(pos(1, 1), pos(2, 1)),
-            TabSize::default(),
-            true,
+            IndentationRequest::default(),
         )
         .await
         .unwrap_err();

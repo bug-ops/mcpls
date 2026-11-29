@@ -24,14 +24,14 @@ use rmcp::model::{
     ClientJsonRpcMessage, JsonRpcMessage, PingRequest, RequestId, ServerJsonRpcMessage,
     ServerRequest,
 };
-use rmcp::transport::streamable_http_server::session::local::{EventId, LocalSessionManager};
+use rmcp::transport::streamable_http_server::session::local::EventId;
 use rmcp::transport::streamable_http_server::session::{ServerSseMessage, SessionId};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::config::{ProbeDeadline, ProbeInterval};
 use super::saturating_deadline;
-use super::session_manager::{SessionFingerprint, StreamGuard, spawn_bounded_close};
+use super::session_manager::{SessionFingerprint, StreamGuard};
 use crate::util::{catch_panic, lock_std};
 
 const PROBE_ID_PREFIX: &str = "mcpls-liveness-";
@@ -70,20 +70,13 @@ impl ProbeId {
     }
 }
 
-/// Identity of one probed standalone stream within its session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StreamToken(u64);
-
 #[derive(Debug, Default)]
 struct LivenessState {
-    primary: Option<StreamToken>,
-    next_token: u64,
     next_probe: u64,
     pending: HashMap<ProbeId, oneshot::Sender<()>>,
 }
 
-/// Probe bookkeeping of one session: which probed stream mirrors `rmcp`'s
-/// primary common channel, and the probes awaiting an answer.
+/// Probe bookkeeping of one session: the probes awaiting an answer.
 ///
 /// Pending probes live per session so one session can never answer another's
 /// probe.
@@ -91,34 +84,6 @@ struct LivenessState {
 pub(super) struct SessionLiveness(StdMutex<LivenessState>);
 
 impl SessionLiveness {
-    /// Registers a new standalone stream. It becomes the primary when no
-    /// tracked primary task is alive, mirroring `rmcp`'s own decision to
-    /// replace a dead common channel rather than open a shadow stream.
-    fn claim_standalone(&self) -> StreamToken {
-        let mut state = lock_std(&self.0);
-        let token = StreamToken(state.next_token);
-        state.next_token = state.next_token.wrapping_add(1);
-        if state.primary.is_none() {
-            state.primary = Some(token);
-        }
-        token
-    }
-
-    /// Unregisters `token`; whether it was the primary.
-    fn release(&self, token: StreamToken) -> bool {
-        let mut state = lock_std(&self.0);
-        let was_primary = state.primary == Some(token);
-        if was_primary {
-            state.primary = None;
-        }
-        was_primary
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_primary(&self) -> bool {
-        lock_std(&self.0).primary.is_some()
-    }
-
     fn register_probe(&self) -> (ProbeId, oneshot::Receiver<()>) {
         let (answer, answered) = oneshot::channel();
         let id = {
@@ -197,19 +162,12 @@ pub(super) struct StreamProbe {
     pub(super) liveness: Arc<SessionLiveness>,
     pub(super) interval: ProbeInterval,
     pub(super) deadline: ProbeDeadline,
-    pub(super) manager: Arc<LocalSessionManager>,
     pub(super) session: SessionId,
 }
 
 impl StreamProbe {
     /// Moves `inner` and `guard` into a forwarding task and returns the
     /// stream the HTTP layer polls.
-    ///
-    /// The probe role (primary or shadow) is decided here, after the inner
-    /// call that created `inner` returned, so a sequential reconnect cannot
-    /// leave a promoted primary tracked as a shadow. Two concurrent GETs on
-    /// one session can still invert, and a chained inversion can leave a live
-    /// shadow unkicked; both are rare and end when the client reconnects.
     pub(super) fn forward<S>(
         self,
         inner: S,
@@ -218,10 +176,9 @@ impl StreamProbe {
     where
         S: Stream<Item = ServerSseMessage> + Send + 'static,
     {
-        let token = self.liveness.claim_standalone();
         let (tx, mut rx) = mpsc::channel(OUTBOUND_CAPACITY);
         tokio::spawn(async move {
-            if let Err(panicked) = catch_panic(self.run(token, inner, tx, guard)).await {
+            if let Err(panicked) = catch_panic(self.run(inner, tx, guard)).await {
                 tracing::error!(
                     panic = %panicked.message(),
                     "the SSE liveness forwarding task panicked"
@@ -231,13 +188,8 @@ impl StreamProbe {
         futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
     }
 
-    async fn run<S>(
-        self,
-        token: StreamToken,
-        inner: S,
-        tx: mpsc::Sender<ServerSseMessage>,
-        guard: Option<StreamGuard>,
-    ) where
+    async fn run<S>(self, inner: S, tx: mpsc::Sender<ServerSseMessage>, guard: Option<StreamGuard>)
+    where
         S: Stream<Item = ServerSseMessage> + Send + 'static,
     {
         let mut inner = Box::pin(inner);
@@ -288,32 +240,9 @@ impl StreamProbe {
         if let Some(outstanding) = &outstanding {
             self.liveness.forget_probe(outstanding.id);
         }
-        // Clear the primary before dropping the inner receiver: `rmcp`
-        // decides primary versus shadow for the next GET from that drop.
-        let was_primary = self.liveness.release(token);
         drop(inner);
         drop(guard);
-        tracing::debug!(session = %SessionFingerprint(&self.session), ?exit, was_primary, "standalone stream ended");
-        if exit == Exit::Unresponsive && was_primary {
-            self.close_standalone_stream();
-        }
-    }
-
-    /// Clears the stale shadow streams `rmcp` still holds so the client's
-    /// reconnected GET is promoted; detached and bounded so a wedged session
-    /// worker cannot stall it.
-    fn close_standalone_stream(self) {
-        let Self {
-            manager, session, ..
-        } = self;
-        let target = session.clone();
-        spawn_bounded_close("closing standalone stream", session, async move {
-            let handle = manager.sessions.read().await.get(&target).cloned();
-            match handle {
-                Some(handle) => handle.close_standalone_sse_stream(None).await,
-                None => Ok(()),
-            }
-        });
+        tracing::debug!(session = %SessionFingerprint(&self.session), ?exit, "standalone stream ended");
     }
 }
 
@@ -340,7 +269,6 @@ mod tests {
             liveness: Arc::clone(&liveness),
             interval: ProbeInterval::new(interval).unwrap(),
             deadline: ProbeDeadline::new(deadline).unwrap(),
-            manager: Arc::new(LocalSessionManager::default()),
             session: Arc::from("test-session"),
         };
         (probe, liveness)
@@ -466,19 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn test_primary_is_first_live_stream_and_released_once() {
-        let liveness = SessionLiveness::default();
-        let first = liveness.claim_standalone();
-        let second = liveness.claim_standalone();
-        assert!(!liveness.release(second), "second stream is a shadow");
-        assert!(liveness.release(first));
-        assert!(!liveness.release(first), "primary is cleared only once");
-
-        let third = liveness.claim_standalone();
-        assert!(liveness.release(third), "a new stream is promoted");
-    }
-
-    #[test]
     fn test_acknowledging_unknown_probe_leaves_pending_probes_untouched() {
         let liveness = SessionLiveness::default();
         let (id, mut answered) = liveness.register_probe();
@@ -543,7 +458,7 @@ mod tests {
             std::future::pending::<()>().await;
             Some((ServerSseMessage::default(), flag))
         });
-        let (probe, liveness) = probe(Duration::from_mins(1), Duration::from_secs(30));
+        let (probe, _liveness) = probe(Duration::from_mins(1), Duration::from_secs(30));
         let outer = probe.forward(inner, Some(activity.open_stream()));
 
         drop(outer);
@@ -552,7 +467,6 @@ mod tests {
 
         assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(open_streams(&activity), 0);
-        assert!(lock_std(&liveness.0).primary.is_none());
     }
 
     #[tokio::test(start_paused = true)]

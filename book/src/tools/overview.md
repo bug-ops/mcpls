@@ -59,8 +59,8 @@ The result carries `resolved_symbol` with the `name`, `kind`, `container`, the p
 |--------------|---------|
 | `ambiguous` | Several symbols match; every candidate is listed with its position |
 | `not_found` | No symbol has that name |
-| `not_defined_in_file` | The name is an import or a plain reference; use `workspace_symbol_search` or a position |
-| `position_unverified` | The identifier could not be located unambiguously |
+| `not_defined_in_file` | No document symbol has that name, but it occurs in the file's text (it may be a local variable, a parameter, a reference or an import); address it by line and character |
+| `position_unverified` | The identifier could not be located unambiguously, or lies beyond the 16 MiB of text one call examines |
 
 `rename_symbol` never produces edits for an ambiguous name. `get_signature_help` and `get_completions` take a position only.
 
@@ -103,10 +103,10 @@ Results that depend on the server's index carry `indexing_in_progress`, which is
 |----------|---------|
 | `resolved` | The innermost containing symbol, with `name_path` (outermost first), LSP numeric `kind`, `range` and `fidelity` |
 | `top_level` | The file's symbols were read and none contains the item |
-| `not_computed` | Skipped, with a `reason`: `file_cap`, `out_of_workspace`, `tracker_limit` or `deadline` |
+| `not_computed` | Skipped, with a `reason`: `file_cap`, `out_of_workspace`, `tracker_limit` or `deadline` (the time budget or the per-call lookup budget ran out) |
 | `unavailable` | Attempted and failed, with a `reason`: `capability_absent`, `request_failed` or `timed_out` |
 
-`not_computed` and `unavailable` mean nothing is known; never read them as top level. The lookup costs one `documentSymbol` request per distinct file, capped at 16 files (or `max_documents / 4` when `workspace.max_documents` is below 64) and a 30 second budget. An `enrichment` object reports `files_enriched`, `files_skipped` and `cut_short`. The primary result is never affected.
+`not_computed` and `unavailable` mean nothing is known; never read them as top level. The lookup costs one `documentSymbol` request per distinct file, capped at 16 files (or `max_documents / 4` when `workspace.max_documents` is below 64) and a 30 second budget. An `enrichment` object reports `files_enriched`, `files_skipped` and `cut_short`. Names in `name_path` are cut at 256 bytes, and `name_path` holds at most 8 segments: a deeper path keeps the outermost name, a `…` segment and the 6 innermost names. One call returns at most 1 MiB of `name_path` text; later items carry only the innermost name. When that budget is spent and a later path loses segments, `enrichment.cut_short` is `true`; a one-segment `name_path` then does not mean the symbol is top-level. The primary result is never affected.
 
 ### Symbol source
 

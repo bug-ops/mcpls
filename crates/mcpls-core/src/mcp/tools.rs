@@ -589,18 +589,15 @@ pub struct FormatDocumentParams {
     /// Absolute path to the file.
     #[schemars(description = "Absolute path to the file.")]
     pub file_path: PathBuf,
-    /// Tab size for formatting (1 to 32, default: 4).
-    #[schemars(description = "Tab size for formatting (1 to 32, default: 4).")]
+    /// Tab size for formatting (1 to 32); inferred from the file when omitted.
+    #[schemars(description = "Tab size (1 to 32, default: inferred from the file).")]
     #[serde(default)]
-    pub tab_size: TabSize,
-    /// Whether to use spaces instead of tabs (default: true).
-    #[schemars(description = "Whether to use spaces instead of tabs (default: true).")]
-    #[serde(default = "default_insert_spaces")]
-    pub insert_spaces: bool,
-}
-
-const fn default_insert_spaces() -> bool {
-    true
+    pub tab_size: Option<TabSize>,
+    /// Whether to use spaces instead of tabs; inferred from the file when
+    /// omitted.
+    #[schemars(description = "Spaces instead of tabs (default: inferred from the file).")]
+    #[serde(default)]
+    pub insert_spaces: Option<bool>,
 }
 
 /// Parameters for the `workspace_symbol_search` tool.
@@ -836,12 +833,12 @@ range_wire! {
     /// Wire form of [`FormatRangeParams`].
     #[schemars(description = "Parameters for formatting a range of a document.")]
     FormatRangeWire {
-        #[schemars(description = "Tab size for formatting (1 to 32, default: 4).")]
+        #[schemars(description = "Tab size (1 to 32, default: inferred from the file).")]
         #[serde(default)]
-        tab_size: TabSize,
-        #[schemars(description = "Whether to use spaces instead of tabs (default: true).")]
-        #[serde(default = "default_insert_spaces")]
-        insert_spaces: bool,
+        tab_size: Option<TabSize>,
+        #[schemars(description = "Spaces instead of tabs (default: inferred from the file).")]
+        #[serde(default)]
+        insert_spaces: Option<bool>,
     }
 }
 
@@ -854,10 +851,11 @@ pub struct FormatRangeParams {
     pub file_path: PathBuf,
     /// Range in the file to format.
     pub range: RangeParams,
-    /// Tab size for formatting (1 to 32, default: 4).
-    pub tab_size: TabSize,
-    /// Whether to use spaces instead of tabs (default: true).
-    pub insert_spaces: bool,
+    /// Tab size for formatting (1 to 32); inferred from the file when omitted.
+    pub tab_size: Option<TabSize>,
+    /// Whether to use spaces instead of tabs; inferred from the file when
+    /// omitted.
+    pub insert_spaces: Option<bool>,
 }
 
 impl From<FormatRangeWire> for FormatRangeParams {
@@ -889,14 +887,19 @@ pub struct CachedDiagnosticsParams {
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Parameters for getting recent LSP server log messages.")]
 pub struct ServerLogsParams {
-    /// Maximum number of log entries to return (default: 50).
-    #[schemars(description = "Maximum number of log entries to return (default: 50).")]
+    /// Maximum number of log entries to return, the newest (default: 50).
+    #[schemars(description = "Return at most this many entries, the newest (default: 50).")]
     #[serde(default = "default_log_limit")]
     pub limit: usize,
     /// Minimum log level to include: error, warning, info, log, debug.
     #[schemars(description = "Minimum log level to include: error, warning, info, log, debug.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_level: Option<LogLevel>,
+    /// Only entries sent by this server id.
+    #[schemars(description = "Only entries of this server id.")]
+    #[schemars(length(max = MAX_SERVER_ID_BYTES))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 const fn default_log_limit() -> usize {
@@ -910,10 +913,15 @@ const fn default_log_limit() -> usize {
     description = "Parameters for getting recent LSP server messages (showMessage notifications)."
 )]
 pub struct ServerMessagesParams {
-    /// Maximum number of messages to return (default: 20).
-    #[schemars(description = "Maximum number of messages to return (default: 20).")]
+    /// Maximum number of messages to return, the newest (default: 20).
+    #[schemars(description = "Return at most this many messages, the newest (default: 20).")]
     #[serde(default = "default_message_limit")]
     pub limit: usize,
+    /// Only messages sent by this server id.
+    #[schemars(description = "Only messages of this server id.")]
+    #[schemars(length(max = MAX_SERVER_ID_BYTES))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 const fn default_message_limit() -> usize {
@@ -1217,8 +1225,8 @@ mod tests {
         });
         let params: FormatRangeParams = serde_json::from_value(json).unwrap();
         assert_eq!(params.range.end_line, 2);
-        assert_eq!(params.tab_size, TabSize::default());
-        assert!(params.insert_spaces);
+        assert_eq!(params.tab_size, None);
+        assert_eq!(params.insert_spaces, None);
     }
 
     #[test]
@@ -1229,10 +1237,13 @@ mod tests {
             )
         };
         assert_eq!(
-            params(crate::bridge::MAX_TAB_SIZE).unwrap().tab_size.get(),
-            crate::bridge::MAX_TAB_SIZE
+            params(crate::bridge::MAX_TAB_SIZE)
+                .unwrap()
+                .tab_size
+                .map(TabSize::get),
+            Some(crate::bridge::MAX_TAB_SIZE)
         );
-        assert_eq!(params(1).unwrap().tab_size.get(), 1);
+        assert_eq!(params(1).unwrap().tab_size.map(TabSize::get), Some(1));
         for rejected in [0, crate::bridge::MAX_TAB_SIZE + 1, u32::MAX] {
             let error = params(rejected).unwrap_err().to_string();
             assert!(
@@ -1254,7 +1265,7 @@ mod tests {
                 "tab_size": tab_size,
             }))
         };
-        assert_eq!(params(32).unwrap().tab_size.get(), 32);
+        assert_eq!(params(32).unwrap().tab_size.map(TabSize::get), Some(32));
         for rejected in [0, 33] {
             let error = params(rejected).unwrap_err().to_string();
             assert!(
@@ -1404,6 +1415,12 @@ mod tests {
             "kind_filter"
         ));
         assert!(accepts::<ServerLogsParams>(&json!({}), "min_level"));
+        assert!(accepts::<ServerLogsParams>(&json!({}), "server"));
+        assert!(accepts::<ServerMessagesParams>(&json!({}), "server"));
+        for field in ["tab_size", "insert_spaces"] {
+            assert!(accepts::<FormatDocumentParams>(&file, field), "{field}");
+            assert!(accepts::<FormatRangeParams>(&range, field), "{field}");
+        }
         assert!(accepts::<ToolSupportParams>(&json!({}), "file_path"));
         assert!(accepts::<RestartServerParams>(
             &json!({"all": true}),
@@ -1415,10 +1432,6 @@ mod tests {
         assert!(!accepts::<NavigationParams>(&named, "context"));
         assert!(!accepts::<DeclarationParams>(&position, "context"));
         assert!(!accepts::<DiagnosticsParams>(&file, "context"));
-        assert!(!accepts::<FormatDocumentParams>(&file, "tab_size"));
-        assert!(!accepts::<FormatDocumentParams>(&file, "insert_spaces"));
-        assert!(!accepts::<FormatRangeParams>(&range, "tab_size"));
-        assert!(!accepts::<FormatRangeParams>(&range, "insert_spaces"));
         assert!(!accepts::<FoldingRangesParams>(&file, "kind"));
         assert!(!accepts::<WorkspaceSymbolParams>(
             &json!({"query": "q"}),

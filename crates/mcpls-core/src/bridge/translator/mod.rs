@@ -6,7 +6,7 @@
 //! registration, shutdown); actual tool-call handling lives in the sibling
 //! modules below, grouped by domain.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -45,6 +45,7 @@ mod encoding_ctx;
 mod folding_range;
 mod hierarchy;
 mod highlights;
+mod indentation;
 mod kind_filter;
 mod navigation;
 pub use navigation::MAX_NORMALIZED_LOCATIONS;
@@ -89,6 +90,7 @@ pub use enclosing::{
     EnrichmentSummary, LocationContext, NotComputedReason, ResultContext, SymbolFidelity,
     UnavailableReason,
 };
+pub use indentation::IndentationRequest;
 pub use kind_filter::{
     CodeActionKindFilter, InvalidKindFilter, KindFilter, KindFilterField, KindFilterInput,
     RejectedKindFilter, Rejection, SymbolKindFilter,
@@ -100,7 +102,9 @@ pub use restart::{
 };
 pub use routing::Capability;
 pub use source::{ItemIndex, NavigationLocation, SourceOutcome, SourceSkipReason};
-pub use support::{MemberStatus, MemberSupport, RouteSupport, ToolSupportSnapshot};
+pub use support::{
+    MemberStatus, MemberSupport, NotStartedReason, RouteSupport, ToolSupportSnapshot,
+};
 
 /// Translator handles MCP tool calls by converting them to LSP requests.
 ///
@@ -132,6 +136,11 @@ pub struct Translator {
     merged_redactions: StdMutex<Option<MergedRedactions>>,
     /// Document state tracker. Locks its own state internally, per path.
     document_tracker: Arc<DocumentTracker>,
+    /// The last path [`Self::prune_vanished_documents`] stat'ed, where the
+    /// next call resumes.
+    vanish_cursor: StdMutex<Option<PathBuf>>,
+    /// Vanished files not yet announced to resource subscribers, bounded.
+    vanished: StdMutex<VecDeque<PathBuf>>,
     /// Resource limits `document_tracker` was last built with. Kept
     /// alongside `document_tracker` so [`Self::with_extensions`] and
     /// [`Self::with_resource_limits`] can each rebuild the tracker from
@@ -205,6 +214,8 @@ impl Translator {
                 ResourceLimits::default(),
                 HashMap::new(),
             )),
+            vanish_cursor: StdMutex::new(None),
+            vanished: StdMutex::default(),
             resource_limits: ResourceLimits::default(),
             workspace_roots: WorkspaceRoots::default(),
             language_map: Arc::default(),

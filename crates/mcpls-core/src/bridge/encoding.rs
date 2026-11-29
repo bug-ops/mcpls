@@ -262,23 +262,10 @@ impl Utf16Column {
         ServerColumn::new(self.0, PositionEncoding::Utf16).byte_offset_in(text)
     }
 
-    /// The column of byte offset `byte` in `text`.
-    ///
-    /// # Errors
-    ///
-    /// [`OffsetError::PastEnd`] when `byte` is beyond the text,
-    /// [`OffsetError::InsideCharacter`] when it is not on a character
-    /// boundary and [`OffsetError::TooLong`] when the column does not fit `u32`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use mcpls_core::bridge::Utf16Column;
-    ///
-    /// assert_eq!(Utf16Column::at_byte("a\u{1F600}b", 5), Ok(Utf16Column::new(3)));
-    /// assert!(Utf16Column::at_byte("a\u{1F600}b", 2).is_err());
-    /// ```
-    pub fn at_byte(text: &str, byte: usize) -> Result<Self, OffsetError> {
+    /// The column of byte offset `byte` in `text`: the test reference for
+    /// [`LineIndex::utf16_at_byte`], which production code uses.
+    #[cfg(test)]
+    fn at_byte(text: &str, byte: usize) -> Result<Self, OffsetError> {
         ServerColumn::at_byte(text, byte, PositionEncoding::Utf16).map(|column| Self(column.units))
     }
 
@@ -367,6 +354,8 @@ fn steps(text: &str, encoding: PositionEncoding) -> impl Iterator<Item = Step> +
         .scan(0_usize, move |units, (start, ch)| {
             let before = *units;
             *units = before.saturating_add(encoding.units_of(ch));
+            #[cfg(test)]
+            work::note(ch.len_utf8());
             Some(Step {
                 start,
                 end: start.saturating_add(ch.len_utf8()),
@@ -374,6 +363,160 @@ fn steps(text: &str, encoding: PositionEncoding) -> impl Iterator<Item = Step> +
                 after: *units,
             })
         })
+}
+
+/// Bytes walked by `steps` on this thread, so tests can bound the work of
+/// position conversion without timing it.
+#[cfg(test)]
+pub mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note(bytes: usize) {
+        BYTES.with(|total| total.set(total.get().saturating_add(bytes)));
+    }
+
+    /// The bytes walked since the last call, resetting the count.
+    pub fn take() -> usize {
+        BYTES.with(|total| total.replace(0))
+    }
+}
+
+/// Bytes between two checkpoints of a [`LineIndex`], and so about the most one
+/// lookup walks.
+const CHECKPOINT_STRIDE: usize = 1024;
+
+/// A character boundary of a line with the UTF-16 and UTF-32 units before it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Checkpoint {
+    byte: usize,
+    utf16: usize,
+    utf32: usize,
+}
+
+impl Checkpoint {
+    /// Units of `encoding` before this boundary.
+    const fn units(self, encoding: PositionEncoding) -> usize {
+        match encoding {
+            PositionEncoding::Utf8 => self.byte,
+            PositionEncoding::Utf16 => self.utf16,
+            PositionEncoding::Utf32 => self.utf32,
+        }
+    }
+}
+
+/// One line with checkpoints every [`CHECKPOINT_STRIDE`] bytes, so converting
+/// many columns of a long line costs one walk of it plus a bounded walk per
+/// column instead of a walk from the start per column.
+#[derive(Debug)]
+pub(super) struct LineIndex<S> {
+    text: S,
+    /// Ascending; the first entry is the line start.
+    checkpoints: Vec<Checkpoint>,
+}
+
+impl<S: AsRef<str>> LineIndex<S> {
+    /// Indexes `text` in one walk.
+    #[must_use]
+    pub(super) fn new(text: S) -> Self {
+        let mut checkpoints = vec![Checkpoint::default()];
+        let mut current = Checkpoint::default();
+        let mut next = CHECKPOINT_STRIDE;
+        for step in steps(text.as_ref(), PositionEncoding::Utf16) {
+            if step.start >= next {
+                checkpoints.push(Checkpoint {
+                    byte: step.start,
+                    ..current
+                });
+                next = step.start.saturating_add(CHECKPOINT_STRIDE);
+            }
+            current.utf16 = step.after;
+            current.utf32 = current.utf32.saturating_add(1);
+        }
+        Self { text, checkpoints }
+    }
+
+    /// The indexed line.
+    #[must_use]
+    pub(super) fn text(&self) -> &str {
+        self.text.as_ref()
+    }
+
+    /// The last checkpoint `within` holds for; it holds for a prefix of them.
+    fn checkpoint(&self, within: impl Fn(Checkpoint) -> bool) -> Checkpoint {
+        let index = self
+            .checkpoints
+            .partition_point(|checkpoint| within(*checkpoint));
+        index
+            .checked_sub(1)
+            .and_then(|index| self.checkpoints.get(index))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// As `ServerColumn::byte_offset_in`, walking from the nearest checkpoint.
+    pub(super) fn byte_of(&self, column: ServerColumn) -> Result<usize, OffsetError> {
+        let text = self.text();
+        if column.encoding == PositionEncoding::Utf8 {
+            return column.byte_offset_in(text);
+        }
+        let wanted = column.units as usize;
+        let from = self.checkpoint(|c| c.units(column.encoding) <= wanted);
+        let base = from.units(column.encoding);
+        let rest = text.get(from.byte..).unwrap_or_default();
+        match scan_units(rest, wanted.saturating_sub(base), column.encoding) {
+            Ok(byte) => Ok(from.byte.saturating_add(byte)),
+            Err(OffsetError::PastEnd { len, .. }) => Err(OffsetError::PastEnd {
+                offset: wanted,
+                len: base.saturating_add(len),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The column of byte offset `byte`, in `encoding`'s units.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetError::PastEnd`] if `byte` exceeds the line,
+    /// [`OffsetError::InsideCharacter`] if it is not on a character boundary,
+    /// and [`OffsetError::TooLong`] if the column does not fit in `u32`.
+    pub(super) fn units_at(
+        &self,
+        byte: usize,
+        encoding: PositionEncoding,
+    ) -> Result<u32, OffsetError> {
+        let text = self.text();
+        if byte > text.len() {
+            return Err(OffsetError::PastEnd {
+                offset: byte,
+                len: text.len(),
+            });
+        }
+        // A server-reported offset is untrusted, so the boundary is checked
+        // rather than assumed.
+        if !text.is_char_boundary(byte) {
+            return Err(OffsetError::InsideCharacter(byte));
+        }
+        let units = if encoding == PositionEncoding::Utf8 {
+            byte
+        } else {
+            let from = self.checkpoint(|c| c.byte <= byte);
+            let walked = text.get(from.byte..byte).unwrap_or_default();
+            let tail = steps(walked, encoding).last().map_or(0, |step| step.after);
+            from.units(encoding).saturating_add(tail)
+        };
+        u32::try_from(units).map_err(|_| OffsetError::TooLong)
+    }
+
+    /// The UTF-16 column of byte offset `byte`; errors as [`Self::units_at`].
+    pub(super) fn utf16_at_byte(&self, byte: usize) -> Result<Utf16Column, OffsetError> {
+        self.units_at(byte, PositionEncoding::Utf16)
+            .map(Utf16Column::new)
+    }
 }
 
 /// A 0-based column in the units of the encoding a server negotiated.
@@ -425,18 +568,10 @@ impl ServerColumn {
         }
     }
 
-    /// The column of byte offset `byte` in `text`, in `encoding`'s units.
-    ///
-    /// # Errors
-    ///
-    /// [`OffsetError::PastEnd`] if `byte` exceeds `text.len()`,
-    /// [`OffsetError::InsideCharacter`] if it is not on a character boundary,
-    /// and [`OffsetError::TooLong`] if the column does not fit in `u32`.
-    pub(crate) fn at_byte(
-        text: &str,
-        byte: usize,
-        encoding: PositionEncoding,
-    ) -> Result<Self, OffsetError> {
+    /// The column of byte offset `byte` in `text`, in `encoding`'s units: the
+    /// full-prefix walk [`LineIndex::units_at`] is checked against.
+    #[cfg(test)]
+    fn at_byte(text: &str, byte: usize, encoding: PositionEncoding) -> Result<Self, OffsetError> {
         if byte > text.len() {
             return Err(OffsetError::PastEnd {
                 offset: byte,
@@ -485,20 +620,19 @@ fn scan_units(text: &str, wanted: usize, encoding: PositionEncoding) -> Result<u
 /// MCP character columns are defined in UTF-16 code units -- the LSP default
 /// and what nearly every server negotiates -- so `PositionEncoding::Utf16`
 /// is a pure line/column offset with no further work, and column 0 is
-/// identical in every encoding. Otherwise `line_text` (the exact text of the
-/// target 0-based LSP line, without a line terminator) is used to re-derive
-/// the column in `encoding`'s units; a column past the end of the line clamps
-/// to the line length, per LSP 3.17. If `line_text` is unavailable (e.g. the
-/// file could not be read) or the column lands inside a multi-unit
-/// character, the raw MCP character is used unconverted rather than failing
-/// the request, and the result's [`Converted::fidelity`] is
-/// [`ColumnFidelity::PassedThrough`].
-pub fn mcp_to_lsp_position(
+/// identical in every encoding. Otherwise `line` (the target 0-based LSP line,
+/// without a line terminator) is used to re-derive the column in `encoding`'s
+/// units; a column past the end of the line clamps to the line length, per LSP
+/// 3.17. If `line` is unavailable (e.g. the file could not be read) or the
+/// column lands inside a multi-unit character, the raw MCP character is used
+/// unconverted rather than failing the request, and the result's
+/// [`Converted::fidelity`] is [`ColumnFidelity::PassedThrough`].
+pub(super) fn mcp_to_lsp_position<S: AsRef<str>>(
     position: Position,
-    line_text: Option<&str>,
+    line: Option<&LineIndex<S>>,
     encoding: PositionEncoding,
 ) -> Converted<lsp_types::Position> {
-    let column = to_server_column(position.lsp_character(), line_text, encoding);
+    let column = to_server_column(position.lsp_character(), line, encoding);
     Converted {
         value: lsp_types::Position {
             line: position.lsp_line().get(),
@@ -514,43 +648,41 @@ pub fn mcp_to_lsp_position(
 /// The inverse of [`mcp_to_lsp_position`]; see its docs for the fast path
 /// and fallback behavior. `character == u32::MAX`, the LSP "end of line"
 /// idiom, is always [`ColumnFidelity::Exact`] and returned unchanged.
-pub fn lsp_to_mcp_position(
+pub(super) fn lsp_to_mcp_position<S: AsRef<str>>(
     pos: lsp_types::Position,
-    line_text: Option<&str>,
+    line: Option<&LineIndex<S>>,
     encoding: PositionEncoding,
 ) -> Converted<Position2D> {
-    let column = to_utf16_column(ServerColumn::new(pos.character, encoding), line_text);
+    let column = to_utf16_column(ServerColumn::new(pos.character, encoding), line);
     Converted {
         value: Position2D::from_lsp(LspLine::new(pos.line), column.value),
         fidelity: column.fidelity,
     }
 }
 
-/// The column `column` names in `encoding`'s units, re-derived from `line_text`.
-fn to_server_column(
+/// The column `column` names in `encoding`'s units, re-derived from `line`.
+fn to_server_column<S: AsRef<str>>(
     column: Utf16Column,
-    line_text: Option<&str>,
+    line: Option<&LineIndex<S>>,
     encoding: PositionEncoding,
 ) -> Converted<ServerColumn> {
-    let converted = convert_column(column.get(), line_text, PositionEncoding::Utf16, encoding);
+    let converted = convert_column(column.get(), line, PositionEncoding::Utf16, encoding);
     Converted {
         value: ServerColumn::new(converted.value, encoding),
         fidelity: converted.fidelity,
     }
 }
 
-/// The UTF-16 column `column` names, re-derived from `line_text`; the LSP "end
+/// The UTF-16 column `column` names, re-derived from `line`; the LSP "end
 /// of line" column `u32::MAX` is exact in every encoding.
-fn to_utf16_column(column: ServerColumn, line_text: Option<&str>) -> Converted<Utf16Column> {
+fn to_utf16_column<S: AsRef<str>>(
+    column: ServerColumn,
+    line: Option<&LineIndex<S>>,
+) -> Converted<Utf16Column> {
     let converted = if column.units == u32::MAX {
         Converted::exact(u32::MAX)
     } else {
-        convert_column(
-            column.units,
-            line_text,
-            column.encoding,
-            PositionEncoding::Utf16,
-        )
+        convert_column(column.units, line, column.encoding, PositionEncoding::Utf16)
     };
     Converted {
         value: Utf16Column::new(converted.value),
@@ -562,33 +694,27 @@ fn to_utf16_column(column: ServerColumn, line_text: Option<&str>) -> Converted<U
 /// fidelity in one place for both conversion directions. The only code that
 /// reinterprets a passed-through column; reached only through
 /// [`to_server_column`] and [`to_utf16_column`], which keep the units typed.
-fn convert_column(
+fn convert_column<S: AsRef<str>>(
     column: u32,
-    line_text: Option<&str>,
+    line: Option<&LineIndex<S>>,
     from: PositionEncoding,
     to: PositionEncoding,
 ) -> Converted<u32> {
     if from == to || column == 0 {
         return Converted::exact(column);
     }
-    let Some(text) = line_text else {
+    let Some(line) = line else {
         return Converted::passed_through(column);
     };
 
-    let line_len_in = |encoding| {
-        ServerColumn::at_byte(text, text.len(), encoding)
-            .ok()
-            .map(|end| end.units)
-    };
-
-    let located = ServerColumn::new(column, from).byte_offset_in(text);
+    let located = line.byte_of(ServerColumn::new(column, from));
     if let Ok(byte_offset) = located
-        && let Some(converted) = exact_character(text, byte_offset, column, from, to)
+        && let Some(converted) = exact_character(line, byte_offset, column, from, to)
     {
         return Converted::exact(converted);
     }
     if matches!(located, Err(OffsetError::PastEnd { .. }))
-        && let Some(clamped) = line_len_in(to)
+        && let Ok(clamped) = line.units_at(line.text().len(), to)
     {
         // A server column past its own line end means its text differs from ours.
         return if from == PositionEncoding::Utf16 {
@@ -611,20 +737,17 @@ fn convert_column(
 /// (e.g. a UTF-16 surrogate pair) resolves to the *next* boundary instead of
 /// erroring. Round-tripping through `from` detects that case, and `None`
 /// tells the caller to fall back rather than use a rounded-forward position.
-fn exact_character(
-    text: &str,
+fn exact_character<S: AsRef<str>>(
+    line: &LineIndex<S>,
     byte_offset: usize,
     column: u32,
     from: PositionEncoding,
     to: PositionEncoding,
 ) -> Option<u32> {
-    let round_trip = ServerColumn::at_byte(text, byte_offset, from).ok()?;
-    if round_trip.units != column {
+    if line.units_at(byte_offset, from).ok()? != column {
         return None;
     }
-    ServerColumn::at_byte(text, byte_offset, to)
-        .ok()
-        .map(|converted| converted.units)
+    line.units_at(byte_offset, to).ok()
 }
 
 /// Byte offsets for a chosen set of [`ServerColumn`]s into one label,
@@ -827,7 +950,8 @@ mod tests {
         line_text: Option<&str>,
         encoding: PositionEncoding,
     ) -> Converted<lsp_types::Position> {
-        mcp_to_lsp_position(Position::at(line, character), line_text, encoding)
+        let line_index = line_text.map(LineIndex::new);
+        mcp_to_lsp_position(Position::at(line, character), line_index.as_ref(), encoding)
     }
 
     fn mcp_at(
@@ -836,8 +960,11 @@ mod tests {
         line_text: Option<&str>,
         encoding: PositionEncoding,
     ) -> Converted<(u32, u32)> {
-        let converted =
-            lsp_to_mcp_position(lsp_types::Position { line, character }, line_text, encoding);
+        let converted = lsp_to_mcp_position(
+            lsp_types::Position { line, character },
+            line_text.map(LineIndex::new).as_ref(),
+            encoding,
+        );
         Converted {
             value: (
                 converted.value.line().get(),
@@ -874,7 +1001,9 @@ mod tests {
         for line in 1..100 {
             for char in 1..100 {
                 let lsp_pos = lsp_at(line, char, None, PositionEncoding::Utf16).value;
-                let mcp = lsp_to_mcp_position(lsp_pos, None, PositionEncoding::Utf16).value;
+                let mcp =
+                    lsp_to_mcp_position(lsp_pos, None::<&LineIndex<&str>>, PositionEncoding::Utf16)
+                        .value;
                 assert_eq!(mcp, Position2D::at(line, char));
             }
         }

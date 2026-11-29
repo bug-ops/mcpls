@@ -153,6 +153,20 @@ THEN the subscriber receives a resources/updated notification
 | FR-007 | A unit test SHALL pin the advertised `publishDiagnostics` capability, so removing or weakening it fails the test suite | must |
 | FR-008 | THE testing playbooks under `.local/testing/` SHALL gain a TypeScript diagnostics case (file with a type error, cached and pulled diagnostics, subscription) and the coverage status for diagnostics SHALL be reset | must |
 
+### Capabilities declared for the other requests (#969, #970, #971)
+
+| ID | Requirement | Priority |
+|----|-------------|----------|
+| FR-009 | THE `initialize` request SHALL declare a client capability for every request mcpls sends, including call hierarchy, type hierarchy, implementation, type definition, declaration, references, document highlight, formatting, range formatting, signature help and inlay hints, so a server that gates a provider on the declaration offers it (typescript-language-server and call hierarchy). A test SHALL enumerate every gated capability exhaustively, and another SHALL compare the whole serialized capability object (#969). Pull diagnostics (FR-006) and `didChangeWatchedFiles` stay undeclared | must |
+| FR-010 | THE SYSTEM SHALL declare the full symbol kind value set for `workspace.symbol` and the full completion item kind value set (1 to 25), so a server does not map newer kinds to older ones (#970) | must |
+| FR-011 | THE SYSTEM SHALL declare `workspace.workspaceEdit` with `documentChanges` and the resource operations `create`, `rename` and `delete`, and no `failureHandling` or `changeAnnotationSupport` ([[mcp/018-bounded-tool-inputs-and-results/spec\|mcp/018]] FR-019, FR-020) (#971) | must |
+
+### Diagnostics sent with code action requests (#1005)
+
+| ID | Requirement | Priority |
+|----|-------------|----------|
+| FR-012 | WHEN `get_code_actions` is called THE SYSTEM SHALL put into `context.diagnostics` the cached pushed diagnostics of the routed server for that file (under every URI spelling) whose version is the synced one or absent and whose range overlaps or touches the requested range, with equal entries collapsed and at most 64, so servers that build quick fixes from them offer them. They are sent as cached; a fix keyed on a message the cache truncated or redacted may not be offered | must |
+
 ## 4. Non-Functional Requirements
 
 | ID | Category | Requirement |

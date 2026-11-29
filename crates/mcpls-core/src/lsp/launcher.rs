@@ -37,10 +37,10 @@ enum LaunchRule {
 
 /// Launchers that start an npm package by name.
 ///
-/// The launcher refuses every runner in [`RUNNERS`]; the TypeScript pin only
-/// needs the ones that can start an npm package, so it reads this subset. The
-/// list is not complete: `corepack` and `bun x` also start packages and are
-/// refused by the launcher without being listed here.
+/// A list of its own, disjoint from [`RUNNERS`]: the launcher refuses these
+/// outright and the TypeScript pin reuses the list. It is not complete:
+/// `corepack` and `bun x` also start packages and are refused by the launcher
+/// without being listed here.
 pub const NPM_PACKAGE_RUNNERS: &[&str] = &["npm", "npx", "bunx", "pnpx", "pnpm", "yarn"];
 
 const RUNNERS: &[(&str, LaunchRule)] = &[

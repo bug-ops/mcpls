@@ -252,6 +252,8 @@ Terms: the **eligible set** is the servers the router permits for the tool (FR-0
 | FR-024 | THE `tools/list` description and output schema of `workspace_symbol_search` SHALL document the `server` tag and the outcome list in one canonical sentence each | must |
 | FR-025 | THE user guide SHALL state that the search covers every capable eligible server, how the outcome list reads, and that a missing server in the list means its `handles` declaration excludes the tool | must |
 | FR-026 | THE `.local/testing/` playbooks SHALL gain a polyglot case (two real servers, query matching both; one server stopped; one server lacking the capability) and the coverage status SHALL be reset for the bridge subsystem | must |
+| FR-027 | WHEN `kind_filter` removed symbols that otherwise matched THE result SHALL report their number in `kind_filtered_out` (omitted when zero), for one server and for a fan-out, because a server may report a newer kind as an older one (#970) | must |
+| FR-028 | THE returned `name` and `container_name` SHALL be cut to 256 B; deduplication (FR-012) still compares the names the server sent (#978) | must |
 
 ## 4. Non-Functional Requirements
 

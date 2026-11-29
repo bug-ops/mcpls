@@ -9,6 +9,7 @@ use lsp_types::{
 };
 
 use super::Translator;
+use super::addressing::MAX_SYMBOL_NAME_BYTES;
 use super::dto::{
     DocumentSymbolsResult, Location, ServerOutcome, ServerStatus, Symbol, WorkspaceQuery,
     WorkspaceSymbol, WorkspaceSymbolResult, lsp_kind_to_u32,
@@ -24,7 +25,7 @@ use super::routing::{
 use crate::bridge::{ClientPath, Indexed};
 use crate::config::{ServerId, ToolKind};
 use crate::error::{Error, Result, ServerSpawnFailure};
-use crate::util::lock_std;
+use crate::util::{lock_std, truncate_string};
 
 /// The `workspace/symbol` request for `query`.
 fn workspace_symbol_params(query: WorkspaceQuery) -> LspWorkspaceSymbolParams {
@@ -48,6 +49,12 @@ pub(super) struct FetchedSymbols {
     pub(super) doc: PreparedDocument,
     pub(super) ctx: EncodingCtx,
     pub(super) response: Option<lsp_types::DocumentSymbolResponse>,
+}
+
+/// A server's symbol or container name, bounded so a result that repeats it per
+/// item stays small.
+fn bounded_name(name: String) -> String {
+    truncate_string(name, MAX_SYMBOL_NAME_BYTES)
 }
 
 /// Convert LSP document symbol to MCP symbol. `uri` is the queried
@@ -76,7 +83,7 @@ fn convert_document_symbol<'a>(
         };
 
         Symbol {
-            name: symbol.name,
+            name: bounded_name(symbol.name),
             kind: lsp_kind_to_u32(symbol.kind),
             range,
             selection_range,
@@ -132,13 +139,13 @@ pub(super) async fn symbol_tree(
                 let selection_range = range;
                 result.push(FlatSymbol {
                     symbol: Symbol {
-                        name: sym.base_symbol_information.name,
+                        name: bounded_name(sym.base_symbol_information.name),
                         kind: lsp_kind_to_u32(sym.base_symbol_information.kind),
                         range,
                         selection_range,
                         children: None,
                     },
-                    container_name: sym.base_symbol_information.container_name,
+                    container_name: sym.base_symbol_information.container_name.map(bounded_name),
                 });
             }
             DocumentSymbolTree::Flat(result)
@@ -238,6 +245,7 @@ impl Translator {
         kind_filter: Option<SymbolKindFilter>,
         limit: u32,
     ) -> Result<WorkspaceSymbolResult> {
+        self.prune_vanished_documents().await;
         if let Some(members) = self.fan_out_members() {
             return self
                 .workspace_symbol_fan_out(query, kind_filter, limit, members)
@@ -275,7 +283,9 @@ impl Translator {
         let mut raw_symbols = raw_workspace_symbols(response, &ctx);
         let server_answered_empty = raw_symbols.is_empty();
 
+        let answered = raw_symbols.len();
         raw_symbols.retain(|symbol| symbol.kind_matches(kind_filter));
+        let kind_filtered_out = answered.saturating_sub(raw_symbols.len());
         let effective_limit = effective_limit(limit);
         let truncated = raw_symbols.len() > effective_limit;
         raw_symbols.truncate(effective_limit);
@@ -289,6 +299,7 @@ impl Translator {
         Ok(WorkspaceSymbolResult {
             symbols,
             truncated,
+            kind_filtered_out,
             positions_degraded: ctx.positions_degraded(),
             index_coverage,
             servers: Vec::new(),
@@ -340,6 +351,7 @@ impl Translator {
         let effective_limit = effective_limit(limit);
         let mut merged = MergedSymbols::new(effective_limit.saturating_add(1));
         let mut outcomes = Vec::with_capacity(rest.len().saturating_add(1));
+        let mut kind_filtered_out = 0_usize;
         let mut record = |(id, answer): (ServerId, Answer)| match answer {
             Ok(Indexed {
                 result: response,
@@ -351,11 +363,11 @@ impl Translator {
                 });
                 let raw = raw_workspace_symbols(response, &producer.ctx);
                 let returned = raw.len();
-                merged.extend(
-                    &producer,
-                    raw.into_iter()
-                        .filter(|symbol| symbol.kind_matches(kind_filter)),
-                );
+                let (matching, removed): (Vec<_>, Vec<_>) = raw
+                    .into_iter()
+                    .partition(|symbol| symbol.kind_matches(kind_filter));
+                kind_filtered_out = kind_filtered_out.saturating_add(removed.len());
+                merged.extend(&producer, matching);
                 outcomes.push(ServerOutcome {
                     server: id.clone(),
                     status: ServerStatus::Answered {
@@ -400,6 +412,7 @@ impl Translator {
         Ok(WorkspaceSymbolResult {
             symbols,
             truncated,
+            kind_filtered_out,
             positions_degraded: producers
                 .iter()
                 .filter_map(|producer| producer.ctx.positions_degraded())
@@ -773,14 +786,14 @@ impl RawWorkspaceSymbol {
     async fn normalize(self, ctx: &EncodingCtx, server: Option<ServerId>) -> WorkspaceSymbol {
         let range = ctx.normalize_range(&self.uri, self.range).await;
         WorkspaceSymbol {
-            name: self.name,
+            name: bounded_name(self.name),
             kind: lsp_kind_to_u32(self.kind),
             location: Location {
                 uri: self.uri,
                 range,
                 out_of_workspace: self.out_of_workspace,
             },
-            container_name: self.container_name,
+            container_name: self.container_name.map(bounded_name),
             server,
         }
     }
@@ -923,6 +936,27 @@ mod tests {
         let result = convert_document_symbol(symbol, &ctx, &uri).await;
         // SymbolKind::EnumMember is LSP integer 22.
         assert_eq!(result.kind, 22u32);
+    }
+
+    #[tokio::test]
+    async fn test_handle_workspace_symbol_forgets_documents_whose_file_is_gone() {
+        let translator = Translator::new();
+        translator
+            .document_tracker()
+            .open(
+                std::path::PathBuf::from("/test/vanished.rs"),
+                "fn a() {}".to_owned(),
+            )
+            .unwrap();
+
+        let _ = translator
+            .handle_workspace_symbol(WorkspaceQuery::new("a").unwrap(), None, 10)
+            .await;
+
+        assert_eq!(
+            translator.document_tracker().open_paths(),
+            Vec::<std::path::PathBuf>::new()
+        );
     }
 
     #[tokio::test]
@@ -1846,6 +1880,44 @@ mod fan_out_tests {
             .find(|outcome| outcome.server.as_str() == id)
             .unwrap()
             .status
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_the_symbols_the_kind_filter_removed_across_servers() {
+        let mut p = Polyglot::new(&[
+            ("a", Member::Live { capable: true }),
+            ("b", Member::Live { capable: true }),
+        ]);
+        let a_symbols = json!([p.symbol("one", "a.rs", 0), p.symbol("two", "a.rs", 1)]);
+        let b_symbols = json!([p.symbol("three", "b.rs", 0)]);
+        let _a = answer(p.take("a"), Duration::ZERO, a_symbols);
+        let _b = answer(p.take("b"), Duration::ZERO, b_symbols);
+
+        let result = p.search(Some("class"), 100).await.unwrap();
+
+        assert!(result.symbols.is_empty());
+        assert_eq!(result.kind_filtered_out, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounds_names_after_telling_long_names_apart() {
+        let mut p = Polyglot::new(&[
+            ("a", Member::Live { capable: true }),
+            ("b", Member::Live { capable: true }),
+        ]);
+        let long = "n".repeat(1_000);
+        let mut first = p.symbol(&format!("{long}1"), "a.rs", 0);
+        first["containerName"] = json!(long);
+        let second = p.symbol(&format!("{long}2"), "a.rs", 0);
+        let _a = answer(p.take("a"), Duration::ZERO, json!([first, second]));
+        let _b = answer(p.take("b"), Duration::ZERO, json!([]));
+
+        let result = p.search(None, 100).await.unwrap();
+
+        let bounded = bounded_name(long);
+        assert_eq!(result.symbols.len(), 2, "identity uses the full names");
+        assert!(result.symbols.iter().all(|symbol| symbol.name == bounded));
+        assert_eq!(result.symbols[0].container_name.as_ref(), Some(&bounded));
     }
 
     #[tokio::test(start_paused = true)]

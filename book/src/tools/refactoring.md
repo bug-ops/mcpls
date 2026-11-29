@@ -22,7 +22,7 @@ The result `status` is one of:
 | `default_behavior` | The server accepts the rename but reports no range |
 | `not_renameable` | The position cannot be renamed; the server's reason may appear as `server_message` |
 
-A server that does not support the check is refused with a capability error.
+A server that does not support the check is refused with a capability error. A rejection that means "no renameable symbol here" is reported as `not_renameable`, including the `cannot rename` internal error typescript-language-server answers with.
 
 ## rename_symbol
 
@@ -57,13 +57,25 @@ Arguments: `file_path`, `new_name`, and either `line` with `character` or `symbo
 }
 ```
 
-Check for `dropped` before applying anything. When some edits were withheld, because they point outside every workspace root (`out_of_workspace`), name a path the filesystem rejects such as an over-long component (`invalid_path`, counted apart from `out_of_workspace`), use an edit shape mcpls does not translate, or exceed the per-file cap (`exceeds_item_cap`), the result carries a per-reason count:
+`changes` is an ordered list: apply its entries in the order given. Most are the text edits of one document (`uri` and `edits`, as above). A server may also ask for file operations, for example the rename of a module file, which appear as entries tagged with `kind`:
+
+| `kind` | Fields |
+|--------|--------|
+| `create` | `uri`, optional `overwrite`, `ignore_if_exists` |
+| `rename` | `old_uri`, `new_uri`, optional `overwrite`, `ignore_if_exists` |
+| `delete` | `uri`, optional `recursive`, `ignore_if_not_exists` |
+
+mcpls performs none of them; applying them is up to the caller. A text edit or file operation is dropped (counted in `dropped.out_of_workspace`) if it is outside the workspace or touches a protected path: a workspace root, an ancestor of one, or anything at or below a `.git` entry of a root. Each operation counts as one item toward the result cap.
+
+Check for `dropped` before applying anything. When something was withheld, because it points outside every workspace root or touches a protected path (`out_of_workspace`), names a path the filesystem rejects such as an over-long component (`invalid_path`, counted apart from `out_of_workspace`), uses an edit shape mcpls does not translate, exceeds the per-file cap (`exceeds_item_cap`), or was ignored because the server sent both edit forms and the preferred one does not name its URI (`shadowed`), the result carries a per-reason count:
 
 ```json
 { "changes": [], "dropped": { "out_of_workspace": 1 } }
 ```
 
-A non-empty `dropped` means the rename is incomplete even when `changes` is not empty. `dropped` is omitted when nothing was withheld.
+A non-empty `dropped` means the rename is incomplete even when `changes` is not empty, and the result must not be applied blindly: text edits can depend on a file operation that was withheld. `dropped` is omitted when nothing was withheld.
+
+A rename is held back the same way as [`get_references`](code-intelligence.md#get_references), but never returns a first answer: if the server is still loading or its work-done progress does not finish within the indexing-ready timeout, the call fails with the retryable "still indexing" error (`-32050`) instead of returning a partial rename. This protection is bounded: a progress token counts as open for at most 60 s from its `begin`, and `report` does not extend that, so a retry after that can return edits while the server is still working. If a server holds a token open and so makes renames fail, set `indexing = "disabled"` on its `[[lsp_servers]]` entry, which turns off both this wait and the readiness gate for that server (see [`indexing`](../reference/config.md#indexing)).
 
 An ambiguous `symbol_name` never produces edits; mcpls returns the candidates instead.
 
@@ -81,6 +93,8 @@ Arguments: `file_path`, the four range fields, and optional `kind_filter` (`quic
   "kind_filter": "quickfix"
 }
 ```
+
+mcpls sends the server up to 64 diagnostics it has published for the file that overlap or touch the range, which servers such as typescript-language-server and clangd need to offer quick fixes. Only the serving server's own diagnostics are sent: those published for the current document version, and those published without a version, which are sent whatever the current version is. mcpls shortens and redacts cached messages, so a fix that a server keys on the full message of such a diagnostic may not be offered.
 
 Use the range of a diagnostic from `get_diagnostics`, or a range from `get_selection_ranges`. The end line must exist in the file. An action's `edit.dropped`, when present and non-empty, means some of its changes were withheld, as for renames. The list is capped; `truncated: true` means some actions, diagnostics or edits were left out.
 

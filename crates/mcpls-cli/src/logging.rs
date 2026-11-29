@@ -1,6 +1,8 @@
 //! Logging initialization and configuration.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
+use std::io::IsTerminal as _;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
@@ -231,10 +233,17 @@ pub enum LogFormat {
     Json,
 }
 
+/// Whether text logs are coloured: only on a terminal, and only while
+/// `NO_COLOR` is unset or empty (<https://no-color.org>).
+fn use_ansi(stderr_is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    stderr_is_terminal && no_color.is_none_or(OsStr::is_empty)
+}
+
 /// Initialize the logging subsystem.
 ///
 /// [`LogFormat::Json`] emits newline-delimited JSON instead of the compact
-/// human-readable format.
+/// human-readable format, which is coloured only when stderr is a terminal and
+/// `NO_COLOR` is unset or empty.
 ///
 /// rmcp's session-id-bearing log targets are capped regardless of `level`; a
 /// more specific directive (for example `rmcp::...::session::local=info`)
@@ -263,6 +272,10 @@ pub fn init(level: &LogFilter, format: LogFormat) -> Result<()> {
             .with(
                 fmt::layer()
                     .with_writer(std::io::stderr)
+                    .with_ansi(use_ansi(
+                        std::io::stderr().is_terminal(),
+                        std::env::var_os("NO_COLOR").as_deref(),
+                    ))
                     .with_target(true)
                     .with_thread_ids(false)
                     .with_file(false)
@@ -497,6 +510,15 @@ mod tests {
         let output = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(!output.contains("SECRET-SESSION-ID"), "got {output:?}");
         assert!(output.contains("kept"), "got {output:?}");
+    }
+
+    #[test]
+    fn test_use_ansi_needs_a_terminal_and_no_no_color() {
+        assert!(use_ansi(true, None));
+        assert!(use_ansi(true, Some(OsStr::new(""))));
+        assert!(!use_ansi(true, Some(OsStr::new("1"))));
+        assert!(!use_ansi(false, None));
+        assert!(!use_ansi(false, Some(OsStr::new("1"))));
     }
 
     #[test]

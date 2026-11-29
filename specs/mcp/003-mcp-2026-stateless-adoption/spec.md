@@ -151,6 +151,8 @@ this finding is P3 research, and `rmcp` conformance work is incomplete.
 | FR-003 | IF `rmcp` retains a backward-compatible/dual-mode `initialize` path during its deprecation window (Roots/Sampling/Logging carry a 12-month deprecation per the spec) THEN mcpls SHOULD defer the stateless migration until that window's expiry is imminent, to avoid churn on an unstable upstream API | should |
 | FR-004 | WHEN mcpls does migrate, THE SYSTEM SHALL re-audit `notifications.rs`'s push-based diagnostics caching against the `subscriptions/listen` replacement for `resources/subscribe`/`resources/unsubscribe`, since [[mcp/002-mcp-resources-diagnostics/spec|Spec mcp/002]]'s design assumes the 2025-11-25 subscribe/unsubscribe API; the re-audit is scoped in "Resource subscriptions on the stateless path (#493)" | should |
 | FR-005 | THE SYSTEM'S issue tracker SHALL retain a link between this spec, issue #119 (tasks extension redesign), and issue #122 (Streamable HTTP parity), since all three are touched by different facets of the same MCP spec revision | must |
+| FR-006 | THE `tools/list` and `server/discover` results SHALL carry `ttlMs` of one hour, because the tool list does not change during a session (#993) | must |
+| FR-007 | `prompts/list` and `completion/complete` SHALL answer `-32601` (method not found), as mcpls declares neither capability; this is the SDK's behavior since `rmcp` 3.11 (#992) | must |
 
 ## 4. Non-Functional Requirements
 

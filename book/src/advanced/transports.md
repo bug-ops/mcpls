@@ -114,6 +114,19 @@ The HTTP server bounds slow and vanished clients. The defaults are:
 
 Embedders of `mcpls-core` can change these through `HttpConfig`. On the command line only the options listed in the [reference](../reference/cli.md) are available.
 
+### One notification stream per session
+
+A session has one standalone GET (SSE) stream. A newer GET, or the resumption of the standalone stream, ends the previous one. Two `EventSource` connections on one session therefore displace each other, and whoever holds the session id can take over its stream.
+
+### Rejected requests
+
+| Request | Reply |
+|---------|-------|
+| More than one `Host` or more than one `Origin` header | `400` |
+| An absolute-form request target whose authority is not an allowed host | `403` |
+| `DELETE` for a session that does not exist | `404` |
+| A body that is not valid JSON | `400` |
+
 ### Liveness and leases
 
 mcpls probes each session's standalone GET (SSE) stream. With `--http-stream-liveness probe` (the default), it sends an MCP `ping` every 60 seconds and closes the stream if the client does not answer, by POSTing the JSON-RPC response, within 30 seconds. This frees the stream of a vanished client, such as a sleeping laptop, and works behind a reverse proxy. A client that answers probes keeps its session until it closes the stream or sends `DELETE`.

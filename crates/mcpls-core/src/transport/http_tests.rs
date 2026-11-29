@@ -2416,3 +2416,110 @@ async fn test_pull_only_file_is_replayed_once_on_subscribe_and_listen() {
 
     server_task.abort();
 }
+
+/// #1008: sessions that open many GET streams hold one each, so they cannot
+/// take every connection permit.
+#[tokio::test]
+async fn test_http_many_standalone_streams_per_session_leave_new_clients_served() {
+    const SESSIONS: usize = 3;
+    const STREAMS_PER_SESSION: usize = 8;
+
+    let (addr, server_task) = spawn_http_server(test_server(), |cfg| {
+        cfg.with_header_read_timeout(
+            HeaderReadTimeout::new(std::time::Duration::from_millis(300)).unwrap(),
+        )
+        .with_max_concurrent_connections(ConnectionLimit::new(16).unwrap())
+    })
+    .await;
+
+    // Every socket is kept open, as a client holding on to its streams would.
+    let mut sockets = Vec::new();
+    for _ in 0..SESSIONS {
+        let (session, first) = establish_session(addr).await;
+        sockets.push(first);
+        for _ in 1..STREAMS_PER_SESSION {
+            sockets.push(SseStream::open(addr, &session).await);
+        }
+    }
+
+    let newcomer = tokio::time::timeout(E2E_DEADLINE, initialize_legacy_session(addr)).await;
+
+    assert!(newcomer.is_ok(), "superseded streams still hold permits");
+    for (index, stream) in sockets.iter_mut().enumerate() {
+        let superseded = index % STREAMS_PER_SESSION != STREAMS_PER_SESSION - 1;
+        assert_eq!(
+            stream.ends_within(std::time::Duration::from_secs(1)).await,
+            superseded,
+            "stream {index}"
+        );
+    }
+    server_task.abort();
+}
+
+/// #1010: validation `rmcp` leaves out, plus the statuses it already gets right.
+#[tokio::test]
+async fn test_http_request_validation_statuses() {
+    let (addr, server_task) = spawn_http_server(test_server(), |cfg| cfg).await;
+    let host = addr.to_string();
+    let initialize = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#;
+    let json = "Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n";
+    let origin = format!("Origin: http://{host}\r\nOrigin: http://evil.example\r\n{json}");
+
+    for (target, headers, body, expected) in [
+        (
+            "/mcp",
+            format!("Host: evil.example\r\n{json}"),
+            &initialize[..],
+            "400",
+        ),
+        ("/mcp", origin, &initialize[..], "400"),
+        (
+            "http://evil.example/mcp",
+            json.to_owned(),
+            &initialize[..],
+            "403",
+        ),
+        (
+            &format!("http://{host}/mcp"),
+            json.to_owned(),
+            &initialize[..],
+            "200",
+        ),
+        ("/mcp", json.to_owned(), &b"{not json"[..], "400"),
+    ] {
+        let response = raw_http_post(addr, target, &headers, body).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected}")),
+            "{target} {headers}: {response}"
+        );
+    }
+    server_task.abort();
+}
+
+/// #1010: `DELETE` answers `404` for a session that does not exist, and still
+/// closes one that does.
+#[tokio::test]
+async fn test_http_delete_status_depends_on_the_session_existing() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (addr, server_task) = spawn_http_server(test_server(), |cfg| cfg).await;
+    let session = initialize_legacy_session(addr).await;
+    let delete = async |id: &str| {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nMcp-Session-Id: {id}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(E2E_DEADLINE, stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response
+    };
+
+    assert!(delete("forged").await.starts_with("HTTP/1.1 404"));
+    assert!(delete(&session).await.starts_with("HTTP/1.1 202"));
+    assert!(delete(&session).await.starts_with("HTTP/1.1 404"));
+    server_task.abort();
+}

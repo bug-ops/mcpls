@@ -255,6 +255,9 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-016 | WHEN the routed server is still indexing THE SYSTEM SHALL NOT add any readiness wait for enrichment: gated tools keep their existing gate, and file-local documentSymbol lookup is performed under the already-resolved gating decision of [[bridge/006-lsp-indexing-readiness-gate/spec\|spec 006]] (FR-008 resolution: document symbols are valid mid-index) | must |
 | FR-017 | WHEN enclosing-symbol context is requested THE SYSTEM SHALL describe the new input and the new output fields in the tool's published `inputSchema` and `outputSchema` (`crates/mcpls-core/src/mcp/tool_surface.json`) and in the tool description, including the meaning of every state | must |
 | FR-018 | WHEN two items are contained in nested symbols THE SYSTEM SHALL select the innermost; WHEN two candidate symbols have identical ranges THE SYSTEM SHALL pick deterministically so repeated calls return identical output | should |
+| FR-019 | THE symbol and container names in document symbol and workspace symbol search results, and every `name_path` segment, SHALL be cut to 256 B (#978) | must |
+| FR-020 | A `name_path` SHALL hold at most 8 segments; a deeper one keeps the outermost, a literal `…` and the innermost 6. One call SHALL return at most 1 MiB of `name_path` bytes in item order, after which an item keeps only its innermost name; WHEN segments were removed by that budget `enrichment.cut_short` SHALL be true (#978) | must |
+| FR-021 | THE resolution SHALL index each level of a file's symbol tree once and examine at most 4,000,000 sibling symbols per call; items past it are `not_computed: deadline` and `enrichment.cut_short` is true (#983) | must |
 
 ## 4. Non-Functional Requirements
 

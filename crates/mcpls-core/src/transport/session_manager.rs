@@ -14,6 +14,7 @@ use super::config::{ResponseStreamDeadline, SessionLimit, StreamLiveness, non_ze
 use super::liveness::{
     ProbeId, SESSION_CLOSE_TIMEOUT, SessionLiveness, StreamProbe, is_common_channel_event_id,
 };
+use super::standalone_slot::{Revocable, StandaloneSlot};
 use crate::util::{RestartDelays, lock_std, supervise};
 
 /// Log-safe correlation handle for a session: eight hex digits of a hash of
@@ -110,24 +111,31 @@ impl CappedSessionManager {
             .map(|slot| std::sync::Arc::clone(&slot.liveness))
     }
 
-    /// Wraps a standalone-channel `stream` in a probing forwarding task when
-    /// liveness probing is on; otherwise only guards it.
+    fn standalone_slot(
+        &self,
+        id: &SessionId,
+    ) -> Result<std::sync::Arc<StandaloneSlot>, LocalSessionManagerError> {
+        lock_std(&self.slots)
+            .get(id)
+            .map(|slot| std::sync::Arc::clone(&slot.standalone))
+            .ok_or_else(|| LocalSessionManagerError::SessionNotFound(id.clone()))
+    }
+
+    /// Wraps the session's new standalone-channel `stream` in a probing
+    /// forwarding task when liveness probing is on; otherwise only guards it.
     ///
     /// Fails closed when probing is on but the session's slot is gone (the
     /// reaper removed it ahead of closing the inner session), rather than
     /// handing out an unprobed stream.
-    fn standalone<S>(
+    fn probed(
         &self,
         id: &SessionId,
         guard: Option<StreamGuard>,
-        stream: S,
+        stream: Revocable,
     ) -> Result<
-        impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static + use<S>,
+        impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static + use<>,
         CappedSessionManagerError,
-    >
-    where
-        S: futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static,
-    {
+    > {
         use futures::StreamExt as _;
 
         Ok(match self.stream_liveness {
@@ -139,7 +147,6 @@ impl CappedSessionManager {
                     liveness,
                     interval,
                     deadline,
-                    manager: std::sync::Arc::clone(&self.inner),
                     session: id.clone(),
                 }
                 .forward(stream, guard)
@@ -354,6 +361,7 @@ struct SessionSlot {
     _permit: tokio::sync::OwnedSemaphorePermit,
     activity: std::sync::Arc<SessionActivity>,
     liveness: std::sync::Arc<SessionLiveness>,
+    standalone: std::sync::Arc<StandaloneSlot>,
 }
 
 /// Periodically closes the sessions of `manager` that are idle, until
@@ -454,6 +462,7 @@ impl SessionManager for CappedSessionManager {
                 _permit: permit,
                 activity: SessionActivity::new(),
                 liveness: std::sync::Arc::default(),
+                standalone: std::sync::Arc::default(),
             },
         );
         Ok((id, transport))
@@ -520,8 +529,11 @@ impl SessionManager for CappedSessionManager {
     ) -> Result<impl futures::Stream<Item = ServerSseMessage> + Send + Sync + 'static, Self::Error>
     {
         let guard = self.open_guard(id);
-        let stream = self.inner.create_standalone_stream(id).await?;
-        self.standalone(id, guard, stream)
+        let stream = self
+            .standalone_slot(id)?
+            .replace(self.inner.create_standalone_stream(id))
+            .await?;
+        self.probed(id, guard, stream)
     }
 
     async fn resume(
@@ -533,11 +545,14 @@ impl SessionManager for CappedSessionManager {
         use futures::StreamExt as _;
 
         let guard = self.open_guard(id);
-        let common = is_common_channel_event_id(&last_event_id);
-        let stream = self.inner.resume(id, last_event_id).await?;
-        Ok(if common {
-            self.standalone(id, guard, stream)?.left_stream()
+        Ok(if is_common_channel_event_id(&last_event_id) {
+            let stream = self
+                .standalone_slot(id)?
+                .replace(self.inner.resume(id, last_event_id))
+                .await?;
+            self.probed(id, guard, stream)?.left_stream()
         } else {
+            let stream = self.inner.resume(id, last_event_id).await?;
             Self::bounded(guard, stream, self.response_stream_deadline, id.clone()).right_stream()
         })
     }
@@ -812,11 +827,27 @@ mod tests {
         rmcp::transport::streamable_http_server::session::SessionId,
         tokio::task::JoinHandle<()>,
     ) {
+        let (id, serving, _peer) = initialized_session_with_peer(manager, server).await;
+        (id, serving)
+    }
+
+    /// [`initialized_session_serving`] that also hands out the server's peer,
+    /// for sending notifications to the client.
+    async fn initialized_session_with_peer(
+        manager: &CappedSessionManager,
+        server: crate::mcp::McplsServer,
+    ) -> (
+        rmcp::transport::streamable_http_server::session::SessionId,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<rmcp::Peer<rmcp::RoleServer>>,
+    ) {
         use rmcp::ServiceExt as _;
 
         let (id, transport) = manager.create_session().await.unwrap();
+        let (peer_tx, peer) = tokio::sync::oneshot::channel();
         let serving = tokio::spawn(async move {
             if let Ok(running) = server.serve(transport).await {
+                peer_tx.send(running.peer().clone()).ok();
                 running.waiting().await.ok();
             }
         });
@@ -835,7 +866,42 @@ mod tests {
         )
         .unwrap();
         manager.accept_message(&id, initialized).await.unwrap();
-        (id, serving)
+        (id, serving, peer)
+    }
+
+    /// Whether `stream` delivers a `resources/list_changed` notification before
+    /// it ends or a second passes.
+    async fn receives_list_changed<S>(stream: &mut std::pin::Pin<Box<S>>) -> bool
+    where
+        S: futures::Stream<Item = ServerSseMessage>,
+    {
+        use futures::StreamExt as _;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while let Some(message) = stream.next().await {
+                let json = message
+                    .message
+                    .and_then(|message| serde_json::to_value(&*message).ok());
+                if json.is_some_and(|json| json["method"] == "notifications/resources/list_changed")
+                {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Whether `stream` ends within a second.
+    async fn ends_soon<S: futures::Stream>(stream: &mut std::pin::Pin<Box<S>>) -> bool {
+        use futures::StreamExt as _;
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while stream.next().await.is_some() {}
+        })
+        .await
+        .is_ok()
     }
 
     /// Holds `stream` (a response stream of the manager's only session)
@@ -1191,67 +1257,135 @@ mod tests {
         serving.abort();
     }
 
+    /// #1008: the newest standalone stream is `rmcp`'s primary, so it gets
+    /// the server's notifications, and the previous one ends.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the value lives to the end of the scope; the lint misreads its internal lock as an early-droppable temporary"
+    )]
     #[tokio::test(start_paused = true)]
-    async fn test_primary_timeout_closes_standalone_stream_and_clears_shadows() {
-        let (manager, id, serving) = probed_session().await;
-        let primary = manager.create_standalone_stream(&id).await.unwrap();
-        let shadow = manager.create_standalone_stream(&id).await.unwrap();
-        let primary_task = spawn_drain(&manager, &id, primary, false);
-        let shadow_task = spawn_drain(&manager, &id, shadow, true);
+    async fn test_second_standalone_stream_ends_the_first_and_gets_notifications() {
+        let manager =
+            CappedSessionManager::new(crate::SessionLimit::new(1).unwrap(), idle_secs(60));
+        let (id, serving, peer) = initialized_session_with_peer(&manager, test_server()).await;
+        let mut first = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        let mut second = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), primary_task)
+        assert!(ends_soon(&mut first).await, "the first stream must end");
+        peer.await
+            .unwrap()
+            .notify_resource_list_changed()
             .await
-            .unwrap_or_else(|_| panic!("silent primary must end"))
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), shadow_task)
-            .await
-            .unwrap_or_else(|_| {
-                panic!("closing the primary's stream must end the answering shadow too")
-            })
-            .unwrap();
+        assert!(receives_list_changed(&mut second).await);
         serving.abort();
     }
 
+    /// #1008: concurrent GETs leave exactly one live stream, and it is the
+    /// primary.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the value lives to the end of the scope; the lint misreads its internal lock as an early-droppable temporary"
+    )]
     #[tokio::test(start_paused = true)]
-    async fn test_shadow_timeout_leaves_primary_stream_open() {
-        let (manager, id, serving) = probed_session().await;
-        let primary = manager.create_standalone_stream(&id).await.unwrap();
-        let shadow = manager.create_standalone_stream(&id).await.unwrap();
-        let primary_task = spawn_drain(&manager, &id, primary, true);
-        let shadow_task = spawn_drain(&manager, &id, shadow, false);
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), shadow_task)
-            .await
-            .unwrap_or_else(|_| panic!("silent shadow must end"))
-            .unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        assert!(
-            !primary_task.is_finished(),
-            "a shadow timeout must not close the primary stream"
+    async fn test_concurrent_standalone_streams_leave_one_that_gets_notifications() {
+        let manager =
+            CappedSessionManager::new(crate::SessionLimit::new(1).unwrap(), idle_secs(60));
+        let (id, serving, peer) = initialized_session_with_peer(&manager, test_server()).await;
+        let (one, two) = tokio::join!(
+            manager.create_standalone_stream(&id),
+            manager.create_standalone_stream(&id)
         );
-        primary_task.abort();
+        let mut streams = [Box::pin(one.unwrap()), Box::pin(two.unwrap())];
+
+        peer.await
+            .unwrap()
+            .notify_resource_list_changed()
+            .await
+            .unwrap();
+        let mut received = 0;
+        let mut ended = 0;
+        for stream in &mut streams {
+            if receives_list_changed(stream).await {
+                received += 1;
+            } else if ends_soon(stream).await {
+                ended += 1;
+            }
+        }
+
+        assert_eq!((received, ended), (1, 1));
         serving.abort();
     }
 
+    /// #1008: after a silent primary timed out, the next GET gets the
+    /// notifications.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the value lives to the end of the scope; the lint misreads its internal lock as an early-droppable temporary"
+    )]
     #[tokio::test(start_paused = true)]
-    async fn test_wedged_session_does_not_block_stream_end() {
-        use futures::StreamExt as _;
+    async fn test_stream_after_an_unresponsive_one_gets_notifications() {
+        let manager = probing_manager(PROBE_STEP, PROBE_STEP * 2);
+        let (id, serving, peer) = initialized_session_with_peer(&manager, test_server()).await;
+        let silent = manager.create_standalone_stream(&id).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            spawn_drain(&manager, &id, silent, false),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a silent stream must end"))
+        .unwrap();
 
-        let (manager, id, serving) = probed_session().await;
-        let mut stream = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
-        let wedge = manager.inner.sessions.write().await;
+        let mut next = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        peer.await
+            .unwrap()
+            .notify_resource_list_changed()
+            .await
+            .unwrap();
 
-        let ended = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while stream.next().await.is_some() {}
-        })
-        .await;
-        assert!(
-            ended.is_ok(),
-            "the stream must end although close is wedged"
-        );
+        assert!(receives_list_changed(&mut next).await);
+        serving.abort();
+    }
 
-        tokio::time::advance(std::time::Duration::from_secs(10)).await;
-        drop(wedge);
+    /// #1008: a resume `rmcp` rejects has already taken the slot, and the
+    /// next GET recovers the notifications.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the value lives to the end of the scope; the lint misreads its internal lock as an early-droppable temporary"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_resume_ends_the_stream_and_the_next_get_recovers() {
+        let manager =
+            CappedSessionManager::new(crate::SessionLimit::new(1).unwrap(), idle_secs(60));
+        let (id, serving, peer) = initialized_session_with_peer(&manager, test_server()).await;
+        let peer = peer.await.unwrap();
+        let mut first = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        // `rmcp` checks the index only against a non-empty event cache.
+        peer.notify_resource_list_changed().await.unwrap();
+        assert!(receives_list_changed(&mut first).await);
+
+        assert!(manager.resume(&id, "999".to_owned()).await.is_err());
+
+        assert!(ends_soon(&mut first).await);
+        let mut next = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        peer.notify_resource_list_changed().await.unwrap();
+        assert!(receives_list_changed(&mut next).await);
+        serving.abort();
+    }
+
+    /// #1008: a common-channel resume takes the slot like a new GET does.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the value lives to the end of the scope; the lint misreads its internal lock as an early-droppable temporary"
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_common_channel_resume_ends_the_previous_standalone_stream() {
+        let manager = quietly_probing_manager();
+        let (id, serving) = initialized_session(&manager).await;
+        let mut first = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
+        let _resumed = manager.resume(&id, "0".to_owned()).await.unwrap();
+
+        assert!(ends_soon(&mut first).await, "the first stream must end");
         serving.abort();
     }
 
@@ -1328,16 +1462,24 @@ mod tests {
         serving.abort();
     }
 
+    /// #1008: a request-wise resume (even a failing one) leaves the
+    /// standalone stream alone.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the value lives to the end of the scope; the lint misreads its internal lock as an early-droppable temporary"
+    )]
     #[tokio::test(start_paused = true)]
-    async fn test_request_wise_resume_is_not_tracked_as_standalone_stream() {
-        let (manager, id, serving) = probed_session().await;
-        let liveness = manager.session_liveness(&id).unwrap();
+    async fn test_request_wise_resume_does_not_take_the_standalone_slot() {
+        use futures::StreamExt as _;
+
+        let manager = quietly_probing_manager();
+        let (id, serving) = initialized_session(&manager).await;
+        let mut stream = Box::pin(manager.create_standalone_stream(&id).await.unwrap());
 
         manager.resume(&id, "3/2".to_owned()).await.err();
-        assert!(!liveness.has_primary());
 
-        let _common = manager.resume(&id, "0".to_owned()).await.unwrap();
-        assert!(liveness.has_primary());
+        let next = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next()).await;
+        assert!(next.is_err(), "the standalone stream must stay open");
         serving.abort();
     }
 

@@ -573,6 +573,13 @@ pub enum ConfigError {
         id: ServerId,
     },
 
+    /// A configured workspace root exists but is not a directory.
+    #[error("workspace root '{}' is not a directory", .root.display())]
+    WorkspaceRootNotDirectory {
+        /// The root as written in the config.
+        root: PathBuf,
+    },
+
     /// A configured workspace root cannot be canonicalized.
     #[error(
         "workspace root '{}' resolved relative to '{}' as '{}' could not be canonicalized",
