@@ -496,7 +496,7 @@ mod tests {
     fn tracked_long_lines(ctx: &EncodingCtx, count: usize) -> Vec<lsp_types::Uri> {
         (0..count)
             .map(|n| {
-                let path = PathBuf::from(format!("/test/long{n}.rs"));
+                let path = tracked_path(&format!("long{n}.rs"));
                 ctx.tracker
                     .open(path.clone(), "a".repeat(LONG_LINE_BYTES))
                     .unwrap();
@@ -558,6 +558,7 @@ mod tests {
             convert(&ctx, &uris[step % 2], 10).await;
         }
 
+        assert!(indexed_outside_the_memo(&ctx) > 0);
         assert!(indexed_outside_the_memo(&ctx) <= LINE_INDEX_BUILD_BUDGET_BYTES);
         assert_eq!(
             ctx.positions_degraded(),

@@ -1029,7 +1029,7 @@ mod tests {
     #[tokio::test]
     async fn identifier_search_stops_at_the_scan_budget() {
         let translator = Translator::new();
-        let path = std::path::PathBuf::from("/test/budget.rs");
+        let path = crate::bridge::translator::testing::tracked_path("budget.rs");
         translator
             .document_tracker()
             .open(path.clone(), "pub fn a() {}\n".to_owned())

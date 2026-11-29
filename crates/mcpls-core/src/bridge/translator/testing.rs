@@ -70,6 +70,13 @@ pub(super) fn test_ctx_with_roots(
     )
 }
 
+/// An absolute path for a document that only exists in a tracker. On Windows it
+/// needs a drive letter, or its URI does not convert back to a path.
+pub(super) fn tracked_path(name: &str) -> std::path::PathBuf {
+    let root = if cfg!(windows) { r"C:\test" } else { "/test" };
+    std::path::Path::new(root).join(name)
+}
+
 pub(super) fn test_uri() -> lsp_types::Uri {
     lsp_types::Uri::from("file:///test.rs")
 }
