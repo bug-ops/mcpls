@@ -17,7 +17,8 @@ pub(crate) mod types;
 pub(crate) mod vetting;
 
 pub(crate) use client::{
-    CONTENT_MODIFIED_RETRY_METHODS, ConnectionId, ProgressMark, UnclassifiedError,
+    CONTENT_MODIFIED_RETRY_METHODS, ColdAnchor, ConnectionId, LoadBasis, LoadWindow, ProgressMark,
+    UnclassifiedError,
 };
 pub use client::{LspClient, MAX_CONSECUTIVE_UNDECODABLE_FRAMES, SHUTDOWN_TIMEOUT};
 pub(crate) use env::{ManagedEnvVar, ParentEnv, process_env};
@@ -28,8 +29,8 @@ pub use lifecycle::{
     ChildWorkingDir, LspServer, ServerInitConfig, ServerLanes, ServerState, SpawnedServer,
 };
 pub(crate) use lifecycle::{
-    ExitGrace, SUPPORTED_SYMBOL_KINDS, ServerStartOutcome, SpawnTrust, VettedInitConfig,
-    child_env_var, current_environment,
+    ExitGrace, ReferencesQuirk, SUPPORTED_SYMBOL_KINDS, ServerStartOutcome, SpawnTrust,
+    VettedInitConfig, child_env_var, current_environment,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{

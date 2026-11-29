@@ -94,6 +94,16 @@ mcpls starts language servers; it does not ship them. Install the one for your l
 
 At least one language server must be available. If one fails to start, mcpls keeps running with the others. More languages and details are in [Language Servers](../guide/language-servers.md).
 
+## Check your setup
+
+From your project directory, run:
+
+```bash
+mcpls doctor
+```
+
+It starts the language servers that apply to the project and prints a JSON report. `"verdict": "healthy"` means no server it started failed to initialize. If one failed, its `error` says why. The [`doctor` reference](../reference/cli.md#doctor) explains every field.
+
 ## What's Next
 
 Next, [connect mcpls to an AI client](connect-client.md) so the assistant can call its tools.

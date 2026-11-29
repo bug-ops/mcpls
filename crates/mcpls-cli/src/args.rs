@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::parser::ValueSource;
-use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser};
+use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use mcpls_core::WorkspaceTrust;
 use mcpls_core::config::{ConfigOrigin, ServerId};
 
@@ -86,6 +86,17 @@ fn parse_server_id(value: &str) -> Result<ServerId, EmptyAllowServer> {
 #[error("a server id cannot be empty")]
 pub struct EmptyAllowServer;
 
+/// What to run instead of the MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum Command {
+    /// Check the configured language servers and print a JSON report.
+    ///
+    /// Starts every server a normal run would, then shuts it down. Exits
+    /// non-zero when one fails to initialize. Options such as `--config` and
+    /// `--workspace-trust` go before the subcommand.
+    Doctor,
+}
+
 /// Universal MCP to LSP Bridge
 ///
 /// Exposes Language Server Protocol capabilities as MCP tools,
@@ -95,6 +106,10 @@ pub struct EmptyAllowServer;
 #[command(version, about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Args {
+    /// Subcommand; without one mcpls serves MCP.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Path to configuration file
     ///
     /// If not specified, searches for mcpls.toml in:
@@ -396,6 +411,15 @@ mod tests {
         assert!(args.config.is_none());
         assert_eq!(args.log_level.as_str(), "info");
         assert!(!args.log_json);
+    }
+
+    #[test]
+    fn test_doctor_subcommand_is_optional() {
+        assert_eq!(Args::parse_from(["mcpls"]).command, None);
+        assert_eq!(
+            Args::parse_from(["mcpls", "--log-json", "doctor"]).command,
+            Some(Command::Doctor)
+        );
     }
 
     #[test]

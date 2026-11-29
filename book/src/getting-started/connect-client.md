@@ -78,7 +78,7 @@ Ask the assistant:
 
 > Which mcpls tools do you have?
 
-It lists 31 tools such as `get_hover`, `get_definition`, `get_references` and `get_diagnostics`. If the list is empty, see [Troubleshooting](../guide/troubleshooting.md#mcpls-does-not-appear-in-the-client).
+It lists 31 tools such as `get_hover`, `get_definition`, `get_references` and `get_diagnostics` (fewer if the configuration restricts [`mcp.tools`](../reference/config.md#tools)). If the list is empty, see [Troubleshooting](../guide/troubleshooting.md#mcpls-does-not-appear-in-the-client).
 
 ## What's Next
 

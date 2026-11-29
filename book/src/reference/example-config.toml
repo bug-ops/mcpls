@@ -13,6 +13,11 @@
 # description = "Internal LSP bridge for Acme Corp"
 # instructions = "Use get_hover before get_definition."
 # tool_prefix = "optics"
+# Offer only some tools: exactly one of `enabled` or `disabled`, names without
+# the prefix. Not access control: MCP resources are unaffected.
+# tools = { disabled = ["restart_server"] }
+# "relative" states the workspace root once in location results (default "uri").
+# location_format = "relative"
 
 # Workspace settings
 [workspace]

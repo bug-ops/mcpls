@@ -112,6 +112,7 @@ pub const SERVER_RESTARTED_ERROR_CODE: i32 = -32054;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum RetryableErrorData {
     /// The routed server is still indexing the workspace.
     WorkspaceIndexing {
@@ -228,7 +229,7 @@ mod tests {
             Error::PathOutsideWorkspace(PathBuf::from("/etc/passwd")),
             Error::NotARegularFile(PathBuf::from("/dev/null")),
             Error::NoResolvableListenUris,
-            Error::ResourceUri(ResourceUriError::InvalidScheme("x".to_string())),
+            Error::ResourceUri(ResourceUriError::MissingScheme(EchoedUri::new("x"))),
             Error::DocumentNotFound(PathBuf::from("/missing.rs")),
             Error::FileSizeLimitExceeded(SizeExceeded {
                 size: 100,

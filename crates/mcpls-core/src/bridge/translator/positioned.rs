@@ -15,7 +15,7 @@ use lsp_types::{
     TypeHierarchyPrepareParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams,
     WorkDoneProgressParams,
 };
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use tracing::debug;
 
 use super::Translator;
@@ -25,8 +25,8 @@ use super::hierarchy::{LspHierarchyItem, hierarchy_item_to_lsp};
 use super::routing::{Capability, DisclosedCapability, IndexingGate, PreparedDocument};
 use crate::bridge::{ClientPath, Indexed, IndexingSignal};
 use crate::config::ServerId;
-use crate::error::{Error, Result};
-use crate::lsp::{LspClient, UnclassifiedError};
+use crate::error::{Error, ErrorChain, Result};
+use crate::lsp::{ColdAnchor, LoadBasis, LoadWindow, LspClient, ProgressMark, UnclassifiedError};
 
 /// The timeout applied to a request carrying these params.
 ///
@@ -562,6 +562,43 @@ settled_lists!(
     lsp_types::TypeHierarchySubtypesRequest,
 );
 
+/// How long after `initialized` a server may still be enumerating its project
+/// without saying so, so the first settled request is held back (#1016).
+///
+/// Measured through mcpls: pyright sends no `$/progress` and finishes
+/// enumeration at most 0.75 s after `initialized` (warm file system cache).
+pub(super) const COLD_WINDOW: Duration = Duration::from_secs(2);
+
+/// Whether a settled request got an answer its load state vouches for.
+///
+/// Ordered so that [`Ord::max`] of two keeps the worse.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Settlement {
+    /// The server was not loading when it answered.
+    Settled,
+    /// The answer may come from a partial index.
+    Unsettled,
+}
+
+/// A settled result is flagged exactly when the load window could not vouch for
+/// it. The tracker is not sampled: a server's per-request progress reads as
+/// loading for a moment after it ends.
+impl From<Settlement> for IndexingSignal {
+    fn from(settlement: Settlement) -> Self {
+        Self {
+            indexing_in_progress: settlement == Settlement::Unsettled,
+        }
+    }
+}
+
+/// The result of a request that waits out a server load, with how it ended.
+#[derive(Debug)]
+pub(super) struct Settled<T> {
+    pub(super) result: T,
+    pub(super) settlement: Settlement,
+}
+
 /// A sent positioned request's result, with the encoding context and the
 /// document it was made against.
 ///
@@ -578,9 +615,9 @@ pub(super) struct Positioned<T, D = PreparedDocument> {
 /// A positioned request ready to send.
 #[must_use = "a positioned call does nothing until sent"]
 pub(super) struct PositionedCall<R: lsp_types::Request> {
-    doc: PreparedDocument,
-    ctx: EncodingCtx,
-    params: R::Params,
+    pub(super) doc: PreparedDocument,
+    pub(super) ctx: EncodingCtx,
+    pub(super) params: R::Params,
 }
 
 impl<R> PositionedCall<R>
@@ -785,7 +822,7 @@ impl Translator {
         position: Position,
         indexing_gate: IndexingGate,
         extra: <R::Params as FromPosition>::Extra,
-    ) -> Result<Positioned<R::Result>>
+    ) -> Result<Positioned<Settled<R::Result>>>
     where
         R: SettledRequest,
         R::Params: FromPosition + Clone,
@@ -798,83 +835,96 @@ impl Translator {
         Ok(Positioned { result, ctx, doc })
     }
 
-    /// Sends `params`, and sends them once more if the server was loading while
-    /// it answered -- work already open, or begun since the document was
-    /// synced: it may have answered from a partial index.
+    /// Sends `params` and answers only once the server's load state vouches for
+    /// the answer.
     ///
     /// The indexing gate cannot see this: the project load starts with the
-    /// `didOpen` of the same call, and the tracker learns of it too late. The
-    /// wait for the load ends one indexing-ready timeout after `started`, the
-    /// start of the call, so the gate and this wait share that bound.
+    /// `didOpen` of the same call, and the tracker learns of it too late. A
+    /// server that announces nothing is held back for the cold window first.
+    /// Every wait ends one indexing-ready timeout after `started`, the start
+    /// of the call, so the gate and these waits share that bound.
     ///
     /// # Errors
     ///
     /// Returns an error if the LSP request fails. Under [`Unsettled::Fail`],
-    /// returns [`Error::WorkspaceIndexing`] if the load does not finish in
-    /// time, work is open when the second request is sent or answered, or the
-    /// second answer is empty where the first was not.
-    ///
-    /// A second answer that is empty never replaces a non-empty first one: a
-    /// server that is still loading, or retrying after "content modified",
-    /// answers `null` for what it has just resolved.
-    async fn settled_request<R>(
+    /// returns [`Error::WorkspaceIndexing`] if the answer cannot be vouched
+    /// for.
+    pub(super) async fn settled_request<R>(
         &self,
         doc: &PreparedDocument,
         params: R::Params,
         started: Instant,
-    ) -> Result<R::Result>
+    ) -> Result<Settled<R::Result>>
     where
         R: SettledRequest,
         R::Params: RequestTimeout + Clone,
     {
         let client = doc.client();
-        if !self.progress_settles(doc.server_id()).await {
-            return budgeted::<R>(client, params).await;
+        if !self.settles(doc.server_id()).await {
+            return budgeted::<R>(client, params).await.map(|result| Settled {
+                result,
+                settlement: Settlement::Settled,
+            });
         }
-        let window = client.progress();
+        let window = client.load_window();
         let still_indexing = || Error::WorkspaceIndexing {
             server_id: doc.server_id().clone(),
             elapsed_secs: started.elapsed().as_secs(),
         };
-
-        let loading = window.any_open();
-        let first = budgeted::<R>(client, params.clone()).await?;
-        if !loading && !window.began_since(doc.progress_mark()) && !window.any_open() {
-            return Ok(first);
-        }
         let deadline = started
             .checked_add(self.indexing_ready_timeout)
             .unwrap_or(started);
-        if !window.wait_idle(deadline).await {
-            return match R::UNSETTLED {
-                Unsettled::Fail => Err(still_indexing()),
-                Unsettled::Answer => Ok(first),
-            };
-        }
 
-        // Work that begins and ends within the resend is the server's own
-        // per-request progress and does not count.
-        let loading = window.any_open();
-        match (budgeted::<R>(client, params).await, R::UNSETTLED) {
-            (Ok(_), Unsettled::Fail) if loading || window.any_open() => Err(still_indexing()),
-            (Ok(second), unsettled) if R::is_empty(&second) && !R::is_empty(&first) => {
-                match unsettled {
-                    Unsettled::Fail => Err(still_indexing()),
-                    Unsettled::Answer => Ok(first),
-                }
-            }
-            // ASSUMPTION: a failed resend must not add an error these tools did not have.
-            (Err(error), Unsettled::Answer) => {
-                debug!(%error, "resend failed, returning the first answer");
-                Ok(first)
-            }
-            (second, _) => second,
+        let warm = self.wait_out_cold_window(window, started, deadline).await;
+        if !warm && R::UNSETTLED == Unsettled::Fail {
+            return Err(still_indexing());
+        }
+        let (result, complete) = ask_until_idle::<R>(
+            client,
+            doc.progress_mark(),
+            params,
+            deadline,
+            still_indexing,
+        )
+        .await?;
+        let settlement = if warm && complete && !window.is_open(LoadBasis::Active) {
+            Settlement::Settled
+        } else {
+            Settlement::Unsettled
+        };
+        match (settlement, R::UNSETTLED) {
+            (Settlement::Unsettled, Unsettled::Fail) => Err(still_indexing()),
+            _ => Ok(Settled { result, settlement }),
         }
     }
 
-    async fn progress_settles(&self, server_id: &ServerId) -> bool {
+    /// Waits until the cold window of the connection or `deadline`; returns
+    /// whether the window is over or the server already reported itself ready.
+    async fn wait_out_cold_window(
+        &self,
+        window: &LoadWindow,
+        started: Instant,
+        deadline: Instant,
+    ) -> bool {
+        if window.reported_ready() {
+            return true;
+        }
+        let from = match window.cold_anchor() {
+            ColdAnchor::Pending => started,
+            ColdAnchor::Since(at) => at,
+        };
+        let Some(until) = from.checked_add(self.cold_window) else {
+            return false;
+        };
+        if Instant::now() < until {
+            sleep_until(until.min(deadline)).await;
+        }
+        Instant::now() >= until || window.reported_ready()
+    }
+
+    async fn settles(&self, server_id: &ServerId) -> bool {
         match &self.notification_cache {
-            Some(cache) => cache.lock().await.progress_settles(server_id),
+            Some(cache) => cache.lock().await.settles(server_id),
             None => true,
         }
     }
@@ -987,7 +1037,7 @@ impl Translator {
     pub(super) async fn item_request<R>(
         &self,
         item: CheckedHierarchyItem,
-    ) -> Result<Positioned<R::Result>>
+    ) -> Result<Positioned<Settled<R::Result>>>
     where
         R: ItemRequest,
         R::Params: FromItem + Clone,
@@ -1003,9 +1053,125 @@ impl Translator {
         let result = if R::CAPABILITY.is_cross_file() {
             self.settled_request::<R>(&doc, params, started).await?
         } else {
-            budgeted::<R>(doc.client(), params).await?
+            Settled {
+                result: budgeted::<R>(doc.client(), params).await?,
+                settlement: Settlement::Settled,
+            }
         };
         Ok(Positioned { result, ctx, doc })
+    }
+}
+
+/// Which load basis a request of this kind waits on.
+const fn wait_basis(unsettled: Unsettled) -> LoadBasis {
+    match unsettled {
+        Unsettled::Fail => LoadBasis::Active,
+        Unsettled::Answer => LoadBasis::Begun,
+    }
+}
+
+/// Sends `params`, and sends them once more if the server was loading while it
+/// answered -- work already open, or begun since the document was synced: it
+/// may have answered from a partial index. Returns the best answer and whether
+/// no part of it was cut short by a load.
+///
+/// A second answer that is empty never replaces a non-empty first one: a
+/// server that is still loading, or retrying after "content modified",
+/// answers `null` for what it has just resolved.
+///
+/// # Errors
+///
+/// Returns an error if the first request fails, or if the second fails under
+/// [`Unsettled::Fail`]. A first request the server rejects while it is loading
+/// is not an error yet: see [`resend_after_load`].
+async fn ask_until_idle<R>(
+    client: &LspClient,
+    mark: ProgressMark,
+    params: R::Params,
+    deadline: Instant,
+    still_indexing: impl Fn() -> Error,
+) -> Result<(R::Result, bool)>
+where
+    R: SettledRequest,
+    R::Params: RequestTimeout + Clone,
+{
+    let window = client.load_window();
+    let basis = wait_basis(R::UNSETTLED);
+
+    let loading = window.is_open(basis);
+    // A rejection is a load's whenever work still reports, whatever the request
+    // is willing to wait for.
+    let reporting = window.is_open(LoadBasis::Active);
+    let first = match budgeted_classified::<R>(client, params.clone()).await {
+        Ok(first) => first,
+        Err(error) => {
+            let during_load = error.server_error().is_some()
+                && (reporting || window.began_since(mark) || window.is_open(LoadBasis::Active));
+            if !during_load {
+                return Err(error.surface());
+            }
+            debug!(
+                error = %ErrorChain(&error.handled()),
+                "rejected while loading, asking again once idle"
+            );
+            return resend_after_load::<R>(client, params, deadline, still_indexing).await;
+        }
+    };
+    if !loading && !window.began_since(mark) && !window.is_open(basis) {
+        return Ok((first, true));
+    }
+    if !window.wait_idle(deadline, basis).await {
+        return Ok((first, false));
+    }
+
+    // Work that begins and ends within the resend is the server's own
+    // per-request progress and does not count.
+    let loading = window.is_open(basis);
+    match (budgeted::<R>(client, params).await, R::UNSETTLED) {
+        (Ok(second), _) if R::is_empty(&second) && !R::is_empty(&first) => Ok((first, false)),
+        (Ok(second), unsettled) => Ok((second, !(unsettled == Unsettled::Fail && loading))),
+        // ASSUMPTION: a failed resend must not add an error these tools did not have.
+        (Err(error), Unsettled::Answer) => {
+            debug!(%error, "resend failed, returning the first answer");
+            Ok((first, false))
+        }
+        (Err(error), Unsettled::Fail) => Err(error),
+    }
+}
+
+/// Asks a server that rejected a request during a load once more when the load
+/// has ended; the answer is complete as far as this request goes.
+///
+/// # Errors
+///
+/// `still_indexing` if the load does not end by `deadline` or the server
+/// rejects again while loading, since there is no answer to return; otherwise
+/// the server's own error.
+async fn resend_after_load<R>(
+    client: &LspClient,
+    params: R::Params,
+    deadline: Instant,
+    still_indexing: impl Fn() -> Error,
+) -> Result<(R::Result, bool)>
+where
+    R: SettledRequest,
+    R::Params: RequestTimeout,
+{
+    let window = client.load_window();
+    let basis = wait_basis(R::UNSETTLED);
+    if !window.wait_idle(deadline, basis).await {
+        return Err(still_indexing());
+    }
+    match budgeted_classified::<R>(client, params).await {
+        Ok(answer) => Ok((answer, true)),
+        Err(error)
+            if error.server_error().is_some()
+                && (window.is_open(LoadBasis::Active) || Instant::now() >= deadline) =>
+        {
+            debug!(error = %ErrorChain(&error.handled()), "still rejected while loading");
+            Err(still_indexing())
+        }
+        Err(error) => Err(error.surface()),
     }
 }
 
@@ -1207,9 +1373,9 @@ mod settled_tests {
     use super::super::testing::{checked_hierarchy_item, pos, translator_with_capabilities};
     use super::*;
     use crate::bridge::{
-        LocationContext, NewName, NotificationCache, apply_lifecycle_notification,
+        IndexingPolicy, LocationContext, NewName, NotificationCache, apply_lifecycle_notification,
     };
-    use crate::config::{IndexingReadyTimeoutSecs, ServerId};
+    use crate::config::{IndexingReadyTimeoutSecs, ServerId, ToolKind};
     use crate::lsp::LspNotification;
     use crate::test_lsp::{
         FakeServer, client_path, next_framed_message, write_error_response, write_notification,
@@ -1279,8 +1445,19 @@ mod settled_tests {
 
     const LOAD_ON_OPEN: &[(&str, &str)] = &[("open", "begin"), ("open", "end")];
 
+    /// A `("status", ...)` frame is a `serverStatus` report; any other is
+    /// `$/progress` of that token.
     async fn progress(server: &mut FakeServer, frames: &[(&str, &str)]) {
         for (token, kind) in frames {
+            if *token == "status" {
+                write_notification(
+                    &mut server.read_half_stdin,
+                    "experimental/serverStatus",
+                    json!({"quiescent": *kind == "ready"}),
+                )
+                .await;
+                continue;
+            }
             write_notification(
                 &mut server.read_half_stdin,
                 "$/progress",
@@ -1308,7 +1485,10 @@ mod settled_tests {
         } else if method == "callHierarchy/incomingCalls" {
             let from = hierarchy_item_json(uri);
             Value::Array(vec![json!({"from": from, "fromRanges": [range]}); size])
-        } else if method == "typeHierarchy/supertypes" {
+        } else if method == "callHierarchy/outgoingCalls" {
+            let to = hierarchy_item_json(uri);
+            Value::Array(vec![json!({"to": to, "fromRanges": [range]}); size])
+        } else if method.starts_with("typeHierarchy/") {
             Value::Array(vec![hierarchy_item_json(uri); size])
         } else {
             let edits = vec![json!({"range": range, "newText": "x"}); size];
@@ -1411,7 +1591,25 @@ mod settled_tests {
                 LocationContext::None,
             );
             let result = timeout(Duration::from_secs(30), handled).await.unwrap()?;
-            Ok(result.result.locations.len())
+            Ok(result.result.result.locations.len())
+        }
+
+        /// The references found and whether the result was flagged.
+        async fn flagged_references(&self) -> (usize, bool) {
+            let handled = self.translator.handle_references(
+                client_path(self.path.clone()),
+                pos(1, 4),
+                true,
+                LocationContext::None,
+            );
+            let result = timeout(Duration::from_secs(30), handled)
+                .await
+                .unwrap()
+                .unwrap();
+            (
+                result.result.result.locations.len(),
+                result.indexing.indexing_in_progress,
+            )
         }
 
         async fn rename(&self) -> Result<usize> {
@@ -1479,7 +1677,7 @@ mod settled_tests {
         let PositionedCall { doc, params, .. } = call;
         // The load is over before the request is sent.
         timeout(Duration::from_secs(10), async {
-            while doc.client().progress().mark() == doc.progress_mark() {
+            while doc.client().load_window().mark() == doc.progress_mark() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1496,7 +1694,7 @@ mod settled_tests {
             .await
             .unwrap();
 
-        assert_eq!(locations.map_or(0, |found| found.len()), 2);
+        assert_eq!(locations.result.map_or(0, |found| found.len()), 2);
         assert_eq!(fixture.requests(), 2);
     }
 
@@ -1526,12 +1724,12 @@ mod settled_tests {
     async fn hierarchy_walks_overlapped_by_loading_are_asked_for_again() {
         let calls = fixture(vec![loading_until_after(1), quiet(2)]);
         let incoming = calls.translator.handle_incoming_calls(calls.item()).await;
-        assert_eq!(incoming.unwrap().calls.len(), 2);
+        assert_eq!(incoming.unwrap().result.calls.len(), 2);
         assert_eq!(calls.requests(), 2);
 
         let types = fixture(vec![loading_until_after(1), quiet(2)]);
         let supertypes = types.translator.handle_supertypes(types.item()).await;
-        assert_eq!(supertypes.unwrap().items.len(), 2);
+        assert_eq!(supertypes.unwrap().result.items.len(), 2);
         assert_eq!(types.requests(), 2);
     }
 
@@ -1585,11 +1783,11 @@ mod settled_tests {
 
         let calls = fixture(vec![wrapped(2), replying(Reply::Null)]);
         let incoming = calls.translator.handle_incoming_calls(calls.item()).await;
-        assert_eq!(incoming.unwrap().calls.len(), 2);
+        assert_eq!(incoming.unwrap().result.calls.len(), 2);
 
         let types = fixture(vec![wrapped(2), quiet(0)]);
         let supertypes = types.translator.handle_supertypes(types.item()).await;
-        assert_eq!(supertypes.unwrap().items.len(), 2);
+        assert_eq!(supertypes.unwrap().result.items.len(), 2);
     }
 
     #[tokio::test]
@@ -1639,23 +1837,307 @@ mod settled_tests {
         assert_eq!(fixture.requests(), 1);
     }
 
+    const READY: &[(&str, &str)] = &[("status", "ready")];
+    const BUSY: &[(&str, &str)] = &[("status", "busy")];
+
     #[tokio::test]
-    async fn a_server_reporting_server_status_is_not_asked_again() {
-        let mut cache = NotificationCache::new();
-        apply_lifecycle_notification(
-            &mut cache,
-            &ServerId::from_static("rust"),
-            LspNotification::Other {
-                method: "experimental/serverStatus".into(),
-                params: Some(json!({"quiescent": true})),
-            },
-        );
-        let mut fixture = fixture(vec![wrapped(1)]);
-        fixture.translator = fixture
-            .translator
-            .with_notification_cache(Arc::new(Mutex::new(cache)));
+    async fn progress_of_a_server_status_server_does_not_count() {
+        let fixture = fixture_loading_on_open(READY, vec![wrapped(1)]);
 
         assert_eq!(fixture.references().await.unwrap(), 1);
         assert_eq!(fixture.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_loading_status_fails_rename_and_flags_references() {
+        let fixture = fixture_loading_on_open(BUSY, vec![quiet(1)]);
+
+        let (found, flagged) = fixture.flagged_references().await;
+        assert_eq!(found, 1);
+        assert!(flagged);
+        assert_matches!(
+            fixture.rename().await.unwrap_err(),
+            Error::WorkspaceIndexing { .. }
+        );
+    }
+
+    /// The reader-side entry the message loop feeds, on the connection that
+    /// carries the requests.
+    fn window_client(fixture: &Fixture) -> LspClient {
+        fixture
+            .translator
+            .client_for_file(std::path::Path::new(&fixture.path), ToolKind::References)
+            .unwrap()
+            .1
+    }
+
+    fn observe_progress(client: &LspClient, kind: &str) {
+        client
+            .load_window()
+            .observe(&LspNotification::Progress(lsp_types::ProgressParams {
+                token: lsp_types::ProgressToken::Int(7),
+                value: json!({"kind": kind}),
+            }));
+    }
+
+    /// Reports every `every` seconds until `until` seconds after now.
+    fn report_in_background(client: LspClient, every: u64, until: u64) {
+        tokio::spawn(async move {
+            for _ in 0..until / every {
+                tokio::time::sleep(Duration::from_secs(every)).await;
+                observe_progress(&client, "report");
+            }
+        });
+    }
+
+    async fn at_second(started: tokio::time::Instant, second: u64) {
+        tokio::time::sleep_until(started + Duration::from_secs(second)).await;
+    }
+
+    /// #1018 (a) and (b): a load that keeps reporting is still running past
+    /// 60 s for rename and the flag, not for the wait; once silent it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_reporting_load_blocks_rename_and_flags_references_until_it_is_silent() {
+        let fixture = fixture(vec![quiet(1)]);
+        let client = window_client(&fixture);
+        let started = tokio::time::Instant::now();
+        observe_progress(&client, "begin");
+        report_in_background(client, 2, 100);
+
+        at_second(started, 90).await;
+        let asked = tokio::time::Instant::now();
+        let (_, flagged) = fixture.flagged_references().await;
+        assert!(flagged);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert_matches!(
+            fixture.rename().await.unwrap_err(),
+            Error::WorkspaceIndexing { .. }
+        );
+        assert!(asked.elapsed() >= Duration::from_secs(4));
+
+        at_second(started, 161).await;
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+        assert!(!fixture.flagged_references().await.1);
+    }
+
+    /// #1018 (c): progress keeps a loading status alive past 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn progress_keeps_a_loading_status_open_without_delaying_references() {
+        let fixture = fixture(vec![quiet(1)]);
+        let client = window_client(&fixture);
+        let started = tokio::time::Instant::now();
+        client.load_window().observe(&LspNotification::Other {
+            method: "experimental/serverStatus".into(),
+            params: Some(json!({"quiescent": false})),
+        });
+        report_in_background(client, 5, 120);
+
+        at_second(started, 90).await;
+        let asked = tokio::time::Instant::now();
+        assert!(fixture.flagged_references().await.1);
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert_matches!(
+            fixture.rename().await.unwrap_err(),
+            Error::WorkspaceIndexing { .. }
+        );
+    }
+
+    fn cold_fixture(timeout_seconds: u64) -> Fixture {
+        let mut fixture = fixture(vec![quiet(1)]);
+        fixture.translator = fixture
+            .translator
+            .with_cold_window(COLD_WINDOW)
+            .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(timeout_seconds).unwrap());
+        fixture
+    }
+
+    /// #1016: without an anchor the whole window is waited from the call.
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_request_waits_out_the_default_cold_window() {
+        let fixture = cold_fixture(30);
+        let asked = tokio::time::Instant::now();
+
+        let (_, flagged) = fixture.flagged_references().await;
+
+        assert!(!flagged);
+        assert!(asked.elapsed() >= COLD_WINDOW);
+        assert_eq!(fixture.requests(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cold_window_runs_from_initialized() {
+        let fixture = cold_fixture(30);
+        window_client(&fixture).load_window().mark_initialized();
+        tokio::time::advance(COLD_WINDOW).await;
+        let asked = tokio::time::Instant::now();
+
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiescent_server_skips_the_cold_window() {
+        let fixture = cold_fixture(30);
+        window_client(&fixture)
+            .load_window()
+            .observe(&LspNotification::Other {
+                method: "experimental/serverStatus".into(),
+                params: Some(json!({"quiescent": true})),
+            });
+        let asked = tokio::time::Instant::now();
+
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_inside_the_cold_window_fails_rename_and_flags_references() {
+        let mut fixture = cold_fixture(4);
+        fixture.translator = fixture.translator.with_cold_window(Duration::from_mins(1));
+
+        assert_matches!(
+            fixture.rename().await.unwrap_err(),
+            Error::WorkspaceIndexing { .. }
+        );
+        assert_eq!(fixture.requests(), 0);
+        assert!(fixture.flagged_references().await.1);
+        assert_eq!(fixture.requests(), 1);
+    }
+
+    /// #1016/#1017: a disabled indexing policy skips every wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_disabled_policy_skips_the_cold_window() {
+        let mut cache = NotificationCache::new();
+        cache.set_indexing_policy(ServerId::from_static("rust"), IndexingPolicy::Disabled);
+        let mut fixture = cold_fixture(30);
+        fixture.translator = fixture
+            .translator
+            .with_notification_cache(Arc::new(Mutex::new(cache)));
+        let asked = tokio::time::Instant::now();
+
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+
+        assert!(asked.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A server that wraps each request in its own progress pair, like pyright's
+    /// "Finding references", answers from a loaded project: the tracker still
+    /// reads loading for a moment afterwards, which must not flag the result.
+    #[tokio::test(start_paused = true)]
+    async fn per_request_progress_does_not_flag_references() {
+        let id = ServerId::from_static("rust");
+        let cache = Arc::new(Mutex::new(NotificationCache::new()));
+        let mut fixture = fixture(vec![Step {
+            delay: Duration::from_millis(50),
+            ..wrapped(1)
+        }]);
+        fixture.translator = fixture
+            .translator
+            .with_notification_cache(Arc::clone(&cache));
+
+        for call in 0..5 {
+            // The pump applies the pair while the request is in flight.
+            let pump = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                for kind in ["begin", "end"] {
+                    let params = lsp_types::ProgressParams {
+                        token: lsp_types::ProgressToken::Int(1),
+                        value: json!({"kind": kind}),
+                    };
+                    apply_lifecycle_notification(
+                        &mut *cache.lock().await,
+                        &id,
+                        LspNotification::Progress(params),
+                    );
+                }
+            };
+
+            let ((_, flagged), ()) = tokio::join!(fixture.flagged_references(), pump);
+
+            assert!(!flagged, "call {call}");
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// A server that rejects while it is loading is asked again once idle.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_during_a_load_is_resent_once_the_load_ends() {
+        let fixture = fixture(vec![replying(Reply::ContentModified), quiet(1)]);
+        let client = window_client(&fixture);
+        client.load_window().observe(&status_notification(false));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            client.load_window().observe(&status_notification(true));
+        });
+
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+        assert_eq!(fixture.requests(), 2);
+    }
+
+    /// Still loading at the deadline is the retryable error; without a load the
+    /// server's own rejection reaches the caller.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_is_retryable_only_while_the_server_loads() {
+        let loading = fixture(vec![replying(Reply::ContentModified)]);
+        window_client(&loading)
+            .load_window()
+            .observe(&status_notification(false));
+        assert_matches!(
+            loading.rename().await.unwrap_err(),
+            Error::WorkspaceIndexing { .. }
+        );
+        assert_eq!(loading.requests(), 1);
+
+        let idle = fixture(vec![replying(Reply::ContentModified)]);
+        assert_matches!(idle.rename().await.unwrap_err(), Error::LspServerError(_));
+        assert_eq!(idle.requests(), 1);
+    }
+
+    /// A load begun over 60 s ago that still reports makes a rejection
+    /// retryable for references, which wait on the begin-anchored basis.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejection_during_a_long_reporting_load_is_retryable_for_references() {
+        let fixture = fixture(vec![replying(Reply::ContentModified)]);
+        let client = window_client(&fixture);
+        let started = tokio::time::Instant::now();
+        observe_progress(&client, "begin");
+        report_in_background(client, 2, 120);
+        at_second(started, 90).await;
+
+        let error = fixture.references().await.unwrap_err();
+
+        assert_matches!(error, Error::WorkspaceIndexing { .. });
+    }
+
+    fn status_notification(quiescent: bool) -> LspNotification {
+        LspNotification::Other {
+            method: "experimental/serverStatus".into(),
+            params: Some(json!({"quiescent": quiescent})),
+        }
+    }
+
+    /// #1019: every hierarchy walk carries the flag of an unsettled answer.
+    #[tokio::test(start_paused = true)]
+    async fn every_hierarchy_walk_flags_an_unsettled_answer() {
+        let fixture = fixture_loading_on_open(BUSY, vec![quiet(1)]);
+        let translator = &fixture.translator;
+
+        let incoming = translator.handle_incoming_calls(fixture.item()).await;
+        let outgoing = translator.handle_outgoing_calls(fixture.item()).await;
+        let supertypes = translator.handle_supertypes(fixture.item()).await;
+        let subtypes = translator.handle_subtypes(fixture.item()).await;
+
+        assert!(incoming.unwrap().indexing.indexing_in_progress);
+        assert!(outgoing.unwrap().indexing.indexing_in_progress);
+        assert!(supertypes.unwrap().indexing.indexing_in_progress);
+        assert!(subtypes.unwrap().indexing.indexing_in_progress);
+    }
+
+    /// #1016: the translator a server runs with holds requests back by default.
+    #[test]
+    fn the_cold_window_is_on_by_default() {
+        assert_eq!(Translator::new().cold_window, Duration::from_secs(2));
     }
 }

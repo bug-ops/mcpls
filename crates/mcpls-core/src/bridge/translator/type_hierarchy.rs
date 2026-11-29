@@ -7,7 +7,7 @@ use super::dto::{CheckedHierarchyItem, Position, TypeHierarchyResult};
 use super::encoding_ctx::EncodingCtx;
 use super::hierarchy::hierarchy_item_to_mcp;
 use super::navigation::ItemBudget;
-use super::positioned::Positioned;
+use super::positioned::{Positioned, Settled};
 use crate::bridge::{ClientPath, Indexed};
 use crate::error::Result;
 
@@ -82,7 +82,7 @@ impl Translator {
     pub async fn handle_supertypes(
         &self,
         item: CheckedHierarchyItem,
-    ) -> Result<TypeHierarchyResult> {
+    ) -> Result<Indexed<TypeHierarchyResult>> {
         self.walk_type_hierarchy(item, WalkDirection::Supertypes)
             .await
     }
@@ -92,7 +92,10 @@ impl Translator {
     /// # Errors
     ///
     /// See [`Self::handle_supertypes`].
-    pub async fn handle_subtypes(&self, item: CheckedHierarchyItem) -> Result<TypeHierarchyResult> {
+    pub async fn handle_subtypes(
+        &self,
+        item: CheckedHierarchyItem,
+    ) -> Result<Indexed<TypeHierarchyResult>> {
         self.walk_type_hierarchy(item, WalkDirection::Subtypes)
             .await
     }
@@ -101,9 +104,13 @@ impl Translator {
         &self,
         item: CheckedHierarchyItem,
         direction: WalkDirection,
-    ) -> Result<TypeHierarchyResult> {
+    ) -> Result<Indexed<TypeHierarchyResult>> {
         let Positioned {
-            result: response,
+            result:
+                Settled {
+                    result: response,
+                    settlement,
+                },
             ctx,
             doc: _doc,
         } = match direction {
@@ -117,7 +124,10 @@ impl Translator {
             }
         };
 
-        Ok(convert_items(response, &ctx).await)
+        Ok(Indexed::new(
+            convert_items(response, &ctx).await,
+            settlement.into(),
+        ))
     }
 }
 
@@ -327,7 +337,7 @@ mod tests {
             .expect("handler call should not hang")
             .unwrap()
             .unwrap();
-        assert_eq!(result.items[0].name, "Base");
+        assert_eq!(result.result.items[0].name, "Base");
         (
             request["method"].as_str().unwrap().to_string(),
             request["params"]["item"].clone(),
@@ -442,8 +452,8 @@ mod tests {
             .expect("handler call should not hang")
             .unwrap()
             .unwrap();
-        assert_eq!(result.items.len(), MAX_NORMALIZED_LOCATIONS);
-        assert!(result.truncated);
+        assert_eq!(result.result.items.len(), MAX_NORMALIZED_LOCATIONS);
+        assert!(result.result.truncated);
     }
 
     #[test]

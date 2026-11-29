@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::bridge::{
     Capability, MemberStatus, MemberSupport, NotStartedReason, RouteSupport, ToolSupportSnapshot,
 };
-use crate::config::{LanguageId, ServerId, ToolKind, ToolPrefix};
+use crate::config::{LanguageId, McpConfig, ServerId, ToolKind, ToolPrefix};
 use crate::redaction::{Redactions, ServerText};
+use crate::util::{MAX_ECHOED_NAME_BYTES, escape_bounded};
 
 /// Where a tool's request is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,44 +40,91 @@ pub(super) struct ToolSpec {
 }
 
 /// Every MCP tool mcpls exposes, one variant per `#[tool]` handler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum McpTool {
+///
+/// Public so that [`ToolSelection`](crate::config::ToolSelection) can name
+/// tools in the configuration. A tool is spelled by its unprefixed name; any
+/// other spelling, including a prefixed one, fails to deserialize.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::config::ServerConfig;
+///
+/// let known = "[mcp]\ntools = { disabled = [\"restart_server\"] }";
+/// assert!(toml::from_str::<ServerConfig>(known).is_ok());
+/// let unknown = "[mcp]\ntools = { disabled = [\"no_such_tool\"] }";
+/// assert!(toml::from_str::<ServerConfig>(unknown).is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum McpTool {
+    /// `get_hover`: type and documentation of a symbol.
     GetHover,
+    /// `get_definition`: where a symbol is defined.
     GetDefinition,
+    /// `get_references`: where a symbol is used.
     GetReferences,
+    /// `get_diagnostics`: pulls a file's diagnostics.
     GetDiagnostics,
+    /// `rename_symbol`: proposes the edits of a rename.
     RenameSymbol,
+    /// `get_completions`: completion candidates at a position.
     GetCompletions,
+    /// `get_document_symbols`: the symbols of a file.
     GetDocumentSymbols,
+    /// `format_document`: proposes formatting edits for a file.
     FormatDocument,
+    /// `workspace_symbol_search`: finds symbols by name across the workspace.
     WorkspaceSymbolSearch,
+    /// `get_code_actions`: quick fixes and refactorings for a range.
     GetCodeActions,
+    /// `prepare_call_hierarchy`: the callable items at a position.
     PrepareCallHierarchy,
+    /// `get_incoming_calls`: the callers of an item.
     GetIncomingCalls,
+    /// `get_outgoing_calls`: the callees of an item.
     GetOutgoingCalls,
+    /// `prepare_type_hierarchy`: the type items at a position.
     PrepareTypeHierarchy,
+    /// `get_supertypes`: the base types of an item.
     GetSupertypes,
+    /// `get_subtypes`: the derived types of an item.
     GetSubtypes,
+    /// `prepare_rename`: whether a position can be renamed.
     PrepareRename,
+    /// `get_document_highlights`: occurrences of a symbol within its file.
     GetDocumentHighlights,
+    /// `format_range`: proposes formatting edits for a range.
     FormatRange,
+    /// `get_selection_ranges`: nested syntactic ranges around positions.
     GetSelectionRanges,
+    /// `get_folding_ranges`: the collapsible regions of a file.
     GetFoldingRanges,
+    /// `get_cached_diagnostics`: diagnostics the server already published.
     GetCachedDiagnostics,
+    /// `get_server_logs`: recent language server log messages.
     GetServerLogs,
+    /// `get_server_messages`: recent messages language servers showed.
     GetServerMessages,
+    /// `get_signature_help`: parameters of the call at a position.
     GetSignatureHelp,
+    /// `go_to_implementation`: implementations of a trait or interface member.
     GoToImplementation,
+    /// `go_to_type_definition`: where the type of a symbol is defined.
     GoToTypeDefinition,
+    /// `get_inlay_hints`: inferred type and parameter annotations in a range.
     GetInlayHints,
+    /// `get_tool_support`: which tools work for which languages.
     GetToolSupport,
+    /// `go_to_declaration`: where a symbol is declared.
     GoToDeclaration,
+    /// `restart_server`: restarts language server processes.
     RestartServer,
 }
 
 impl McpTool {
     /// Every tool, in registration order.
-    pub(super) const ALL: [Self; 31] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::GetHover,
         Self::GetDefinition,
         Self::GetReferences,
@@ -186,7 +234,7 @@ impl McpTool {
     }
 
     /// The unprefixed MCP tool name.
-    pub(super) const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         self.spec().name
     }
 
@@ -204,6 +252,27 @@ impl McpTool {
                 ToolBackend::Local => None,
             },
         }
+    }
+}
+
+impl Serialize for McpTool {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for McpTool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::ALL
+            .into_iter()
+            .find(|tool| tool.name() == name)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format_args!(
+                    "unknown tool `{}` (use an unprefixed tool name)",
+                    escape_bounded(&name, MAX_ECHOED_NAME_BYTES)
+                ))
+            })
     }
 }
 
@@ -453,14 +522,16 @@ pub(super) struct ToolSupportReport {
 
 impl ToolSupportReport {
     /// Build the report over `languages` (the domain of every per-document
-    /// tool) from `snapshot`, naming tools as clients see them under `prefix`.
+    /// tool) from `snapshot`, listing the tools `mcp` exposes under the names
+    /// clients see.
     pub(super) fn build(
         snapshot: &ToolSupportSnapshot,
         languages: &[LanguageId],
-        prefix: Option<&ToolPrefix>,
+        mcp: &McpConfig,
     ) -> Self {
         let mut tools: Vec<ToolEntry> = McpTool::ALL
             .iter()
+            .filter(|tool| mcp.exposes(**tool))
             .map(|tool| {
                 let spec = tool.spec();
                 let (coverage, routes) = match spec.backend {
@@ -503,7 +574,7 @@ impl ToolSupportReport {
                     }
                 };
                 ToolEntry {
-                    name: prefixed_tool_name(prefix, spec.name),
+                    name: prefixed_tool_name(mcp.tool_prefix.as_ref(), spec.name),
                     coverage,
                     routes,
                 }
@@ -673,8 +744,11 @@ mod tests {
         translator.record_startup_failures(&failures);
         translator.rebind_router_to_settled();
 
-        let report =
-            ToolSupportReport::build(&translator.tool_support_snapshot(), &languages, None);
+        let report = ToolSupportReport::build(
+            &translator.tool_support_snapshot(),
+            &languages,
+            &McpConfig::default(),
+        );
         let json = serde_json::to_string(&report).unwrap();
 
         for failure in &failures {
@@ -782,7 +856,7 @@ mod tests {
 
     #[test]
     fn serialized_report_conforms_to_the_published_output_schema() {
-        let tool = crate::mcp::server::McplsServer::build_tool_router(None)
+        let tool = crate::mcp::server::McplsServer::build_tool_router(&McpConfig::default())
             .list_all()
             .into_iter()
             .find(|tool| tool.name == "get_tool_support")

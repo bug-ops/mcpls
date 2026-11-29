@@ -16,7 +16,8 @@ use tracing::{debug, info, warn};
 
 use super::{ClientPath, uri_to_path};
 use crate::config::ConfiguredRoot;
-use crate::error::{BackgroundTask, ConfigError, Error};
+use crate::error::{BackgroundTask, ConfigError, Error, ErrorChain};
+use crate::util::on_blocking_pool;
 
 mod open_contained;
 
@@ -83,6 +84,12 @@ fn strip_root<'p>(path: &'p Path, root: &Path, rule: CaseRule) -> Option<&'p Pat
 
 fn is_within(path: &Path, root: &Path, rule: CaseRule) -> bool {
     strip_root(path, root, rule).is_some()
+}
+
+/// Whether two paths name one file by spelling alone, with the platform's
+/// lenient case rule. No filesystem access, so links are not followed.
+pub fn same_file_lexical(a: &Path, b: &Path) -> bool {
+    strip_root(a, b, CaseRule::LEXICAL).is_some_and(|rest| rest.as_os_str().is_empty())
 }
 
 /// Resolves `.` and `..` without touching the filesystem; `..` never rises
@@ -746,17 +753,15 @@ impl WorkspaceRoots {
     /// # Errors
     ///
     /// As [`Self::validate_blocking`], plus [`Error::TaskFailed`] when the
-    /// blocking task panics.
+    /// runtime shuts down and cancels the blocking task.
     pub async fn validate(&self, path: &ClientPath) -> Result<WorkspacePath, Error> {
         self.lexical_gate(path)?;
         let roots = self.clone();
         let path = path.clone();
-        tokio::task::spawn_blocking(move || roots.canonical_gate(&path))
-            .await
-            .map_err(|source| Error::TaskFailed {
-                task: BackgroundTask::PathValidation,
-                source,
-            })?
+        on_blocking_pool(BackgroundTask::PathValidation, move || {
+            roots.canonical_gate(&path)
+        })
+        .await?
     }
 
     /// Validates a client path against the roots on the calling thread.
@@ -853,26 +858,20 @@ impl WorkspaceRoots {
         if !self.admits_with(&path, CaseRule::Exact) {
             return EditUriVerdict::OutOfWorkspace;
         }
-        match tokio::task::spawn_blocking(move || {
+        let resolved = on_blocking_pool(BackgroundTask::EditPathCheck, move || {
             canonicalize_existing_prefix(&path, &canonicalize_on_disk)
         })
-        .await
-        {
+        .await;
+        match resolved {
             Ok(Ok(canonical)) if self.contains_canonical(&canonical) => EditUriVerdict::Admitted,
             Ok(Err(Unresolved::InvalidName(_))) => EditUriVerdict::InvalidPath,
             Ok(_) => EditUriVerdict::OutOfWorkspace,
             Err(error) => {
-                match crate::util::PanicMessage::from_join_error(error) {
-                    Some(panic) => {
-                        tracing::error!(%panic, uri = uri.as_ref(), "edit URI canonicalization task panicked; dropping the edit");
-                    }
-                    None => {
-                        tracing::warn!(
-                            uri = uri.as_ref(),
-                            "edit URI canonicalization task was cancelled; dropping the edit"
-                        );
-                    }
-                }
+                tracing::warn!(
+                    error = %ErrorChain(&error),
+                    uri = uri.as_ref(),
+                    "dropping the edit"
+                );
                 EditUriVerdict::OutOfWorkspace
             }
         }
@@ -888,9 +887,11 @@ impl WorkspaceRoots {
             return true;
         };
         let roots = self.clone();
-        tokio::task::spawn_blocking(move || roots.protects_path(&path))
-            .await
-            .unwrap_or(true)
+        on_blocking_pool(BackgroundTask::EditPathCheck, move || {
+            roots.protects_path(&path)
+        })
+        .await
+        .unwrap_or(true)
     }
 
     fn protects_path(&self, path: &Path) -> bool {

@@ -284,10 +284,13 @@ impl StartupSettler<'_> {
         let pinned_tsserver = server.init_config().pinned_tsserver();
         let policy = server.init_config().server_config().indexing;
         let config_id = server.init_config().server_config().id();
-        self.notification_cache
-            .lock()
-            .await
-            .set_indexing_policy(config_id, policy);
+        let mut receivers = NotificationReceivers::new(lanes, pinned_tsserver);
+        {
+            let mut cache = self.notification_cache.lock().await;
+            cache.set_indexing_policy(config_id.clone(), policy);
+            receivers.drain_buffered_lifecycle(&mut cache, &config_id);
+            drop(cache);
+        }
         if self.cancel.is_cancelled() {
             return;
         }
@@ -307,7 +310,7 @@ impl StartupSettler<'_> {
         self.recompute_roles().await;
         let pump = self.pumps.spawn(supervised_pump(
             id.clone(),
-            NotificationReceivers::new(lanes, pinned_tsserver),
+            receivers,
             self.cancel.clone(),
             role_rx,
             self.pump_shared.clone(),
@@ -517,6 +520,52 @@ mod settler_tests {
         tokio::join!(settle, release);
 
         assert_eq!(translator.registered_server_count(), 0);
+    }
+
+    /// #1017: what the server said during the handshake is in the tracker
+    /// before the server is visible to any request.
+    #[tokio::test]
+    async fn settle_started_applies_buffered_frames_before_registering() {
+        let config = LspServerConfig::rust_analyzer();
+        let id = config.id();
+        let translator = Translator::new();
+        translator.set_expected_servers(std::iter::once(id.clone()).collect());
+        let cache = Arc::new(Mutex::new(NotificationCache::new()));
+        let mut settler = settler_for(&translator, &cache, SubscriptionRegistry::new(), &[&config]);
+        let (_messages_tx, messages) = tokio::sync::mpsc::channel(1);
+        let (lifecycle_tx, lifecycle) = tokio::sync::mpsc::channel(1);
+        lifecycle_tx
+            .try_send(crate::lsp::LspNotification::Other {
+                method: "experimental/serverStatus".into(),
+                params: Some(serde_json::json!({"quiescent": false})),
+            })
+            .unwrap();
+        let spawned = SpawnedServer {
+            server: crate::lsp::fake_lsp_server_with_config(config.clone()),
+            lanes: crate::lsp::ServerLanes {
+                notifications: crate::lsp::NotificationInbox::new(
+                    messages,
+                    crate::lsp::PublishReader::closed(),
+                ),
+                lifecycle,
+            },
+        };
+        // Holding the respawn lock stops the settlement just short of
+        // registering, and so before any consumer could read the frame.
+        let respawn_lock = translator.respawn_lock(&id);
+        let held = respawn_lock.lock().await;
+
+        let settle = settler.settle_started(spawned);
+        tokio::pin!(settle);
+        assert!(futures::poll!(&mut settle).is_pending());
+
+        assert_eq!(translator.registered_server_count(), 0);
+        assert_eq!(
+            cache.lock().await.indexing_state(&id),
+            crate::bridge::IndexingState::Loading
+        );
+        drop(held);
+        settle.await;
     }
 
     /// Cancellation that lands while a server finishes starting drops it

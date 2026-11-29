@@ -15,8 +15,8 @@ use url::Url;
 
 use super::state::{file_url, uri_to_path};
 use super::{ClientPath, InvalidClientPath, WorkspaceRoots};
+use crate::error::{EchoedPath, EchoedUri};
 use crate::lsp::BoundedUri;
-use crate::util::{MAX_ECHOED_PATH_BYTES, escape_bounded};
 
 /// URI scheme used for diagnostic resources.
 const SCHEME: &str = "lsp-diagnostics";
@@ -50,32 +50,45 @@ pub const MAX_SUBSCRIPTIONS: usize = 1_000;
 pub(crate) const MAX_LISTEN_STREAMS: usize = 100;
 
 /// Errors produced by the resource URI codec.
+///
+/// Every payload is escaped and bounded when the error is built, so `Debug` is
+/// as bounded as `Display`, and an echoed URI is the one the client sent.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::bridge::resources::{ResourceUriError, parse_uri};
+///
+/// let error = parse_uri("lsp-diagnostics://evil-host/x").unwrap_err();
+/// assert!(matches!(error, ResourceUriError::NonEmptyAuthority(_)));
+/// ```
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ResourceUriError {
     /// The path is relative or contains non-UTF-8 components.
-    #[error(
-        "path must be absolute and valid UTF-8: {}",
-        escape_bounded(.0, MAX_ECHOED_PATH_BYTES)
-    )]
-    InvalidPath(String),
+    #[error("path must be absolute and valid UTF-8: {}", .0.as_str())]
+    InvalidPath(EchoedPath),
 
-    /// The URI has the wrong scheme or malformed structure.
-    #[error(
-        "expected '{SCHEME}:///' prefix in URI: {}",
-        escape_bounded(.0, MAX_ECHOED_PATH_BYTES)
-    )]
-    InvalidScheme(String),
+    /// The path is on a network host, which a diagnostics URI cannot name:
+    /// reading an authority is refused (#1020).
+    #[error("a path on a network host has no diagnostics resource: {}", .0.as_str())]
+    HostPath(EchoedPath),
+
+    /// The URI does not start with the diagnostics scheme.
+    #[error("expected '{SCHEME}:///' prefix in URI: {}", .0.as_str())]
+    MissingScheme(EchoedUri),
+
+    /// The URI names a host, which could reach a remote share.
+    #[error("resource URI has a non-empty authority: {}", .0.as_str())]
+    NonEmptyAuthority(EchoedUri),
 
     /// The URI is not parseable as a URL.
     #[error("malformed resource URI")]
     UrlParse(#[source] url::ParseError),
 
     /// The URI does not name a filesystem path.
-    #[error(
-        "URI does not name a filesystem path: {}",
-        escape_bounded(.0, MAX_ECHOED_PATH_BYTES)
-    )]
-    NotAFilePath(String),
+    #[error("URI does not name a filesystem path: {}", .0.as_str())]
+    NotAFilePath(EchoedUri),
 
     /// The decoded path is not an acceptable client path.
     #[error("decoded URI path is not acceptable")]
@@ -117,7 +130,8 @@ impl From<SubscriptionError> for crate::error::Error {
 /// # Errors
 ///
 /// Returns [`ResourceUriError::InvalidPath`] if the path is relative or
-/// cannot be expressed as a valid file URI.
+/// cannot be expressed as a valid file URI, and
+/// [`ResourceUriError::HostPath`] for a path on a network host (UNC).
 ///
 /// # Examples
 ///
@@ -135,15 +149,18 @@ impl From<SubscriptionError> for crate::error::Error {
 /// ```
 pub fn make_uri(path: &Path) -> Result<String, ResourceUriError> {
     let file_url =
-        file_url(path).ok_or_else(|| ResourceUriError::InvalidPath(path.display().to_string()))?;
+        file_url(path).ok_or_else(|| ResourceUriError::InvalidPath(EchoedPath::new(path)))?;
 
-    Ok(resource_uri_of(&file_url))
+    resource_uri_of(&file_url).ok_or_else(|| ResourceUriError::HostPath(EchoedPath::new(path)))
 }
 
 /// The resource URI of a `file://` URL. `url` has already encoded `%` and
 /// everything non-ASCII; this encodes the reserved characters it leaves bare.
-fn resource_uri_of(file_url: &Url) -> String {
-    let mut uri = format!("{SCHEME}://{}", file_url.authority());
+fn resource_uri_of(file_url: &Url) -> Option<String> {
+    if file_url.host().is_some() {
+        return None;
+    }
+    let mut uri = format!("{SCHEME}://");
     for byte in file_url.path().bytes() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b'%' => {
@@ -160,7 +177,7 @@ fn resource_uri_of(file_url: &Url) -> String {
             }
         }
     }
-    uri
+    Some(uri)
 }
 
 /// The spelling [`make_uri`] gives the path `raw` names, or `raw` itself when it
@@ -170,6 +187,20 @@ fn spelling_key(raw: &str) -> String {
     parse_uri(raw)
         .and_then(|path| make_uri(path.as_path()))
         .unwrap_or_else(|_| raw.to_owned())
+}
+
+/// The key a subscription of `raw` is held under, given the URI of its
+/// canonical path.
+///
+/// A mapped network drive canonicalizes to a share, which no URI names. The
+/// client's own spelling, which has no authority, keys it then, so subscribing
+/// works as reading does; updates derived from the canonical path do not match.
+fn subscription_key(canonical: Result<String, ResourceUriError>, raw: &str) -> Option<String> {
+    match canonical {
+        Ok(uri) => Some(uri),
+        Err(ResourceUriError::HostPath(_)) => parse_uri(raw).is_ok().then(|| spelling_key(raw)),
+        Err(_) => None,
+    }
 }
 
 /// Decode a `lsp-diagnostics:///…` resource URI back to an absolute filesystem path.
@@ -193,16 +224,14 @@ fn spelling_key(raw: &str) -> String {
 /// ```
 pub fn parse_uri(uri: &str) -> Result<ClientPath, ResourceUriError> {
     if !uri.starts_with(PREFIX) {
-        return Err(ResourceUriError::InvalidScheme(uri.to_string()));
+        return Err(ResourceUriError::MissingScheme(EchoedUri::new(uri)));
     }
 
     // Require empty authority: the character immediately after `://` must be `/`.
     // This blocks `lsp-diagnostics://evil-host/path` → UNC path on Windows.
     let after_prefix = &uri[PREFIX.len()..];
     if !after_prefix.starts_with('/') {
-        return Err(ResourceUriError::InvalidScheme(format!(
-            "non-empty authority in URI: {uri}"
-        )));
+        return Err(ResourceUriError::NonEmptyAuthority(EchoedUri::new(uri)));
     }
 
     let file_uri = format!("file://{after_prefix}");
@@ -210,7 +239,7 @@ pub fn parse_uri(uri: &str) -> Result<ClientPath, ResourceUriError> {
 
     let path = url
         .to_file_path()
-        .map_err(|()| ResourceUriError::NotAFilePath(file_uri))?;
+        .map_err(|()| ResourceUriError::NotAFilePath(EchoedUri::new(uri)))?;
     ClientPath::try_from(path).map_err(ResourceUriError::ClientPath)
 }
 
@@ -369,7 +398,9 @@ impl DiagnosticsResourceUri {
         // servers never publish; `dunce` strips it where that is safe.
         let validated = roots.validate_blocking(&parsed)?;
         let path = dunce::simplified(validated.as_path()).to_path_buf();
-        let uri = Self(make_uri(&path).map_err(|_| crate::Error::PathToUri(path.clone()))?);
+        let uri = subscription_key(make_uri(&path), raw)
+            .map(Self)
+            .ok_or_else(|| crate::Error::PathToUri(path.clone()))?;
         Ok(ResolvedResource { path, uri })
     }
 
@@ -619,7 +650,7 @@ mod tests {
         let file_url = Url::parse("file:///C:/ws/a%20b+c.rs").unwrap();
 
         assert_eq!(
-            resource_uri_of(&file_url),
+            resource_uri_of(&file_url).unwrap(),
             expand_template(["C:", "ws", "a b+c.rs"])
         );
     }
@@ -710,6 +741,62 @@ mod tests {
         let drive = if cfg!(windows) { "C:/" } else { "" };
         let result = parse_uri(&format!("lsp-diagnostics:///{drive}ws/a%00b.rs"));
         assert_matches!(result, Err(ResourceUriError::ClientPath(_)));
+    }
+
+    /// A file on a mapped network drive canonicalizes to a share, which has no
+    /// resource URI; subscribing keys it by the client's own spelling.
+    #[test]
+    fn test_a_network_share_is_keyed_by_the_spelling_the_client_sent() {
+        let sent = "lsp-diagnostics:///Z:/ws/a.rs";
+        let share = || ResourceUriError::HostPath(EchoedPath::new(Path::new("share")));
+
+        let key = subscription_key(Err(share()), sent);
+
+        assert_eq!(key, Some(spelling_key(sent)));
+        assert!(
+            key.unwrap().starts_with("lsp-diagnostics:///"),
+            "no authority"
+        );
+        assert_eq!(
+            subscription_key(Err(share()), "lsp-diagnostics://share/ws/a.rs"),
+            None
+        );
+        assert_eq!(
+            subscription_key(Ok("lsp-diagnostics:///ws/a.rs".to_owned()), sent).as_deref(),
+            Some("lsp-diagnostics:///ws/a.rs")
+        );
+    }
+
+    /// #1020: a URL with a host has no resource URI, on every platform.
+    #[test]
+    fn test_a_file_url_with_a_host_has_no_resource_uri() {
+        let url = Url::parse("file://server/share/a.rs").unwrap();
+
+        assert_eq!(resource_uri_of(&url), None);
+    }
+
+    /// #1020: a UNC path is refused when the URI is made, so it is never listed.
+    #[cfg(windows)]
+    #[test]
+    fn test_make_uri_refuses_a_unc_path() {
+        assert_matches!(
+            make_uri(Path::new(r"\\server\share\a.rs")),
+            Err(ResourceUriError::HostPath(_))
+        );
+    }
+
+    /// #958: each refusal has its own reason and echoes what the client sent.
+    #[test]
+    fn test_parse_uri_reasons_echo_the_client_uri() {
+        assert_matches!(
+            parse_uri("file:///a.rs"),
+            Err(ResourceUriError::MissingScheme(echo)) if echo.as_str() == "file:///a.rs"
+        );
+        assert_matches!(
+            parse_uri("lsp-diagnostics://host/a.rs"),
+            Err(ResourceUriError::NonEmptyAuthority(echo))
+                if echo.as_str() == "lsp-diagnostics://host/a.rs"
+        );
     }
 
     #[test]

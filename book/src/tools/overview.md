@@ -20,6 +20,19 @@ Every tool is read-only except `restart_server`, which stops and starts language
 
 If you set `mcp.tool_prefix`, every name above gains the prefix, as in `{tool_prefix}_get_hover`.
 
+An operator can offer only some of these tools with [`mcp.tools`](../reference/config.md#tools).
+
+### The tool-usage skill
+
+You do not have to teach your assistant the conventions in this chapter by hand: mcpls ships them as a skill named `mcpls-tool-usage`. It covers positions, name addressing, enclosing symbols, the incompleteness signals, diagnostics and applying edits, spells tool names with your prefix and names the disabled tools.
+
+How a client gets it:
+
+- with the MCP Skills extension, through `skills/list` and `skills/get`;
+- without it, by reading the resource `skill://mcpls-tool-usage/SKILL.md`, the last entry of `resources/list`.
+
+Whether the assistant loads it automatically depends on the client. The resource cannot be subscribed to.
+
 ## Addressing code
 
 Most tools take a `file_path`, which must be an absolute path to a file under a workspace root.
@@ -53,7 +66,7 @@ Give exactly one form. A request with both, neither, or half a position is rejec
 }
 ```
 
-The result carries `resolved_symbol` with the `name`, `kind`, `container`, the position that was queried and `position_source` (`selection_range` or `inferred`). mcpls never guesses. A name that matches several symbols, none, or whose identifier cannot be located fails with `-32602` and a structured `data.resolution`:
+The result carries `resolved_symbol` with the `name`, `kind`, `container`, the position that was queried and `position_source` (`selection_range` or `inferred`). The `name` and `container` in `resolved_symbol` and in ambiguity candidates are cut at 256 bytes; matching and the `container` filter read the full names. mcpls never guesses. A name that matches several symbols, none, or whose identifier cannot be located fails with `-32602` and a structured `data.resolution`:
 
 | `resolution` | Meaning |
 |--------------|---------|
@@ -79,7 +92,33 @@ Two flags never block or filter a result; they tell the assistant when to be car
 
 ### Indexing and diagnostics flags
 
-Results that depend on the server's index carry `indexing_in_progress`, which is `true` when the server was still indexing during the call, so an empty or partial answer may be incomplete.
+Results that depend on the server's index carry `indexing_in_progress`. `true` means an empty or partial answer may be incomplete: ask again later.
+
+For most tools it says that the server was indexing during the call. For `get_references` and the hierarchy walks it says that mcpls could not get an answer it can vouch for, see [how these calls wait](../advanced/lifecycle.md#requests-that-wait-for-the-load-to-settle).
+
+### Relative location URIs
+
+With [`mcp.location_format = "relative"`](../reference/config.md#location_format), the results of `get_definition`, `get_references`, `go_to_implementation`, `go_to_type_definition` and `go_to_declaration` state one workspace root once, in `workspace_root`, and give the `uri` of each location under it as a reference relative to that root:
+
+```json
+{
+  "workspace_root": "file:///work/app/",
+  "locations": [
+    { "uri": "src/parser.rs", "range": { "start": { "line": 16, "character": 5 }, "end": { "line": 16, "character": 9 } } },
+    { "uri": "file:///home/me/.cargo/registry/src/serde/lib.rs", "range": { "start": { "line": 3, "character": 1 }, "end": { "line": 3, "character": 6 } }, "out_of_workspace": true }
+  ]
+}
+```
+
+Resolve each relative `uri` against `workspace_root` to get exactly the URI the server sent. An entry that is already absolute resolves to itself, so one rule covers both.
+
+A location keeps its absolute URI when:
+
+- it is outside the workspace, or under a different root (with several roots, one is chosen: the first configured one that can shorten something);
+- the relative form would not resolve back exactly, for example with a `:` in its first path segment, or a `?` or `#`;
+- the server spells the root differently from mcpls, for example with a percent-encoded `@` or drive letter.
+
+`workspace_root` is absent when nothing was shortened. All other tools, including `workspace_symbol_search` and the hierarchies, always return absolute URIs.
 
 ### Enclosing-symbol context
 

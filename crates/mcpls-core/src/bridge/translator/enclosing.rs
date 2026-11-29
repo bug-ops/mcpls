@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::Translator;
-use super::dto::{Diagnostic, Position2D, PositionDegradation, Range, Symbol};
+use super::dto::{
+    Diagnostic, Location, LocationUri, Position2D, PositionDegradation, Range, Symbol,
+};
 use super::navigation::NormalizedLocation;
 use super::routing::{FileLocalCapability, IndexingGate};
 use super::source::{
@@ -115,6 +117,7 @@ pub struct EnclosingSymbol {
 /// Why an item's enclosing symbol was not looked up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NotComputedReason {
     /// The call already enriched the maximum number of distinct files.
     FileCap,
@@ -129,6 +132,7 @@ pub enum NotComputedReason {
 /// Why a lookup was attempted but yielded no symbol tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UnavailableReason {
     /// The routed server does not advertise `documentSymbolProvider`.
     CapabilityAbsent,
@@ -667,12 +671,16 @@ impl Translator {
             enclosing,
             source_rule,
             |(), item| Hit {
-                uri: &item.location.uri,
-                range: &item.location.range,
+                uri: &item.uri,
+                range: &item.range,
                 target_range: item.target_range,
             },
             |item, source| NavigationLocation {
-                location: item.location,
+                location: Location {
+                    uri: LocationUri::Absolute(item.uri),
+                    range: item.range,
+                    out_of_workspace: item.out_of_workspace,
+                },
                 source,
             },
         )

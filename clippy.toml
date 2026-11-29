@@ -5,3 +5,6 @@ msrv = "1.99"
 cognitive-complexity-threshold = 25
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+disallowed-methods = [
+    { path = "tokio::task::spawn_blocking", reason = "a failed join is decided in one place (#956); use util::on_blocking_pool" },
+]

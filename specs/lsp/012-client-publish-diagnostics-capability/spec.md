@@ -25,7 +25,7 @@ related:
 # Feature: Advertise `textDocument.publishDiagnostics` so push-model servers deliver diagnostics
 
 > [!important] Decision (implemented, #665)
-> - **Declared:** `textDocument.publishDiagnostics` with `versionSupport: true` only; related information, tags, code description and data stay undeclared because the MCP `Diagnostic` shape drops them.
+> - **Declared:** `textDocument.publishDiagnostics` with `versionSupport: true` only; related information, tags, code description and data stay undeclared because the MCP `Diagnostic` shape drops them. Amended by FR-013 to FR-015 (#979): the shape gains all but `data`, and the declaration widens with it.
 > - **Pull:** `textDocument/diagnostic` is still not declared (FR-006).
 > - **Live check (2026-10-06):** typescript-language-server publishes with the capability present (its notification carries no `version`); pyright publishes versioned diagnostics (`version: 7` for a document opened at 7), so the cache keeps the version it already stores.
 
@@ -167,6 +167,18 @@ THEN the subscriber receives a resources/updated notification
 |----|-------------|----------|
 | FR-012 | WHEN `get_code_actions` is called THE SYSTEM SHALL put into `context.diagnostics` the cached pushed diagnostics of the routed server for that file (under every URI spelling) whose version is the synced one or absent and whose range overlaps or touches the requested range, with equal entries collapsed and at most 64, so servers that build quick fixes from them offer them. They are sent as cached; a fix keyed on a message the cache truncated or redacted may not be offered | must |
 
+### Diagnostic details in tool results (#979)
+
+| ID | Requirement | Priority |
+|----|-------------|----------|
+| FR-013 | THE diagnostics returned by the tools SHALL carry, as optional typed members: `source` (cut to 128 B), `tags` (`unnecessary`, `deprecated`; unknown tag values are dropped), `code_description_href` (kept only for `http` and `https` URIs) and `related_information` (at most 8 entries per diagnostic, each a location and a message cut to 1024 B). A URI longer than the bounded-URI limit is omitted rather than truncated, with its related entry | must |
+| FR-014 | THE new server strings SHALL pass the same redaction and size caps as other server text, and related locations SHALL be marked out of workspace against the real workspace roots on both the pulled and the cached path | must |
+| FR-015 | THE client SHALL declare `relatedInformation`, `tagSupport` and `codeDescriptionSupport` for `publishDiagnostics`, extending FR-002 now that the result shape carries the data; `data` stays undeclared. Declaring `tagSupport` makes servers such as pyright publish unused, unreachable and deprecated hints that they otherwise suppress (accepted by the user); they count against the diagnostic entry cap, and so FR-005 and SC-002 no longer require an identical set for such hints | must |
+
+> [!note] Residuals
+> - A capped string ends with the truncation marker, which comes on top of the stated byte cap.
+> - The cheap publish size estimate does not cover tags, related information or the rule link, so such publishes leave the fast path (#1031).
+
 ## 4. Non-Functional Requirements
 
 | ID | Category | Requirement |
@@ -192,7 +204,7 @@ No new entities. One declared client capability.
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Server that does not read the capability (rust-analyzer, clangd, pyright, gopls) | Unchanged output (FR-005) |
-| Server that publishes tagged hints (unused variable) | Delivered as hints through the existing severity mapping; tags are not represented (FR-002) |
+| Server that publishes tagged hints (unused variable) | Delivered as hints through the existing severity mapping; tags are represented per FR-013 |
 | Server that publishes related information | Delivered without the related information if that sub-capability is not declared (FR-002) |
 | Server publishes versioned diagnostics | The cache keeps the version it already stores; declaring version support is allowed because the cache holds the field |
 | Server publishes a very large diagnostics set | Existing cache bounds apply (NFR-004) |
@@ -229,7 +241,7 @@ No new entities. One declared client capability.
 ## 9. Resolved Questions
 
 - **Sub-capabilities:** `versionSupport` only, because the cache stores the document version and the MCP shape carries nothing else.
-- **Tag support:** not declared; the unused-variable hint already arrives as a separate hint diagnostic with an empty capability object.
+- **Tag support** (superseded by FR-015): not declared; the unused-variable hint already arrives as a separate hint diagnostic with an empty capability object.
 - **Other servers gating on the capability:** none found among pyright and typescript-language-server in the live pass; rust-analyzer, clangd and gopls publish regardless and are covered by the playbook no-regression case (FR-008).
 
 ## 10. See Also

@@ -2,15 +2,19 @@
 //! handlers in the sibling domain modules.
 
 use std::num::NonZeroU32;
+use std::path::Path;
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Url;
 
 use super::enclosing::{ContextualDiagnostic, ContextualLocation, EnrichmentSummary};
 use super::kind_filter::{self, KindFilter};
+use crate::bridge::WorkspaceRoots;
 use crate::bridge::encoding::{LspLine, Utf16Column};
 use crate::bridge::notifications::ReportedSeverity;
+use crate::bridge::state::uri_to_path;
 use crate::config::text_newtype::impl_text_newtype;
 use crate::config::{BoundedText, InvalidBoundedText, ServerId};
 use crate::redaction::{Redactions, ServerText};
@@ -107,6 +111,7 @@ pub const MAX_RANGE_LINES: u32 = 10_000;
 
 /// Why a client-supplied position was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum InvalidPosition {
     /// A line or character below 1; positions are 1-based.
     #[error("Line and character positions must be >= 1")]
@@ -397,6 +402,7 @@ impl JsonSchema for TabSize {
 
 /// Why a client-supplied range was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum InvalidRange {
     /// The start position is invalid.
     #[error("invalid range start: {0}")]
@@ -589,12 +595,77 @@ pub struct Range {
     pub end: Position2D,
 }
 
+/// How a [`Location`] names its document.
+///
+/// Deliberately closed: a document is named either absolutely or relative to
+/// the result's `workspace_root`.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::bridge::LocationUri;
+///
+/// let absolute: LocationUri = serde_json::from_str(r#""file:///ws/a.rs""#)?;
+/// assert!(matches!(absolute, LocationUri::Absolute(_)));
+/// let relative: LocationUri = serde_json::from_str(r#""src/a.rs""#)?;
+/// assert_eq!(relative.as_str(), "src/a.rs");
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(untagged)]
+pub enum LocationUri {
+    /// An absolute URI, as the language server named the document.
+    Absolute(lsp_types::Uri),
+    /// A URI reference relative to the result's `workspace_root`.
+    Relative(RelativeUri),
+}
+
+/// A relative URI reference, which has no scheme and so no `:` in its first
+/// segment.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+pub struct RelativeUri(String);
+
+impl LocationUri {
+    /// The URI text as it is serialized.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Absolute(uri) => uri.as_ref(),
+            Self::Relative(RelativeUri(reference)) => reference,
+        }
+    }
+}
+
+impl AsRef<str> for LocationUri {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<'de> Deserialize<'de> for LocationUri {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let has_scheme = text
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'));
+        Ok(if has_scheme {
+            Self::Absolute(lsp_types::Uri(text))
+        } else {
+            Self::Relative(RelativeUri(text))
+        })
+    }
+}
+
 /// Location in a document.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Location {
-    /// URI of the document.
+    /// URI; may be relative.
+    ///
+    /// An absolute `file` URI of the document, or a URI reference relative to
+    /// the result's `workspace_root` when that field is present.
     #[schemars(with = "String")]
-    pub uri: lsp_types::Uri,
+    pub uri: LocationUri,
     /// Range within the document.
     pub range: Range,
     /// Whether this location is not provably inside a configured workspace root (stdlib, a dependency).
@@ -659,6 +730,11 @@ pub struct HoverResult {
     pub positions_degraded: Option<PositionDegradation>,
 }
 
+/// The [`Location`] schema written in place rather than as a shared definition.
+fn unshared_location_schema(generator: &mut SchemaGenerator) -> Schema {
+    Location::json_schema(generator)
+}
+
 /// A single diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Diagnostic {
@@ -670,6 +746,44 @@ pub struct Diagnostic {
     pub message: String,
     /// Optional diagnostic code.
     pub code: Option<String>,
+    /// What reported it, such as a compiler or linter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub source: Option<String>,
+    /// Editor hints about the code the range covers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<DiagnosticTagKind>,
+    /// Documentation of `code`.
+    ///
+    /// An `http` or `https` link; any other scheme is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub code_description_href: Option<String>,
+    /// Other places involved, such as a conflicting definition; the first few only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_information: Vec<RelatedDiagnostic>,
+}
+
+/// What a diagnostic says about the code it covers, in addition to how severe the server rates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DiagnosticTagKind {
+    /// Unused or unreachable code.
+    Unnecessary,
+    /// Code that is deprecated or obsolete.
+    Deprecated,
+}
+
+/// A location that a diagnostic refers to besides its own range, such as a conflicting definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RelatedDiagnostic {
+    /// Where the related code is, marked like a navigation result.
+    // Inlined so `Location` stays unshared and keeps its field descriptions.
+    #[schemars(schema_with = "unshared_location_schema")]
+    pub location: Location,
+    /// What that place has to do with the diagnostic.
+    pub message: String,
 }
 
 /// Result of a diagnostics request.
@@ -1266,6 +1380,85 @@ pub struct LocationsResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "EnrichmentSummary")]
     pub enrichment: Option<EnrichmentSummary>,
+    /// Root of the relative `uri` entries.
+    ///
+    /// Absent when every `uri` is absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub workspace_root: Option<String>,
+}
+
+impl LocationsResult {
+    /// Rewrites the locations of one workspace root as references relative to
+    /// it and states that root in `workspace_root`.
+    ///
+    /// The root is the first configured one that can express some location.
+    /// Resolving a rewritten entry against `workspace_root` gives back the
+    /// server's URI byte for byte; a location that cannot meet that, lies under
+    /// another root, or is out of the workspace keeps its absolute URI. Without
+    /// any such location, and on a second call, nothing changes.
+    pub(crate) fn relativize(&mut self, roots: &WorkspaceRoots) {
+        if self.workspace_root.is_some() {
+            return;
+        }
+        let Some((root, uri)) = roots
+            .canonical()
+            .iter()
+            .filter_map(|root| Some((root, Url::from_directory_path(root).ok()?)))
+            .find(|(root, uri)| {
+                self.locations.iter().any(|found| {
+                    RelativeUri::of(&found.inner.location, roots, root, uri.as_str()).is_some()
+                })
+            })
+        else {
+            return;
+        };
+        for found in &mut self.locations {
+            if let Some(reference) =
+                RelativeUri::of(&found.inner.location, roots, root, uri.as_str())
+            {
+                found.inner.location.uri = LocationUri::Relative(reference);
+            }
+        }
+        self.workspace_root = Some(uri.into());
+    }
+}
+
+impl RelativeUri {
+    /// The reference naming `location` below `root`, spelled `root_uri`.
+    fn of(
+        location: &Location,
+        roots: &WorkspaceRoots,
+        root: &Path,
+        root_uri: &str,
+    ) -> Option<Self> {
+        let LocationUri::Absolute(uri) = &location.uri else {
+            return None;
+        };
+        let path = uri_to_path(uri).filter(|_| !location.out_of_workspace)?;
+        if roots.canonical_root_of(&path) != Some(root) {
+            return None;
+        }
+        Self::below(uri.as_ref(), root_uri)
+    }
+
+    /// The rest of `uri` after `root_uri`, when RFC 3986 resolution of that
+    /// rest against `root_uri` yields `uri` again.
+    fn below(uri: &str, root_uri: &str) -> Option<Self> {
+        let rest = uri.strip_prefix(root_uri)?;
+        // A `:` in the first segment would read as a scheme.
+        // ASSUMPTION: encoding it would not resolve back to the server's spelling, so keep it absolute.
+        let scheme_like = rest
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'));
+        let rewritten_on_resolve = rest.contains(['?', '#', '\\'])
+            || rest.split('/').any(|segment| {
+                let dots = segment.to_ascii_lowercase().replace("%2e", ".");
+                matches!(dots.as_str(), "" | "." | "..")
+            });
+        (!scheme_like && !rewritten_on_resolve).then(|| Self(rest.to_owned()))
+    }
 }
 
 /// What an empty references or workspace-symbol answer covers.
@@ -1395,6 +1588,7 @@ pub struct HierarchyItem {
 
 /// Why a client-supplied [`HierarchyItem`] was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum InvalidHierarchyItem {
     /// The item's `range` is invalid.
     #[error("invalid hierarchy item range: {0}")]
@@ -1771,6 +1965,7 @@ impl ServerText for LocationsResult {
             truncated: _,
             positions_degraded: _,
             enrichment: _,
+            workspace_root: _,
         } = self;
         locations.redact_server_text(redactions);
     }
@@ -1793,10 +1988,22 @@ impl ServerText for Diagnostic {
             severity: _,
             message,
             code,
+            source,
+            tags: _,
+            code_description_href,
+            related_information,
         } = self;
         redactions.redact_in_place(message);
-        if let Some(code) = code {
-            redactions.redact_in_place(code);
+        for text in [code, source].into_iter().flatten() {
+            redactions.redact_in_place(text);
+        }
+        // Links and locations are kept, as for `Location::uri`.
+        if let Some(href) = code_description_href {
+            redactions.note_payload(href);
+        }
+        for RelatedDiagnostic { location, message } in related_information {
+            location.redact_server_text(redactions);
+            redactions.redact_in_place(message);
         }
     }
 }
@@ -2409,6 +2616,17 @@ mod tests {
                 severity: ReportedSeverity::Error,
                 message: format!("bad {SECRET}"),
                 code: Some(format!("E-{SECRET}")),
+                source: Some(format!("lint-{SECRET}")),
+                tags: Vec::new(),
+                code_description_href: None,
+                related_information: vec![RelatedDiagnostic {
+                    location: Location {
+                        uri: LocationUri::Absolute("file:///ws/a.rs".into()),
+                        range: range(),
+                        out_of_workspace: false,
+                    },
+                    message: format!("see {SECRET}"),
+                }],
             }],
             edit: Some(WorkspaceEditDescription {
                 changes: vec![WorkspaceChange::Edit(DocumentChanges {
@@ -2604,6 +2822,10 @@ mod tests {
                 severity: ReportedSeverity::Error,
                 message: format!("echo {SECRET}"),
                 code: None,
+                source: None,
+                tags: Vec::new(),
+                code_description_href: None,
+                related_information: Vec::new(),
             })],
             positions_degraded: None,
             enrichment: None,
@@ -2837,5 +3059,126 @@ mod tests {
         assert!(text.ends_with("... (truncated)"), "{text}");
         assert!(text.len() <= MAX_COLLAPSED_TEXT_BYTES + "... (truncated)".len());
         assert_eq!(result.regions[1].collapsed_text.as_deref(), Some("short"));
+    }
+}
+
+#[cfg(test)]
+mod relativize_tests {
+    use super::super::source::NavigationLocation;
+    use super::*;
+    use crate::bridge::state::path_to_uri;
+
+    fn found(uris: &[String]) -> LocationsResult {
+        let start = Position2D::at(1, 1);
+        LocationsResult {
+            locations: uris
+                .iter()
+                .map(|uri| {
+                    ContextualLocation::from(NavigationLocation::from(Location {
+                        uri: LocationUri::Absolute(uri.as_str().into()),
+                        range: Range { start, end: start },
+                        out_of_workspace: false,
+                    }))
+                })
+                .collect(),
+            truncated: false,
+            positions_degraded: None,
+            enrichment: None,
+            workspace_root: None,
+        }
+    }
+
+    fn uris(result: &LocationsResult) -> Vec<&str> {
+        result
+            .locations
+            .iter()
+            .map(|found| found.inner.location.uri.as_str())
+            .collect()
+    }
+
+    fn uri_of(path: &Path) -> String {
+        path_to_uri(path).unwrap().as_ref().to_owned()
+    }
+
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn test_relativize_entries_resolve_back_to_the_server_uri() {
+        let (_dir, root) = workspace();
+        let originals: Vec<String> = [
+            "a.rs",
+            "src/with space.rs",
+            "src/#hash.rs",
+            "100%.rs",
+            "é/ü.rs",
+        ]
+        .iter()
+        .map(|name| uri_of(&root.join(name)))
+        .chain([format!(
+            "{}a%3Ab.rs",
+            Url::from_directory_path(&root).unwrap()
+        )])
+        .collect();
+        let mut result = found(&originals);
+
+        result.relativize(&WorkspaceRoots::for_test(vec![root], Vec::new()));
+
+        let base = Url::parse(result.workspace_root.as_deref().unwrap()).unwrap();
+        for (entry, original) in uris(&result).iter().zip(&originals) {
+            assert!(!entry.starts_with("file:"), "{entry}");
+            assert_eq!(base.join(entry).unwrap().as_str(), original);
+        }
+    }
+
+    #[test]
+    fn test_relativize_keeps_what_a_reference_cannot_spell() {
+        let (_dir, root) = workspace();
+        let base = Url::from_directory_path(&root).unwrap();
+        let originals = vec![
+            format!("{base}a:b.rs"),
+            format!("{base}x/%2E%2E/y.rs"),
+            format!("{base}x//y.rs"),
+            format!("{base}y.rs?q"),
+            "untitled:y".to_owned(),
+        ];
+        let mut result = found(&originals);
+
+        result.relativize(&WorkspaceRoots::for_test(vec![root], Vec::new()));
+
+        assert_eq!(uris(&result), originals);
+        assert_eq!(result.workspace_root, None);
+    }
+
+    #[test]
+    fn test_relativize_states_the_first_configured_owning_root_once() {
+        let (_first, first) = workspace();
+        let (_second, second) = workspace();
+        let roots = WorkspaceRoots::for_test(vec![first.clone(), second.clone()], Vec::new());
+        let originals = vec![uri_of(&second.join("b.rs")), uri_of(&first.join("a.rs"))];
+        let mut result = found(&originals);
+
+        result.relativize(&roots);
+        result.relativize(&roots);
+
+        assert_eq!(uris(&result), [originals[0].as_str(), "a.rs"]);
+        let first = Url::from_directory_path(first).unwrap();
+        assert_eq!(result.workspace_root, Some(first.into()));
+    }
+
+    #[test]
+    fn test_relativize_leaves_out_of_workspace_locations_absolute() {
+        let (_dir, root) = workspace();
+        let originals = vec![uri_of(&root.join("a.rs"))];
+        let mut result = found(&originals);
+        result.locations[0].inner.location.out_of_workspace = true;
+
+        result.relativize(&WorkspaceRoots::for_test(vec![root], Vec::new()));
+
+        assert_eq!(uris(&result), originals);
+        assert_eq!(result.workspace_root, None);
     }
 }

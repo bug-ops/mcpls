@@ -28,7 +28,7 @@ pub(crate) use indexing::{
 pub use indexing::{IndexingPolicy, IndexingState};
 pub(crate) use notifications::{
     BoundedDiagnostics, DiagnosticsKey, MAX_DIAGNOSTIC_ENTRIES, PushWrite, diagnostics_cache_key,
-    on_lifecycle,
+    on_lifecycle, on_lifecycle_locked,
 };
 pub use notifications::{
     DiagnosticInfo, DiagnosticSources, LogEntry, LogLevel, NotificationCache, ReportedSeverity,
@@ -56,18 +56,18 @@ pub use translator::{
     FoldingRangesResult, FoldingRegion, FormatDocumentResult, HierarchyItem, HoverResult,
     IndentationRequest, IndexCoverage, InvalidHierarchyItem, InvalidKindFilter, InvalidPosition,
     InvalidRange, InvalidTabSize, InvalidTextField, ItemIndex, KindFilter, KindFilterField,
-    KindFilterInput, Location, LocationContext, LocationsResult, MAX_COLLAPSED_TEXT_BYTES,
-    MAX_NEW_NAME_LENGTH, MAX_POSITION_VALUE, MAX_RANGE_LINES, MAX_RESTART_SERVER_IDS,
-    MAX_SELECTION_CHAIN, MAX_SERVER_ID_BYTES, MAX_SYMBOL_NAME_BYTES, MAX_TAB_SIZE,
-    MAX_TRIGGER_CHARACTER_BYTES, MAX_WORKSPACE_QUERY_BYTES, MemberStatus, MemberSupport,
-    NavigationLocation, NewName, NotComputedReason, NotStartedReason, Position, Position2D,
-    PositionDegradation, PositionRange, PositionSource, PrepareRenameOutcome, PrepareRenameResult,
-    Range, ReferencesResult, RejectedKindFilter, Rejection, RenameResult, ResolvedSymbol,
-    ResolvedTarget, RestartFailure, RestartOutcome, RestartServerResult, RestartTarget,
-    ResultContext, RouteSupport, SelectionRangesResult, ServerIds, ServerIdsError,
-    ServerRestartEntry, SourceOutcome, SourceSkipReason, Symbol, SymbolFidelity, SymbolKindFilter,
-    SymbolName, SymbolQuery, SymbolTarget, TabSize, TextEdit, TextField, Translator,
-    TypeHierarchyResult, UnavailableReason, WorkspaceChange, WorkspaceQuery,
+    KindFilterInput, Location, LocationContext, LocationUri, LocationsResult,
+    MAX_COLLAPSED_TEXT_BYTES, MAX_NEW_NAME_LENGTH, MAX_POSITION_VALUE, MAX_RANGE_LINES,
+    MAX_RESTART_SERVER_IDS, MAX_SELECTION_CHAIN, MAX_SERVER_ID_BYTES, MAX_SYMBOL_NAME_BYTES,
+    MAX_TAB_SIZE, MAX_TRIGGER_CHARACTER_BYTES, MAX_WORKSPACE_QUERY_BYTES, MemberStatus,
+    MemberSupport, NavigationLocation, NewName, NotComputedReason, NotStartedReason, Position,
+    Position2D, PositionDegradation, PositionRange, PositionSource, PrepareRenameOutcome,
+    PrepareRenameResult, Range, ReferencesResult, RejectedKindFilter, Rejection, RelativeUri,
+    RenameResult, ResolvedSymbol, ResolvedTarget, RestartFailure, RestartOutcome,
+    RestartServerResult, RestartTarget, ResultContext, RouteSupport, SelectionRangesResult,
+    ServerIds, ServerIdsError, ServerRestartEntry, SourceOutcome, SourceSkipReason, Symbol,
+    SymbolFidelity, SymbolKindFilter, SymbolName, SymbolQuery, SymbolTarget, TabSize, TextEdit,
+    TextField, Translator, TypeHierarchyResult, UnavailableReason, WorkspaceChange, WorkspaceQuery,
 };
 pub(crate) use translator::{
     CallHierarchyPrepareResult, CodeActionsResult, DiagnosticsRole, IncomingCallsResult,

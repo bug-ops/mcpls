@@ -42,8 +42,9 @@ use tracing::{debug, warn};
 use super::resources::{CanonicalForm, PublishedDiagnosticsUri};
 use super::workspace_roots::{CanonicalizeFn, Unresolved, canonicalize_existing_prefix};
 use super::{WorkspaceRoots, lexically_normalize, uri_to_path};
-use crate::error::ErrorChain;
+use crate::error::{BackgroundTask, ErrorChain};
 use crate::lsp::BoundedUri;
+use crate::util::on_blocking_pool;
 
 /// Maximum canonicalizations running concurrently for one resolver.
 pub const RESOLVE_CONCURRENCY: usize = 8;
@@ -357,7 +358,7 @@ async fn canonicalize_blocking(
     canonicalize: Arc<CanonicalizeFn>,
     slow_logged: Arc<AtomicBool>,
 ) -> Result<PathBuf, Unresolved> {
-    tokio::task::spawn_blocking(move || {
+    on_blocking_pool(BackgroundTask::PublishedPathResolution, move || {
         let started = Instant::now();
         let outcome = canonicalize_existing_prefix(&path, canonicalize.as_ref());
         if started.elapsed() > SLOW_CANONICALIZE && !slow_logged.swap(true, Ordering::Relaxed) {
@@ -370,7 +371,7 @@ async fn canonicalize_blocking(
         outcome
     })
     .await
-    .unwrap_or_else(|join| Err(Unresolved::Transient(io::Error::other(join.to_string()))))
+    .unwrap_or_else(|cancelled| Err(Unresolved::Transient(io::Error::other(cancelled))))
 }
 
 /// A diagnostics-bearing [`Publication`] for `uri`.

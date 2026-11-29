@@ -15,14 +15,16 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
 
 use super::Translator;
 use super::respawn::{BackoffPolicy, RespawnConfig};
 use super::servers::{Backend, Phase};
 use crate::bridge::indexing::IndexingReset;
-use crate::bridge::{DiagnosticsKey, IndexingState, NotificationCache};
+use crate::bridge::{
+    DiagnosticsKey, IndexingState, NotificationCache, on_lifecycle, on_lifecycle_locked,
+};
 use crate::config::{LanguageId, ServerId};
 use crate::error::{Error, ErrorChain, Result};
 use crate::lsp::{ExitGrace, LspNotification};
@@ -53,6 +55,7 @@ pub const MAX_SERVER_ID_BYTES: usize = 256;
 
 /// Why a list of server ids was rejected by [`ServerIds::try_new`] or [`ServerIds::parse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ServerIdsError {
     /// No ids were given.
     #[error("`servers` must not be empty")]
@@ -377,6 +380,57 @@ impl NotificationReceivers {
             lifecycle,
             pinned_tsserver,
         }
+    }
+
+    /// Applies every lifecycle frame already buffered to `cache`, through the
+    /// same steps as the consumer, without waiting for more.
+    ///
+    /// Run before the server becomes visible, so a readiness signal read during
+    /// the handshake is known to the first request (#1017). The caller has set
+    /// the server's indexing policy.
+    pub(crate) fn drain_buffered_lifecycle(
+        &mut self,
+        cache: &mut NotificationCache,
+        id: &ServerId,
+    ) {
+        for _ in 0..self.lifecycle.len() {
+            let Ok(notif) = self.lifecycle.try_recv() else {
+                break;
+            };
+            on_lifecycle_locked(cache, id, self.pinned_tsserver.as_deref(), notif);
+        }
+    }
+
+    /// Consumes the lanes without caching diagnostics or messages, forwarding
+    /// only the lifecycle lane to `cache`; with no cache a pinned `tsserver`
+    /// that was ignored is still warned about.
+    ///
+    /// The forwarder has no cancellation hook, so it runs until its channel
+    /// closes or the returned handle is aborted.
+    pub(crate) fn spawn_discarding(
+        self,
+        id: ServerId,
+        cache: Option<Arc<Mutex<NotificationCache>>>,
+    ) -> AbortHandle {
+        let Self {
+            notifications,
+            mut lifecycle,
+            pinned_tsserver,
+        } = self;
+        // Dropping the mailbox reader makes the writer stop buffering; only the
+        // log/showMessage channel needs draining.
+        let crate::lsp::NotificationInbox {
+            mut messages,
+            publishes,
+        } = notifications;
+        drop(publishes);
+        tokio::spawn(async move { while messages.recv().await.is_some() {} });
+        let forwarder = tokio::spawn(async move {
+            while let Some(notif) = lifecycle.recv().await {
+                on_lifecycle(cache.as_deref(), &id, pinned_tsserver.as_deref(), notif).await;
+            }
+        });
+        forwarder.abort_handle()
     }
 }
 
@@ -941,6 +995,39 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    /// #1017: the frames read before a server is visible reach the tracker
+    /// without waiting for a consumer, and nothing is left buffered.
+    #[tokio::test]
+    async fn test_drain_applies_every_buffered_lifecycle_frame() {
+        let (_messages, messages) = mpsc::channel(1);
+        let (lifecycle_tx, lifecycle) = mpsc::channel(4);
+        for quiescent in [false, true] {
+            lifecycle_tx
+                .try_send(LspNotification::Other {
+                    method: "experimental/serverStatus".into(),
+                    params: Some(serde_json::json!({"quiescent": quiescent})),
+                })
+                .unwrap();
+        }
+        let mut receivers = NotificationReceivers::new(
+            crate::lsp::ServerLanes {
+                notifications: crate::lsp::NotificationInbox::new(
+                    messages,
+                    crate::lsp::PublishReader::closed(),
+                ),
+                lifecycle,
+            },
+            None,
+        );
+        let mut cache = NotificationCache::new();
+        let id = ServerId::from_static("rust");
+
+        receivers.drain_buffered_lifecycle(&mut cache, &id);
+
+        assert_eq!(cache.indexing_state(&id), IndexingState::Ready);
+        assert!(receivers.lifecycle.is_empty());
+    }
 
     #[test]
     fn server_ids_drop_repeats_keep_order_and_reject_empty() {

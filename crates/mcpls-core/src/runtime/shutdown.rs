@@ -287,6 +287,10 @@ mod tests {
         use crate::test_lsp::CapturedLogs;
 
         let (release, released) = std::sync::mpsc::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test needs a blocking task that outlives abort"
+        )]
         let handle = tokio::task::spawn_blocking(move || {
             let _ = released.recv();
         });

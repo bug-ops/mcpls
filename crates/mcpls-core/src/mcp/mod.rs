@@ -12,11 +12,13 @@ mod server;
 mod session;
 mod tool_support;
 mod tools;
+mod usage_skill;
 
 pub use server::McplsServer;
 pub use session::SubscriptionRegistry;
 #[cfg(test)]
 pub(crate) use session::{SessionHandle, Target};
+pub use tool_support::McpTool;
 
 // `mcp::tools`'s param structs (e.g. `PositionParams`, `ReferencesParams`)
 // are intentionally not re-exported here: every tool handler in `server.rs`

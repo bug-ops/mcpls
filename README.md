@@ -75,6 +75,8 @@ You:    Find everywhere ApiError::Timeout is handled.
 Claude: [get_references] Found 4 matches: src/handlers/api.rs:89, ...
 ```
 
+Something not answering? Run `mcpls doctor` in the project to see which language servers start and what they support.
+
 Rust projects need no configuration. Other languages and clients are covered in the [book](https://bug-ops.github.io/mcpls/getting-started/minimal-config.html).
 
 ## Features
@@ -90,6 +92,9 @@ Rust projects need no configuration. Other languages and clients are covered in 
 - **Several language servers at once**, started concurrently and stopped with mcpls, with graceful degradation when one fails
 - **stdio by default**, optional HTTP transport with Host and Origin allowlists and resource subscriptions
 - **Untrusted-workspace mode** for analyzing code you do not trust
+- **`mcpls doctor`** checks your language servers without an MCP client
+- **Context control**: expose only the tools you need, and shorten location results to workspace-relative paths
+- **Built-in tool-usage skill** served over MCP, so the assistant can learn how to combine the tools
 - **Single Rust binary**, no runtime dependencies, no `unsafe` code; release archives carry build-provenance attestations
 
 ## Security
@@ -98,7 +103,7 @@ Language servers run code that comes with the workspace, and mcpls does not sand
 
 ## Agent skill
 
-[`skills/mcpls`](skills/mcpls/) is a packaged [Agent Skill](https://agentskills.io/specification) that teaches an AI coding agent to install, configure and run mcpls.
+[`skills/mcpls`](skills/mcpls/) is a packaged [Agent Skill](https://agentskills.io/specification) that teaches an AI coding agent to install, configure and run mcpls. It is separate from the tool-usage skill the running server serves itself.
 
 ## Development
 

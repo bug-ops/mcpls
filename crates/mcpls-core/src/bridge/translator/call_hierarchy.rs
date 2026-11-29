@@ -10,9 +10,9 @@ use super::dto::{
 use super::encoding_ctx::EncodingCtx;
 use super::hierarchy::hierarchy_item_to_mcp;
 use super::navigation::ItemBudget;
-use super::positioned::Positioned;
+use super::positioned::{Positioned, Settled, Settlement};
 use super::routing::PreparedDocument;
-use crate::bridge::{ClientPath, Indexed};
+use crate::bridge::{ClientPath, Indexed, IndexingSignal};
 use crate::error::Result;
 
 /// Convert LSP call hierarchy item to MCP call hierarchy item.
@@ -39,6 +39,7 @@ struct CallWalk {
     calls: Vec<WalkedCall>,
     truncated: bool,
     positions_degraded: Option<PositionDegradation>,
+    indexing: IndexingSignal,
 }
 
 /// An LSP call before conversion: the peer, its ranges, and the document those
@@ -116,20 +117,23 @@ impl Translator {
     pub async fn handle_incoming_calls(
         &self,
         item: CheckedHierarchyItem,
-    ) -> Result<IncomingCallsResult> {
+    ) -> Result<Indexed<IncomingCallsResult>> {
         let walk = self.walk_calls(item, CallDirection::Incoming).await?;
-        Ok(IncomingCallsResult {
-            calls: walk
-                .calls
-                .into_iter()
-                .map(|call| IncomingCall {
-                    from: call.peer,
-                    from_ranges: call.from_ranges,
-                })
-                .collect(),
-            truncated: walk.truncated,
-            positions_degraded: walk.positions_degraded,
-        })
+        Ok(Indexed::new(
+            IncomingCallsResult {
+                calls: walk
+                    .calls
+                    .into_iter()
+                    .map(|call| IncomingCall {
+                        from: call.peer,
+                        from_ranges: call.from_ranges,
+                    })
+                    .collect(),
+                truncated: walk.truncated,
+                positions_degraded: walk.positions_degraded,
+            },
+            walk.indexing,
+        ))
     }
 
     /// Handle outgoing calls request.
@@ -143,20 +147,23 @@ impl Translator {
     pub async fn handle_outgoing_calls(
         &self,
         item: CheckedHierarchyItem,
-    ) -> Result<OutgoingCallsResult> {
+    ) -> Result<Indexed<OutgoingCallsResult>> {
         let walk = self.walk_calls(item, CallDirection::Outgoing).await?;
-        Ok(OutgoingCallsResult {
-            calls: walk
-                .calls
-                .into_iter()
-                .map(|call| OutgoingCall {
-                    to: call.peer,
-                    from_ranges: call.from_ranges,
-                })
-                .collect(),
-            truncated: walk.truncated,
-            positions_degraded: walk.positions_degraded,
-        })
+        Ok(Indexed::new(
+            OutgoingCallsResult {
+                calls: walk
+                    .calls
+                    .into_iter()
+                    .map(|call| OutgoingCall {
+                        to: call.peer,
+                        from_ranges: call.from_ranges,
+                    })
+                    .collect(),
+                truncated: walk.truncated,
+                positions_degraded: walk.positions_degraded,
+            },
+            walk.indexing,
+        ))
     }
 
     /// Resolves, gates and queries one level of calls around `item`.
@@ -165,9 +172,18 @@ impl Translator {
         item: CheckedHierarchyItem,
         direction: CallDirection,
     ) -> Result<CallWalk> {
-        let (raw, ctx, _doc): (Vec<RawCall>, EncodingCtx, PreparedDocument) = match direction {
+        let (raw, ctx, _doc, settlement): (
+            Vec<RawCall>,
+            EncodingCtx,
+            PreparedDocument,
+            Settlement,
+        ) = match direction {
             CallDirection::Incoming => {
-                let Positioned { result, ctx, doc } = self
+                let Positioned {
+                    result: Settled { result, settlement },
+                    ctx,
+                    doc,
+                } = self
                     .item_request::<lsp_types::CallHierarchyIncomingCallsRequest>(item)
                     .await?;
                 let raw = result
@@ -181,10 +197,14 @@ impl Translator {
                         from_ranges: call.from_ranges,
                     })
                     .collect();
-                (raw, ctx, doc)
+                (raw, ctx, doc, settlement)
             }
             CallDirection::Outgoing => {
-                let Positioned { result, ctx, doc } = self
+                let Positioned {
+                    result: Settled { result, settlement },
+                    ctx,
+                    doc,
+                } = self
                     .item_request::<lsp_types::CallHierarchyOutgoingCallsRequest>(item)
                     .await?;
                 let source_uri = doc.uri().clone();
@@ -199,7 +219,7 @@ impl Translator {
                         from_ranges: call.from_ranges,
                     })
                     .collect();
-                (raw, ctx, doc)
+                (raw, ctx, doc, settlement)
             }
         };
 
@@ -222,6 +242,7 @@ impl Translator {
         }
 
         Ok(CallWalk {
+            indexing: settlement.into(),
             calls,
             truncated: budget.truncated(),
             positions_degraded: ctx.positions_degraded(),
@@ -599,7 +620,7 @@ mod tests {
             .expect("handler call should not hang")
             .unwrap()
             .unwrap();
-        assert!(result.calls.is_empty());
+        assert!(result.result.calls.is_empty());
     }
 
     /// Per the LSP spec, an incoming call's `fromRanges` are ranges within
@@ -696,8 +717,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(result.calls.len(), 1);
-        let from_range = &result.calls[0].from_ranges[0];
+        assert_eq!(result.result.calls.len(), 1);
+        let from_range = &result.result.calls[0].from_ranges[0];
         assert_eq!(
             from_range.end.character().get(),
             3,
@@ -706,7 +727,7 @@ mod tests {
              latter"
         );
         assert!(
-            !result.calls[0].from.out_of_workspace,
+            !result.result.calls[0].from.out_of_workspace,
             "an in-workspace caller must not be marked out_of_workspace"
         );
     }
@@ -803,8 +824,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(result.calls.len(), 1);
-        let from_range = &result.calls[0].from_ranges[0];
+        assert_eq!(result.result.calls.len(), 1);
+        let from_range = &result.result.calls[0].from_ranges[0];
         assert_eq!(
             from_range.end.character().get(),
             3,
@@ -903,13 +924,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            result.calls.len(),
+            result.result.calls.len(),
             1,
             "an out-of-workspace caller must be returned, not dropped"
         );
-        assert_eq!(result.calls[0].from.uri.as_ref(), outside_uri);
+        assert_eq!(result.result.calls[0].from.uri.as_ref(), outside_uri);
         assert!(
-            result.calls[0].from.out_of_workspace,
+            result.result.calls[0].from.out_of_workspace,
             "an out-of-workspace caller must be marked out_of_workspace"
         );
     }
@@ -999,13 +1020,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            result.calls.len(),
+            result.result.calls.len(),
             1,
             "an out-of-workspace callee must be returned, not dropped"
         );
-        assert_eq!(result.calls[0].to.uri.as_ref(), outside_uri);
+        assert_eq!(result.result.calls[0].to.uri.as_ref(), outside_uri);
         assert!(
-            result.calls[0].to.out_of_workspace,
+            result.result.calls[0].to.out_of_workspace,
             "an out-of-workspace callee must be marked out_of_workspace"
         );
     }

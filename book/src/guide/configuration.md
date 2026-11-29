@@ -163,6 +163,20 @@ tool_prefix = "billing"
 
 With this prefix the tools are named `billing_get_hover`, `billing_get_references`, and so on. A configured `instructions` replaces the built-in guidance entirely.
 
+## Shape what the assistant sees
+
+Two more `[mcp]` keys control how much reaches the model:
+
+```toml
+[mcp]
+# Offer only these tools (or use `disabled = [...]` instead)
+tools = { enabled = ["get_hover", "get_definition", "get_references"] }
+# State the workspace root once instead of in every location
+location_format = "relative"
+```
+
+See [`tools`](../reference/config.md#tools) and [`location_format`](../reference/config.md#location_format) for the rules. Restricting tools saves context; it is not a security boundary.
+
 ## What's Next
 
 Next, learn how to [install and configure the language servers](language-servers.md) for each language.

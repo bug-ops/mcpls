@@ -17,7 +17,7 @@ use super::encoding_ctx::EncodingCtx;
 use super::indentation::{INFERENCE_MAX_LINES, IndentationRequest, infer_indentation};
 use super::kind_filter::CodeActionKindFilter;
 use super::navigation::ItemBudget;
-use super::positioned::{Positioned, budgeted, document_request};
+use super::positioned::{Positioned, Settled, budgeted, document_request};
 use super::routing::{Capability, FileLocalCapability, IndexingGate, PreparedDocument};
 use crate::bridge::{ClientPath, EditUriVerdict, LspLine, WorkspaceRoots};
 use crate::config::ServerId;
@@ -570,8 +570,14 @@ impl Translator {
         position: Position,
         new_name: NewName,
     ) -> Result<RenameResult> {
+        // `Unsettled::Fail` turns an unsettled rename into an error, so the
+        // settlement carries nothing here.
         let Positioned {
-            result: response,
+            result:
+                Settled {
+                    result: response,
+                    settlement: _,
+                },
             ctx,
             doc: _doc,
         } = self

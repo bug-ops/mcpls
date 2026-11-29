@@ -18,6 +18,8 @@ mcpls --log-level debug 2> mcpls-debug.log
 
 From inside the assistant, the `get_server_logs` tool shows what the language servers logged.
 
+From a terminal, [`mcpls doctor`](../reference/cli.md#doctor) checks the configured servers without an MCP client: whether each command is found and starts, and which tools it supports. Run it from the project directory.
+
 ## Installation
 
 ### Command not found: mcpls
@@ -108,6 +110,16 @@ request_timeout_seconds = 60
 
 A single request is retried when the server answers "content modified" (`-32802`): up to 4 attempts with a 3.5 second total backoff, so the worst case for one call is `4 * request_timeout_seconds + 3.5` seconds. Keep `workspace.roots` narrow so the server does not index unrelated directories.
 
+### rename_symbol keeps failing with "still indexing"
+
+`rename_symbol` prefers failing to returning a partial edit, so it fails with `-32050` for as long as the server is loading and reporting progress. Retry after the load ends. A rename right after startup also takes about 2 extra seconds, which is expected ([how these calls wait](../advanced/lifecycle.md#requests-that-wait-for-the-load-to-settle)). If a server reports progress forever, set `indexing = "disabled"` on it, and then check rename results yourself.
+
+A successful rename is still worth a look: a server that loads silently can give a partial edit, and a non-empty `dropped` means [part of the edit was withheld](../tools/refactoring.md#rename_symbol).
+
+### References or call hierarchy results say indexing_in_progress
+
+The server was loading, or mcpls could not tell that it had finished, so the list may be incomplete. Ask again once the load is over.
+
 ### Queries wait after restart_server
 
 After a restart or an automatic respawn, mcpls treats a server that reported readiness before as loading again until its replacement reports ready, or until `indexing_ready_timeout_seconds` passes. This prevents answers from an empty index. Retry after the `-32050` or `-32051` error, lower the timeout, or exempt the server from gating:
@@ -153,6 +165,10 @@ Lines and columns start at 1, and the file must exist under a workspace root. Us
 ### get_diagnostics returns an empty list
 
 Check `availability`. `pending` means the server has not published for the file yet (servers without pull support, such as typescript-language-server, only push); call again after a moment. `evicted` means a publish was dropped; the server's next publish restores it. Only `published` with an empty list means a clean file.
+
+### A tool is missing from the list
+
+Check [`mcp.tools`](../reference/config.md#tools) in the configuration: a tool the operator did not enable is not listed and cannot be called.
 
 ### A tool reports capability_not_advertised
 

@@ -36,6 +36,15 @@ Returns the errors, warnings and hints for one file, merged from a fresh pull re
 
 Severity is `error`, `warning`, `information` or `hint`. Add `context: "enclosing_symbol"` to see which function each diagnostic is in.
 
+A diagnostic also carries these fields when the server provides them. `get_diagnostics`, `get_cached_diagnostics` and `get_code_actions` use the same shape:
+
+| Field | Meaning |
+|-------|---------|
+| `source` | What reported it, such as `ts` or `clippy`; cut at 128 bytes |
+| `tags` | `unnecessary` (unused or unreachable code) and `deprecated`; other tag values are dropped |
+| `code_description_href` | Web page documenting `code`; only `http` and `https` links of reasonable length are passed on |
+| `related_information` | At most 8 entries, each a `location` (marked `out_of_workspace` like a navigation result) and a `message` cut at 1024 bytes |
+
 Read the extra fields before you trust an empty list:
 
 | Field | Values and meaning |
@@ -44,6 +53,8 @@ Read the extra fields before you trust an empty list:
 | `origin` | `pull` when a `textDocument/diagnostic` request answered, `push_cache` when the server has no pull support and the cache alone answered, `cache_after_failed_pull` when the pull failed and the cache answered |
 | `indexing_in_progress` | `true` if the server was still indexing during the read, so early errors may be false and real ones may be missing |
 | `push_notifications_degraded` | `true` if the server crashed and restarted during this session, so push-only diagnostics may be missing until mcpls restarts |
+
+**Hints about unused and deprecated code.** Because mcpls declares tag support, some servers publish hints they would otherwise hold back: pyright reports "is not accessed" and unreachable code with severity `hint` and the tag `unnecessary`, and deprecated uses with `deprecated`. These count against the limit on cached diagnostics. To see only problems, filter on `severity`; `tags` tells the hints apart.
 
 **After an edit.** Once mcpls has re-synced a changed file, a pushed diagnostic from an older version of the file is not listed when the server's pull for the current version no longer reports it, so an error you just fixed does not linger for the 250 to 350 ms a server such as pyright needs to publish again. Only items the same server's pull reported before are dropped: pushed diagnostics that no pull ever reports (clippy results from rust-analyzer, for example) stay. If the pull failed or the server answers only by push, nothing is dropped and the latest push is the answer. Limits: a pushed item without a `source` that no earlier pull covered, and items of a server whose pulls never reported that `source` yet (for example its first pull came back empty), stay until the server publishes again.
 

@@ -650,6 +650,10 @@ async fn test_spawn_creates_its_fds_under_the_spawn_lock() {
     });
     locked_rx.recv().unwrap();
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test observes the join handle while the work is blocked"
+    )]
     let spawning = tokio::task::spawn_blocking(move || {
         ServerProcess::spawn_with(command, &Options::default()).map(drop)
     });

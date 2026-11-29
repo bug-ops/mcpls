@@ -577,18 +577,17 @@ fn decode_publish(params: Option<Value>) -> Result<DecodedPublish, LostPublish> 
 /// payload (`ProgressParams::value` is `serde_json::Value`; `gen-lsp-types`
 /// 0.11.0 has no union type for it).
 ///
-/// Single source of truth for both `LspClient::route` (routes
-/// `begin`/`end` to the lifecycle lane, drops everything else) and
-/// `bridge::indexing::IndexingTracker::observe_progress` (the settle/latch
-/// transition) -- previously each read `value["kind"]` independently, so
-/// the two could silently drift out of sync (Fix 9). No `Report` variant:
-/// a `report` frame is dropped at the transport boundary rather than
-/// classified into a variant here. A frame whose `kind` is missing,
-/// `"report"`, or anything else unrecognized parses to `None`.
+/// Single source of truth for `LspClient::route`, the connection's load window
+/// and `bridge::indexing::IndexingTracker::observe_progress`, so they cannot
+/// drift apart. `Report` frames feed only the load window; they are neither
+/// routed to the lifecycle lane nor read by the tracker. A frame whose `kind`
+/// is missing or unrecognized parses to `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressKind {
     /// A `$/progress` frame with `kind: "begin"`.
     Begin,
+    /// A `$/progress` frame with `kind: "report"`.
+    Report,
     /// A `$/progress` frame with `kind: "end"`.
     End,
 }
@@ -599,9 +598,40 @@ impl ProgressKind {
     pub fn from_value(value: &serde_json::Value) -> Option<Self> {
         match value.get("kind").and_then(Value::as_str) {
             Some("begin") => Some(Self::Begin),
+            Some("report") => Some(Self::Report),
             Some("end") => Some(Self::End),
             _ => None,
         }
+    }
+}
+
+/// Custom notification method rust-analyzer uses to report workspace-load
+/// progress; requires opting in at `initialize`.
+const SERVER_STATUS_METHOD: &str = "experimental/serverStatus";
+
+/// What an `experimental/serverStatus` notification reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerStatusReading {
+    /// `quiescent: false`: indexing is in progress.
+    Loading,
+    /// `quiescent: true`: the initial workspace load is complete.
+    Ready,
+}
+
+impl ServerStatusReading {
+    /// Reads `method` and `params` as a status report; `None` for another
+    /// method or a payload without a boolean `quiescent`.
+    #[must_use]
+    pub fn from_notification(method: &str, params: Option<&Value>) -> Option<Self> {
+        if method != SERVER_STATUS_METHOD {
+            return None;
+        }
+        let quiescent = params?.get("quiescent")?.as_bool()?;
+        Some(if quiescent {
+            Self::Ready
+        } else {
+            Self::Loading
+        })
     }
 }
 

@@ -7,7 +7,7 @@
 //! a spawn for it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,6 +52,9 @@ pub struct StartPlan {
     pub admitted: Vec<ServerInitConfig>,
     /// Applicable servers untrusted mode refused.
     pub refused: Vec<RefusedServer>,
+    /// Positions in `ServerConfig::lsp_servers` of the entries whose project
+    /// markers were not found; ids need not be unique among them.
+    pub not_applicable: BTreeSet<usize>,
 }
 
 impl StartPlan {
@@ -387,8 +390,9 @@ pub fn plan_server_starts(
         config.workspace.heuristics_max_depth,
     );
     let mut plan = StartPlan::default();
-    for lsp_config in &config.lsp_servers {
+    for (position, lsp_config) in config.lsp_servers.iter().enumerate() {
         if !markers.applies_to(lsp_config) {
+            plan.not_applicable.insert(position);
             info!(
                 server = %lsp_config.language_id,
                 command = %lsp_config.command,

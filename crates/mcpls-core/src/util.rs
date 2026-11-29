@@ -15,6 +15,7 @@ use futures::FutureExt as _;
 use tokio::task::JoinHandle;
 
 use crate::config::SizeLimit;
+use crate::error::{BackgroundTask, Error};
 
 /// A byte count that went over its limit.
 ///
@@ -494,15 +495,39 @@ pub fn run_detached<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> impl Future<Output = Result<T, tokio::task::JoinError>> + Send {
     let handle = tokio::spawn(work);
-    async move {
-        match handle.await {
-            Ok(value) => Ok(value),
-            Err(error) => match error.try_into_panic() {
-                Ok(payload) => std::panic::resume_unwind(payload),
-                Err(cancelled) => Err(cancelled),
-            },
-        }
+    async move { handle.await.map_err(resume_panic) }
+}
+
+/// Re-raises a panicked join on the caller; returns `error` only for a task that
+/// was cancelled, which happens when the runtime shuts down.
+pub fn resume_panic(error: tokio::task::JoinError) -> tokio::task::JoinError {
+    match error.try_into_panic() {
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(cancelled) => cancelled,
     }
+}
+
+/// Runs `work` on the blocking pool, the one place that decides what a failed
+/// blocking join means: a panic is re-raised on the caller (the panic hook logs
+/// it once), so it is never read as a retryable or I/O condition.
+///
+/// # Errors
+///
+/// Returns [`Error::TaskFailed`] naming `task` when the runtime shut down and
+/// cancelled the work.
+pub async fn on_blocking_pool<T: Send + 'static>(
+    task: BackgroundTask,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the one wrapper the rule points to"
+    )]
+    let handle = tokio::task::spawn_blocking(work);
+    handle.await.map_err(|source| Error::TaskFailed {
+        task,
+        source: resume_panic(source),
+    })
 }
 
 /// The text of a panic payload, escaped and bounded like every other
@@ -851,6 +876,33 @@ mod tests {
         assert_eq!(counter.record(at(1)), None);
         assert_eq!(counter.record(at(2)), None);
         assert_eq!(counter.record(at(61)), Some(2));
+    }
+
+    /// #659: a panic in the blocking work reaches the caller instead of
+    /// being swallowed by the blocking pool.
+    #[tokio::test]
+    async fn on_blocking_pool_returns_the_value_and_propagates_a_panic() {
+        let task = BackgroundTask::ServerPlanning;
+        assert_eq!(on_blocking_pool(task, || 7).await.unwrap(), 7);
+
+        let panicked = catch_panic(on_blocking_pool(task, || -> u8 {
+            panic!("planning exploded")
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(panicked.message(), "planning exploded");
+    }
+
+    /// #679: the work runs on a blocking-pool thread, not on the caller's.
+    #[tokio::test]
+    async fn on_blocking_pool_runs_off_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let worker = on_blocking_pool(BackgroundTask::ServerPlanning, || {
+            std::thread::current().id()
+        })
+        .await
+        .unwrap();
+        assert_ne!(caller, worker);
     }
 
     #[tokio::test]

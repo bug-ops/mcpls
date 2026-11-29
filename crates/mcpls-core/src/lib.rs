@@ -43,6 +43,7 @@
 
 pub mod bridge;
 pub mod config;
+mod doctor;
 pub mod error;
 mod json_envelope;
 pub mod lsp;
@@ -60,7 +61,7 @@ mod test_lsp;
 #[cfg(test)]
 mod test_support;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use bridge::{NotificationCache, Translator, WorkspaceRoots};
@@ -68,7 +69,13 @@ pub use config::{
     ProjectConfigStatus, ProjectConfigTrust, ServerAllowlist, ServerConfig, WorkspaceTrust,
 };
 use config::{ServerId, ToolRouter};
+pub use doctor::{
+    Applicability, Coverage, CoverageStatus, DoctorReport, InitializeOutcome, LanguageCoverage,
+    ServerReport, ToolStatus, Verdict, doctor,
+};
 pub use error::Error;
+use error::ServerSpawnFailure;
+use lsp::ServerInitConfig;
 use mcp::SubscriptionRegistry;
 use runtime::disk_sweep::{spawn_disk_sweep, stop_disk_sweep};
 use runtime::{StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
@@ -125,31 +132,82 @@ async fn plan_off_runtime(
     redactions: &Arc<redaction::Redactions>,
 ) -> Result<(WorkspaceRoots, StartPlan), Error> {
     let (config, redactions) = (config.clone(), Arc::clone(redactions));
-    on_blocking_pool(move || {
+    util::on_blocking_pool(error::BackgroundTask::ServerPlanning, move || {
         let roots = WorkspaceRoots::from_configured(&config.workspace.roots)?;
         let plan = plan_server_starts(&config, &roots, &redactions);
         Ok((roots, plan))
     })
-    .await
-    .map_err(|source| Error::TaskFailed {
-        task: error::BackgroundTask::ServerPlanning,
-        source,
-    })?
+    .await?
 }
 
-/// Runs `work` on the blocking pool and returns its result, re-raising a panic
-/// in it on the caller. A join that failed for any other reason (the runtime
-/// shutting down cancelled it) is returned as the error.
-pub(crate) async fn on_blocking_pool<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, tokio::task::JoinError> {
-    match tokio::task::spawn_blocking(work).await {
-        Ok(value) => Ok(value),
-        Err(error) => match error.try_into_panic() {
-            Ok(payload) => std::panic::resume_unwind(payload),
-            Err(cancelled) => Err(cancelled),
-        },
-    }
+/// A validated and planned run, before any server is started.
+struct Assembly {
+    /// Router, expected servers and refusals are set; nothing is running.
+    translator: Translator,
+    admitted: Vec<ServerInitConfig>,
+    refusals: Vec<ServerSpawnFailure>,
+    /// Positions in `ServerConfig::lsp_servers` that planning skipped.
+    not_applicable: BTreeSet<usize>,
+    workspace_roots: WorkspaceRoots,
+}
+
+/// Validates `config`, plans its servers and builds the translator over them:
+/// the part of startup [`serve_with`] and [`doctor()`] share.
+async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
+    // A programmatic `ServerConfig` skips the allowlist check the `load_*` functions run.
+    config.validate()?;
+
+    let language_map = config.build_effective_language_map();
+
+    let startup_redactions = Arc::new(redaction::Redactions::for_servers(
+        &config.lsp_servers,
+        lsp::current_environment(),
+    ));
+    let (workspace_roots, mut plan) = plan_off_runtime(config, &startup_redactions).await?;
+    let not_applicable = std::mem::take(&mut plan.not_applicable);
+    let (admitted, refused, refusals) = plan.into_parts();
+
+    // Built over the applicable (post-heuristics) configs only: this is where
+    // #174's workspace-scoped routing rules (duplicate ServerId, conflicting
+    // `handles` claims) are enforced -- a startup error naming the
+    // conflicting `[[lsp_servers]]` entries, not a silent drop.
+    let router = ToolRouter::from_configs(
+        admitted
+            .iter()
+            .map(ServerInitConfig::server_config)
+            .chain(&refused),
+    )?;
+
+    let mut translator = Translator::new()
+        .with_startup_redactions(startup_redactions)
+        .with_resource_limits(config.workspace.resource_limits())
+        .with_workspace_trust(config.workspace_trust.clone())
+        .with_extensions(language_map)
+        .with_file_patterns(
+            config
+                .lsp_servers
+                .iter()
+                .flat_map(|server| server.file_patterns.iter().cloned()),
+        )
+        .with_router(router)
+        .with_indexing_ready_timeout(config.workspace.indexing_ready_timeout_seconds);
+    translator.set_workspace_roots(workspace_roots.clone());
+
+    // Mark applicable servers as "expected" so a tool call that arrives while
+    // its server is still initializing gets a clear "still initializing" error
+    // (instead of "no server configured"), telling the caller to wait and retry.
+    let expected_servers: HashSet<ServerId> =
+        admitted.iter().map(|c| c.server_config().id()).collect();
+    translator.set_expected_servers(expected_servers);
+    translator.record_refusals(&refusals);
+
+    Ok(Assembly {
+        translator,
+        admitted,
+        refusals,
+        not_applicable,
+        workspace_roots,
+    })
 }
 
 /// Start the MCPLS server with an explicit transport.
@@ -224,33 +282,18 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     // through by value rather than re-registered later.
     let shutdown_signal = ShutdownSignal::new();
 
-    // A programmatic `ServerConfig` skips the allowlist check the `load_*` functions run.
-    config.validate()?;
-
-    let language_map = config.build_effective_language_map();
-
-    let startup_redactions = Arc::new(redaction::Redactions::for_servers(
-        &config.lsp_servers,
-        lsp::current_environment(),
-    ));
-    let (workspace_roots, plan) = plan_off_runtime(&config, &startup_redactions).await?;
-    let (applicable_configs, refused, refusals) = plan.into_parts();
+    let Assembly {
+        translator,
+        admitted: applicable_configs,
+        refusals,
+        workspace_roots,
+        not_applicable: _,
+    } = assemble(&config).await?;
 
     info!(
         count = applicable_configs.len(),
         "Attempting to spawn applicable LSP server(s)..."
     );
-
-    // Built over the applicable (post-heuristics) configs only: this is where
-    // #174's workspace-scoped routing rules (duplicate ServerId, conflicting
-    // `handles` claims) are enforced -- a startup error naming the
-    // conflicting `[[lsp_servers]]` entries, not a silent drop.
-    let router = ToolRouter::from_configs(
-        applicable_configs
-            .iter()
-            .map(lsp::ServerInitConfig::server_config)
-            .chain(&refused),
-    )?;
 
     // Built here (rather than alongside `subscription_registry` below) so
     // it can be handed to the translator, which uses it to invalidate a
@@ -260,35 +303,11 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     // cache, so it never contends with a request handler running an
     // in-flight LSP round-trip.
     let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
+    let translator = translator.with_notification_cache(Arc::clone(&notification_cache));
 
-    let mut translator = Translator::new()
-        .with_startup_redactions(Arc::clone(&startup_redactions))
-        .with_resource_limits(config.workspace.resource_limits())
-        .with_workspace_trust(config.workspace_trust.clone())
-        .with_extensions(language_map)
-        .with_file_patterns(
-            config
-                .lsp_servers
-                .iter()
-                .flat_map(|server| server.file_patterns.iter().cloned()),
-        )
-        .with_router(router)
-        .with_notification_cache(Arc::clone(&notification_cache))
-        .with_indexing_ready_timeout(config.workspace.indexing_ready_timeout_seconds);
     // moved, not cloned -- `config`'s last use is above
     let (project_config_status, mcp) = (config.project_config_status, config.mcp);
     let max_concurrent_server_starts = config.workspace.max_concurrent_server_starts;
-    translator.set_workspace_roots(workspace_roots.clone());
-
-    // Mark applicable servers as "expected" so a tool call that arrives while
-    // its server is still initializing gets a clear "still initializing" error
-    // (instead of "no server configured"), telling the caller to wait and retry.
-    let expected_servers: HashSet<ServerId> = applicable_configs
-        .iter()
-        .map(|c| c.server_config().id())
-        .collect();
-    translator.set_expected_servers(expected_servers);
-    translator.record_refusals(&refusals);
 
     // Shared state, built BEFORE LSP initialization so the MCP server can answer
     // `initialize` immediately. LSP servers (which can take minutes to initialize
@@ -397,29 +416,6 @@ mod tests {
         IndexingReadyTimeoutSecs, LanguageId, PositionEncodings, ServerStartConcurrency,
         TimeoutSecs,
     };
-
-    /// #659: a panic in the planning work reaches the caller instead of
-    /// being swallowed by the blocking pool.
-    #[tokio::test]
-    async fn test_on_blocking_pool_returns_the_value_and_propagates_a_panic() {
-        assert_eq!(on_blocking_pool(|| 7).await.unwrap(), 7);
-
-        let panicked =
-            crate::util::catch_panic(on_blocking_pool(|| -> u8 { panic!("planning exploded") }))
-                .await
-                .unwrap_err();
-        assert_eq!(panicked.message(), "planning exploded");
-    }
-
-    /// #679: the work runs on a blocking-pool thread, not on the caller's.
-    #[tokio::test]
-    async fn test_on_blocking_pool_runs_off_the_calling_thread() {
-        let caller = std::thread::current().id();
-        let worker = on_blocking_pool(|| std::thread::current().id())
-            .await
-            .unwrap();
-        assert_ne!(caller, worker);
-    }
 
     // Tests for graceful degradation behavior
     mod graceful_degradation_tests {

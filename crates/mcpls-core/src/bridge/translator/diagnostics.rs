@@ -1,7 +1,7 @@
 //! Diagnostics pull/push merging, cache-derived diagnostics, and server
 //! log/message retrieval.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use lsp_types::{DocumentDiagnosticParams, Uri};
 use tokio::sync::Mutex;
@@ -9,8 +9,8 @@ use tracing::{debug, info};
 
 use super::availability::{DiagnosticsAnswer, DiagnosticsAvailability, DiagnosticsOrigin};
 use super::dto::{
-    Diagnostic, DiagnosticsResult, DocumentDiagnosticsResult, ServerLogsResult,
-    ServerMessagesResult,
+    Diagnostic, DiagnosticTagKind, DiagnosticsResult, DocumentDiagnosticsResult, Location,
+    LocationUri, RelatedDiagnostic, ServerLogsResult, ServerMessagesResult,
 };
 use super::enclosing::{Contextualized, ResultContext};
 use super::encoding_ctx::EncodingCtx;
@@ -29,8 +29,8 @@ use crate::bridge::{
 };
 use crate::config::{ServerId, ToolKind};
 use crate::error::{Error, ErrorChain, Result};
-use crate::lsp::{ConnectionId, UnclassifiedError};
-use crate::util::{lock_std, run_detached};
+use crate::lsp::{BoundedUri, ConnectionId, UnclassifiedError};
+use crate::util::{lock_std, run_detached, truncate_str};
 
 mod sweep;
 #[cfg(test)]
@@ -211,9 +211,14 @@ impl ProbeOutcome {
     }
 }
 
-/// Shared, never-mutated empty `workspace_roots` for an `EncodingCtx` built
-/// where it's documented as never read -- avoids a per-poll `Arc` allocation.
-static EMPTY_WORKSPACE_ROOTS: LazyLock<WorkspaceRoots> = LazyLock::new(WorkspaceRoots::default);
+/// Longest diagnostic `source` returned.
+const MAX_SOURCE_BYTES: usize = 128;
+
+/// Most related locations returned per diagnostic.
+const MAX_RELATED_INFORMATION: usize = 8;
+
+// ASSUMPTION: no existing cap names a related message; this keeps eight of them small.
+const MAX_RELATED_MESSAGE_BYTES: usize = 1024;
 
 /// Convert an LSP diagnostic into the MCP-facing `Diagnostic` shape.
 ///
@@ -230,7 +235,73 @@ pub(super) async fn diagnostic_to_mcp(
         severity: ReportedSeverity::of(diag),
         message: message_as_str(&diag.message).to_string(),
         code: reported_code(diag).map(std::borrow::Cow::into_owned),
+        source: diag
+            .source
+            .as_deref()
+            .map(|source| truncate_str(source, MAX_SOURCE_BYTES)),
+        tags: tag_kinds(diag.tags.as_deref().unwrap_or_default()),
+        code_description_href: diag
+            .code_description
+            .as_ref()
+            .and_then(|description| web_link(&description.href)),
+        related_information: related_to_mcp(
+            diag.related_information.as_deref().unwrap_or_default(),
+            ctx,
+        )
+        .await,
     }
+}
+
+/// A truncated URI would point elsewhere, so a longer one is left out.
+fn within_uri_bound(uri: &Uri) -> Option<&Uri> {
+    (uri.as_ref().len() <= BoundedUri::MAX_BYTES).then_some(uri)
+}
+
+/// `href` when it is a web link. A server must not hand a client a
+/// `javascript:`, `data:` or `file:` link to follow.
+fn web_link(href: &Uri) -> Option<String> {
+    let href = within_uri_bound(href)?.as_ref();
+    let url = url::Url::parse(href).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| href.to_owned())
+}
+
+/// The known tags among `tags`, each once; unknown values are dropped.
+fn tag_kinds(tags: &[lsp_types::DiagnosticTag]) -> Vec<DiagnosticTagKind> {
+    let mut kinds = Vec::new();
+    for tag in tags {
+        let kind = match tag {
+            lsp_types::DiagnosticTag::Unnecessary => DiagnosticTagKind::Unnecessary,
+            lsp_types::DiagnosticTag::Deprecated => DiagnosticTagKind::Deprecated,
+            lsp_types::DiagnosticTag::Custom(_) => continue,
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+async fn related_to_mcp(
+    related: &[lsp_types::DiagnosticRelatedInformation],
+    ctx: &EncodingCtx,
+) -> Vec<RelatedDiagnostic> {
+    let mut converted = Vec::new();
+    for entry in related
+        .iter()
+        .filter(|entry| within_uri_bound(&entry.location.uri).is_some())
+        .take(MAX_RELATED_INFORMATION)
+    {
+        let uri = &entry.location.uri;
+        converted.push(RelatedDiagnostic {
+            location: Location {
+                uri: LocationUri::Absolute(uri.clone()),
+                range: ctx.normalize_range(uri, entry.location.range).await,
+                out_of_workspace: ctx.is_out_of_workspace(uri),
+            },
+            message: truncate_str(&entry.message, MAX_RELATED_MESSAGE_BYTES),
+        });
+    }
+    converted
 }
 
 impl Translator {
@@ -368,6 +439,7 @@ impl Translator {
             diag_info.as_ref(),
             ctx.encoding,
             &self.document_tracker,
+            &self.workspace_roots,
         )
         .await;
         if let Some(e) = failure
@@ -666,18 +738,18 @@ impl Translator {
     /// `encoding` is the negotiated encoding of the server that published
     /// these diagnostics; pass `PositionEncoding::Utf16` when no live server
     /// context is available (e.g. a cache-only read with no resolved owner).
+    /// `workspace_roots` decides which related locations are marked
+    /// out of the workspace.
     #[must_use]
     pub async fn diagnostics_from_cache_entry(
         diag_info: Option<&DiagnosticInfo>,
         encoding: PositionEncoding,
         tracker: &Arc<DocumentTracker>,
+        workspace_roots: &WorkspaceRoots,
     ) -> DiagnosticsResult {
         match diag_info {
             Some(diag_info) => {
-                // Workspace roots are never read here -- see
-                // `EMPTY_WORKSPACE_ROOTS`'s doc.
-                let ctx =
-                    EncodingCtx::new(encoding, tracker.clone(), EMPTY_WORKSPACE_ROOTS.clone());
+                let ctx = EncodingCtx::new(encoding, tracker.clone(), workspace_roots.clone());
                 let mut result = Vec::with_capacity(diag_info.diagnostics.len());
                 for d in &diag_info.diagnostics {
                     result.push(diagnostic_to_mcp(d, &ctx, &diag_info.uri).await);
@@ -819,6 +891,7 @@ mod tests {
             diag_info.as_ref(),
             PositionEncoding::Utf16,
             &test_tracker(),
+            &WorkspaceRoots::default(),
         )
         .await;
         assert_eq!(diags.diagnostics.len(), 0);
@@ -954,6 +1027,7 @@ mod tests {
             diag_info.as_ref(),
             PositionEncoding::Utf16,
             &test_tracker(),
+            &WorkspaceRoots::default(),
         )
         .await;
         assert_eq!(diags.diagnostics.len(), 1);
@@ -1074,6 +1148,7 @@ mod tests {
             diag_info.as_ref(),
             PositionEncoding::Utf16,
             &test_tracker(),
+            &WorkspaceRoots::default(),
         )
         .await;
         assert_eq!(diags.diagnostics.len(), 4);
@@ -1132,6 +1207,7 @@ mod tests {
             diag_info.as_ref(),
             PositionEncoding::Utf16,
             &test_tracker(),
+            &WorkspaceRoots::default(),
         )
         .await;
         assert_eq!(diags.diagnostics.len(), 1);
@@ -1150,6 +1226,67 @@ mod tests {
         assert_matches!(result, Err(Error::FileIo { .. }));
     }
 
+    #[tokio::test]
+    async fn test_diagnostic_to_mcp_bounds_the_extra_fields_and_marks_related_locations() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let inside = path_to_uri(&root.join("a.rs")).unwrap();
+        let outside: Uri = "file:///elsewhere/b.rs".into();
+        let long: Uri = format!("https://e.test/{}", "x".repeat(BoundedUri::MAX_BYTES)).into();
+        let related = |uri: &Uri| lsp_types::DiagnosticRelatedInformation {
+            location: lsp_types::Location {
+                uri: uri.clone(),
+                range: lsp_types::Range::default(),
+            },
+            message: "m".repeat(2 * MAX_RELATED_MESSAGE_BYTES),
+        };
+        let mut entries = vec![related(&long), related(&inside)];
+        entries.extend(std::iter::repeat_n(related(&outside), 20));
+        let diagnostic = lsp_types::Diagnostic {
+            source: Some("s".repeat(2 * MAX_SOURCE_BYTES)),
+            tags: Some(vec![
+                lsp_types::DiagnosticTag::Deprecated,
+                lsp_types::DiagnosticTag::Custom(9),
+                lsp_types::DiagnosticTag::Deprecated,
+            ]),
+            code_description: Some(lsp_types::CodeDescription::new(long.clone())),
+            related_information: Some(entries),
+            message: "x".to_string().into(),
+            ..Default::default()
+        };
+        let ctx = EncodingCtx::new(
+            PositionEncoding::Utf16,
+            test_tracker(),
+            WorkspaceRoots::from_paths(&[root]).unwrap(),
+        );
+
+        let converted = diagnostic_to_mcp(&diagnostic, &ctx, &inside).await;
+
+        assert!(converted.source.unwrap().len() < 2 * MAX_SOURCE_BYTES);
+        assert_eq!(converted.tags, [DiagnosticTagKind::Deprecated]);
+        assert_eq!(converted.code_description_href, None);
+        let related = converted.related_information;
+        assert_eq!(related.len(), MAX_RELATED_INFORMATION);
+        assert!(!related[0].location.out_of_workspace);
+        assert!(related[1].location.out_of_workspace);
+        assert!(related[0].message.len() < 2 * MAX_RELATED_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn test_web_link_keeps_only_http_and_https() {
+        for kept in ["http://e.test/r", "https://e.test/r", "HTTPS://e.test/r"] {
+            assert_eq!(web_link(&kept.into()).as_deref(), Some(kept));
+        }
+        for dropped in [
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///etc/passwd",
+            "relative/rule",
+        ] {
+            assert_eq!(web_link(&dropped.into()), None, "{dropped}");
+        }
+    }
+
     /// #497: a non-UTF-16 server whose document cannot be resolved reports
     /// its positions as degraded, so the merged result carries the flag.
     #[tokio::test]
@@ -1166,6 +1303,7 @@ mod tests {
             Some(&info),
             PositionEncoding::Utf8,
             &test_tracker(),
+            &WorkspaceRoots::default(),
         )
         .await;
 
@@ -1177,6 +1315,7 @@ mod tests {
             Some(&info),
             PositionEncoding::Utf16,
             &test_tracker(),
+            &WorkspaceRoots::default(),
         )
         .await;
         assert_eq!(utf16.positions_degraded, None);

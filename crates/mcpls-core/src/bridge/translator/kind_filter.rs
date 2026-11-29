@@ -116,6 +116,7 @@ impl RejectedKindFilter {
 
 /// Why a kind filter spelling was not accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rejection {
     /// The spelling is longer than [`MAX_SYMBOL_NAME_BYTES`]; it is not kept.
     TooLong {

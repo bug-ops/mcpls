@@ -198,6 +198,7 @@ impl std::fmt::Display for ToolKind {
 
 /// Why a list of tools is not a valid [`ToolSet`].
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InvalidToolSet {
     /// The list was empty.
     #[error("handles cannot be empty (omit `handles` for a catch-all server)")]
@@ -385,7 +386,7 @@ pub enum NoServerReason {
 ///
 /// let mut router = ToolRouter::catch_all([(ServerId::from_static("pyright"), LanguageId::from_static("python"))]);
 /// router.rebind(|_| ServerSettlement::Failed);
-/// assert!(router.resolve("python", ToolKind::Hover).is_none());
+/// assert!(router.resolve(&LanguageId::from_static("python"), ToolKind::Hover).is_none());
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerSettlement {
@@ -613,7 +614,7 @@ impl ToolRouter {
 
     /// The catch-all server configured for `language_id`, if any.
     #[must_use]
-    pub fn catch_all_for(&self, language_id: &str) -> Option<&ServerId> {
+    pub fn catch_all_for(&self, language_id: &LanguageId) -> Option<&ServerId> {
         self.by_language.get(language_id)?.default.as_ref()
     }
 
@@ -622,7 +623,7 @@ impl ToolRouter {
     /// Explicit claims win over the language's catch-all; if neither exists,
     /// returns `None`.
     #[must_use]
-    pub fn resolve(&self, language_id: &str, tool: ToolKind) -> Option<&ServerId> {
+    pub fn resolve(&self, language_id: &LanguageId, tool: ToolKind) -> Option<&ServerId> {
         let routes = self.by_language.get(language_id)?;
         routes.explicit.get(&tool).or(routes.default.as_ref())
     }
@@ -716,7 +717,7 @@ impl ToolRouter {
     /// reports `NoServerForLanguage` exactly as it did before per-tool
     /// routing existed, not `NoServerForTool`.
     #[must_use]
-    pub fn has_language(&self, language_id: &str) -> bool {
+    pub fn has_language(&self, language_id: &LanguageId) -> bool {
         self.by_language
             .get(language_id)
             .is_some_and(|r| r.default.is_some() || !r.explicit.is_empty())
@@ -835,11 +836,11 @@ mod tests {
         ];
         let router = ToolRouter::from_configs(&configs).unwrap();
         assert_eq!(
-            router.resolve("python", ToolKind::Hover),
+            router.resolve(&LanguageId::from_static("python"), ToolKind::Hover),
             Some(&ServerId::from_static("pyright"))
         );
         assert_eq!(
-            router.resolve("python", ToolKind::Diagnostics),
+            router.resolve(&LanguageId::from_static("python"), ToolKind::Diagnostics),
             Some(&ServerId::from_static("pylsp"))
         );
     }
@@ -848,7 +849,10 @@ mod tests {
     fn test_resolve_no_catch_all_unclaimed_is_none() {
         let configs = vec![cfg("python", Some("pyright"), Some(vec![ToolKind::Hover]))];
         let router = ToolRouter::from_configs(&configs).unwrap();
-        assert_eq!(router.resolve("python", ToolKind::Diagnostics), None);
+        assert_eq!(
+            router.resolve(&LanguageId::from_static("python"), ToolKind::Diagnostics),
+            None
+        );
     }
 
     #[test]
@@ -1046,7 +1050,7 @@ mod tests {
         router.rebind_to_registered(&registered);
 
         assert_eq!(
-            router.resolve("python", ToolKind::Hover),
+            router.resolve(&LanguageId::from_static("python"), ToolKind::Hover),
             Some(&ServerId::from_static("pylsp"))
         );
     }
@@ -1063,9 +1067,12 @@ mod tests {
 
         // pyright died, no catch-all exists, and pylsp never claimed Hover:
         // the route must drop rather than conscript pylsp.
-        assert_eq!(router.resolve("python", ToolKind::Hover), None);
         assert_eq!(
-            router.resolve("python", ToolKind::Diagnostics),
+            router.resolve(&LanguageId::from_static("python"), ToolKind::Hover),
+            None
+        );
+        assert_eq!(
+            router.resolve(&LanguageId::from_static("python"), ToolKind::Diagnostics),
             Some(&ServerId::from_static("pylsp"))
         );
     }
@@ -1075,7 +1082,10 @@ mod tests {
         let configs = vec![cfg("rust", None, None)];
         let mut router = ToolRouter::from_configs(&configs).unwrap();
         router.rebind_to_registered(&HashSet::new());
-        assert_eq!(router.resolve("rust", ToolKind::Hover), None);
+        assert_eq!(
+            router.resolve(&LanguageId::from_static("rust"), ToolKind::Hover),
+            None
+        );
         assert_eq!(
             router.resolve_any(ToolKind::Hover),
             Err(NoServerReason::NothingRegistered)
@@ -1083,7 +1093,7 @@ mod tests {
         // A single-server-per-language config whose server fails to spawn
         // must report NoServerForLanguage upstream, not NoServerForTool --
         // has_language must go back to false once every route is dropped.
-        assert!(!router.has_language("rust"));
+        assert!(!router.has_language(&LanguageId::from_static("rust")));
     }
 
     fn explicit_and_catch_all_router() -> ToolRouter {
@@ -1111,7 +1121,7 @@ mod tests {
         });
 
         assert_eq!(
-            router.resolve("rust", ToolKind::Hover),
+            router.resolve(&LanguageId::from_static("rust"), ToolKind::Hover),
             Some(&ServerId::from_static("slow"))
         );
         assert_eq!(
@@ -1131,7 +1141,9 @@ mod tests {
                     pylsp
                 }
             });
-            router.resolve("python", ToolKind::Hover).cloned()
+            router
+                .resolve(&LanguageId::from_static("python"), ToolKind::Hover)
+                .cloned()
         };
 
         let pending_catch_all = settle(ServerSettlement::Failed, ServerSettlement::Pending);
@@ -1163,14 +1175,14 @@ mod tests {
                 };
                 assert_eq!(
                     router
-                        .resolve("python", ToolKind::Hover)
+                        .resolve(&LanguageId::from_static("python"), ToolKind::Hover)
                         .map(ServerId::as_str),
                     hover,
                     "pyright up: {pyright_up}, pylsp up: {pylsp_up}"
                 );
                 assert_eq!(
                     router
-                        .resolve("python", ToolKind::Diagnostics)
+                        .resolve(&LanguageId::from_static("python"), ToolKind::Diagnostics)
                         .map(ServerId::as_str),
                     pylsp_up.then_some("pylsp")
                 );
@@ -1207,8 +1219,8 @@ mod tests {
     fn test_has_language() {
         let configs = vec![cfg("rust", None, None)];
         let router = ToolRouter::from_configs(&configs).unwrap();
-        assert!(router.has_language("rust"));
-        assert!(!router.has_language("python"));
+        assert!(router.has_language(&LanguageId::from_static("rust")));
+        assert!(!router.has_language(&LanguageId::from_static("python")));
     }
 
     #[test]
@@ -1224,11 +1236,11 @@ mod tests {
             ),
         ]);
         assert_eq!(
-            router.resolve("typescript", ToolKind::Hover),
+            router.resolve(&LanguageId::from_static("typescript"), ToolKind::Hover),
             Some(&ServerId::from_static("ts"))
         );
         assert_eq!(
-            router.resolve("typescriptreact", ToolKind::Hover),
+            router.resolve(&LanguageId::from_static("typescriptreact"), ToolKind::Hover),
             Some(&ServerId::from_static("tsx"))
         );
     }

@@ -228,6 +228,13 @@ THEN the chosen option, the measured payload delta and the rejected options with
 | FR-013 | THE chosen option, the measured `tools/list` delta and the trigger rule SHALL be recorded in this spec's Resolution section | must |
 | FR-014 | THE note SHALL NOT change the order, content or count of returned locations or symbols, nor the position conversion applied to them | must |
 
+### Indexing disclosure on references and hierarchy walks (#1019)
+
+| ID | Requirement | Priority |
+|----|-------------|----------|
+| FR-015 | THE results of `get_references`, incoming calls, outgoing calls, supertypes and subtypes SHALL carry the indexing signal that the other disclosed tools carry. `indexing_in_progress` is true exactly WHEN the request could not be settled ([[bridge/006-lsp-indexing-readiness-gate/spec\|bridge/006]] FR-014). No indexing state is sampled after the read: a server's own per-request progress would read as loading for a settling interval and mark complete answers incomplete. It stays separate from the coverage note (FR-008) | must |
+| FR-016 | THE meaning of `indexing_in_progress` SHALL be defined once: the server was loading during the read, or its load state could not be settled, so the result may be incomplete. The shared tool-description note states that full sentence. The schema field description, limited to 100 B, SHALL read "Server loading or unsettled during the read: result may be partial.". `get_references` and the four hierarchy walks state it through the schema field only ([[mcp/014-tools-list-payload-size/spec\|mcp/014]] FR-010) | must |
+
 ## 4. Non-Functional Requirements
 
 | ID | Category | Requirement |
