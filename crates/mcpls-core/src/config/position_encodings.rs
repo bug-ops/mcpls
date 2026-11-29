@@ -8,6 +8,7 @@ use crate::bridge::PositionEncoding;
 
 /// Why a list is not a valid [`PositionEncodings`].
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InvalidPositionEncodings {
     /// The list had no entries.
     #[error("position_encodings cannot be empty")]

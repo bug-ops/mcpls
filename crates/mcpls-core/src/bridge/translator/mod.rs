@@ -188,6 +188,8 @@ pub struct Translator {
     /// overridable via [`Self::with_indexing_ready_timeout`], wired from
     /// `workspace.indexing_ready_timeout_seconds` in `mcpls.toml` (#424).
     indexing_ready_timeout: std::time::Duration,
+    /// How long after `initialized` the first settled request is held back.
+    cold_window: std::time::Duration,
     /// Whether the workspace is trusted; untrusted mode withholds actions
     /// that make a server run project code, such as the sweep's `didSave`.
     workspace_trust: WorkspaceTrust,
@@ -226,6 +228,7 @@ impl Translator {
             wiring: OnceLock::new(),
             clock: Arc::new(SystemClock),
             indexing_ready_timeout: navigation::INDEXING_READY_TIMEOUT,
+            cold_window: positioned::COLD_WINDOW,
             workspace_trust: WorkspaceTrust::default(),
         }
     }
@@ -286,6 +289,15 @@ impl Translator {
     #[must_use]
     pub const fn with_indexing_ready_timeout(mut self, timeout: IndexingReadyTimeoutSecs) -> Self {
         self.indexing_ready_timeout = timeout.as_duration();
+        self
+    }
+
+    /// Replaces [`positioned::COLD_WINDOW`], which tests that do not measure
+    /// it set to zero.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_cold_window(mut self, window: std::time::Duration) -> Self {
+        self.cold_window = window;
         self
     }
 
@@ -483,7 +495,7 @@ impl Translator {
         let catch_all_states: Vec<String> = languages
             .iter()
             .map(|language| {
-                let state = match self.configured_router.catch_all_for(language.as_str()) {
+                let state = match self.configured_router.catch_all_for(language) {
                     None => "no catch-all".to_string(),
                     Some(catch_all) if catch_all == id => "it was the catch-all".to_string(),
                     Some(catch_all) if lock_std(&self.servers).client(catch_all).is_some() => {
@@ -513,7 +525,7 @@ impl Translator {
     /// exposing the router's lock guard outside this module.
     #[must_use]
     pub fn is_diagnostics_route(&self, language_id: &LanguageId, id: &ServerId) -> bool {
-        lock_std(&self.router).resolve(language_id.as_str(), ToolKind::Diagnostics) == Some(id)
+        lock_std(&self.router).resolve(language_id, ToolKind::Diagnostics) == Some(id)
     }
 
     /// Negotiated [`PositionEncoding`] of the registered server `id`, or the
@@ -987,11 +999,11 @@ mod tests {
                 }
 
                 let router = lock_std(&translator.router).clone();
-                for language in ["rust", "python"] {
+                for language in ["rust", "python"].map(LanguageId::from_static) {
                     for tool in ToolKind::ALL.iter().copied() {
                         assert_eq!(
-                            router.resolve(language, tool),
-                            batch.resolve(language, tool),
+                            router.resolve(&language, tool),
+                            batch.resolve(&language, tool),
                             "{language}/{tool:?}, up {up:?}, order {order:?}"
                         );
                     }

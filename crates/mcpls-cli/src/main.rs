@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use mcpls_core::config::ConfigOrigin;
-use mcpls_core::{PanicMessage, ProjectConfigTrust, WorkspaceTrust};
+use mcpls_core::{PanicMessage, ProjectConfigTrust, Verdict, WorkspaceTrust};
 use tokio::runtime::Runtime;
 
 mod args;
 mod logging;
 
-use args::Args;
+use args::{Args, Command};
 // Integration-only dev-dependencies are flagged by `unused_dependencies` under `--lib --bins`.
 #[cfg(test)]
 use {assert_cmd as _, tempfile as _};
@@ -71,8 +71,6 @@ fn main() {
         Err(err) => std::process::exit(Outcome::failed(&err).exit_code()),
     };
 
-    let transport = transport(&args);
-
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -87,10 +85,13 @@ fn main() {
     // Route fatal errors through the tracing subscriber (rather than the
     // default `Result` `Termination` printer) so they honor --log-json too.
     let outcome = block_on_guarded(runtime, async {
-        match run(config, transport).await {
-            Ok(()) => Outcome::Success,
-            Err(err) => Outcome::failed(&err),
-        }
+        let result = match args.command {
+            Some(Command::Doctor) => doctor(config).await,
+            None => run(config, transport(&args))
+                .await
+                .map(|()| Outcome::Success),
+        };
+        result.unwrap_or_else(|err| Outcome::failed(&err))
     });
 
     std::process::exit(outcome.exit_code());
@@ -227,6 +228,19 @@ async fn run(config: mcpls_core::ServerConfig, transport: mcpls_core::Transport)
 
     tracing::info!("mcpls shutdown complete");
     Ok(())
+}
+
+/// Prints the JSON report on stdout; an unhealthy setup is a failed run.
+async fn doctor(config: mcpls_core::ServerConfig) -> Result<Outcome> {
+    let report = Box::pin(mcpls_core::doctor(config))
+        .await
+        .context("doctor failed")?;
+    let json = serde_json::to_string_pretty(&report).context("failed to encode the report")?;
+    writeln!(std::io::stdout().lock(), "{json}").context("failed to write the report")?;
+    Ok(match report.verdict {
+        Verdict::Healthy => Outcome::Success,
+        Verdict::Unhealthy => Outcome::Failure,
+    })
 }
 
 #[cfg(test)]
@@ -449,6 +463,10 @@ mod tests {
         let started = Instant::now();
 
         let outcome = block_on_guarded(test_runtime(), async move {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the test parks a blocking thread and never joins it"
+            )]
             tokio::task::spawn_blocking(move || {
                 let _ = parked_rx.recv();
             });

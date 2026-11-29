@@ -140,13 +140,13 @@ pub(super) fn translator_with_capabilities(
         LanguageId::from_static("rust"),
     );
 
-    let mut translator =
-        Translator::new()
-            .with_extensions(extensions)
-            .with_router(ToolRouter::catch_all([(
-                server_id.clone(),
-                LanguageId::from_static("rust"),
-            )]));
+    let mut translator = Translator::new()
+        .with_cold_window(std::time::Duration::ZERO)
+        .with_extensions(extensions)
+        .with_router(ToolRouter::catch_all([(
+            server_id.clone(),
+            LanguageId::from_static("rust"),
+        )]));
     translator
         .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
 
@@ -172,13 +172,13 @@ pub(super) fn translator_with_capabilities_and_encoding(
         LanguageId::from_static("rust"),
     );
 
-    let mut translator =
-        Translator::new()
-            .with_extensions(extensions)
-            .with_router(ToolRouter::catch_all([(
-                server_id.clone(),
-                LanguageId::from_static("rust"),
-            )]));
+    let mut translator = Translator::new()
+        .with_cold_window(std::time::Duration::ZERO)
+        .with_extensions(extensions)
+        .with_router(ToolRouter::catch_all([(
+            server_id.clone(),
+            LanguageId::from_static("rust"),
+        )]));
     translator
         .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
 

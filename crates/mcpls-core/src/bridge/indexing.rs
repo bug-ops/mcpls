@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::config::ServerId;
-use crate::lsp::types::{PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind};
+use crate::lsp::types::{
+    PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind, ServerStatusReading,
+};
 
 /// How a server's tracked [`IndexingState`] is reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,20 +154,11 @@ enum TrackedIndexing {
     Signalled(Signalled),
 }
 
-/// What a `serverStatus` notification reported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatusReading {
-    /// `quiescent: false`: indexing is in progress.
-    Loading,
-    /// `quiescent: true`: the initial workspace load is complete.
-    Ready,
-}
-
-impl From<StatusReading> for IndexingState {
-    fn from(reading: StatusReading) -> Self {
+impl From<ServerStatusReading> for IndexingState {
+    fn from(reading: ServerStatusReading) -> Self {
         match reading {
-            StatusReading::Loading => Self::Loading,
-            StatusReading::Ready => Self::Ready,
+            ServerStatusReading::Loading => Self::Loading,
+            ServerStatusReading::Ready => Self::Ready,
         }
     }
 }
@@ -185,7 +178,7 @@ impl From<StatusReading> for IndexingState {
 enum Signalled {
     /// Directly authoritative: the reading is the state.
     ServerStatus {
-        reading: StatusReading,
+        reading: ServerStatusReading,
         last_updated: Instant,
     },
     /// Recomputed on every read from the progress bookkeeping.
@@ -240,15 +233,6 @@ impl ProgressEntry {
         }
     }
 }
-
-/// Custom notification method rust-analyzer uses to report workspace-load
-/// progress; requires opting in at `initialize` (see `LspServer::initialize`).
-const SERVER_STATUS_METHOD: &str = "experimental/serverStatus";
-
-/// Boolean field on a [`SERVER_STATUS_METHOD`] payload: `true` once
-/// rust-analyzer's initial workspace load is complete, `false` while it is
-/// still in progress.
-const QUIESCENT_FIELD: &str = "quiescent";
 
 /// Once a `Loading` entry has gone this long without a fresh signal, reads
 /// stop trusting it -- see [`IndexingTracker::state`].
@@ -355,14 +339,10 @@ impl IndexingTracker {
             .is_some_and(ServerIndexing::is_disabled)
     }
 
-    /// Whether a `$/progress` overlap of a request says anything about
-    /// `server_id`'s answer: false when the policy is
-    /// [`IndexingPolicy::Disabled`] or the server reports `serverStatus`,
-    /// which the readiness gate already waits on.
-    pub(crate) fn progress_settles(&self, server_id: &ServerId) -> bool {
-        !self.servers.get(server_id).is_some_and(|server| {
-            server.is_disabled() || server.seen == Some(IndexingSignalSource::ServerStatus)
-        })
+    /// Whether a request to `server_id` waits for its load to settle: false
+    /// only under [`IndexingPolicy::Disabled`].
+    pub(crate) fn settles(&self, server_id: &ServerId) -> bool {
+        !self.is_disabled(server_id)
     }
 
     /// Record a workspace-readiness signal from an unrecognized/custom LSP
@@ -391,13 +371,7 @@ impl IndexingTracker {
         if self.is_disabled(server_id) {
             return;
         }
-        if method != SERVER_STATUS_METHOD {
-            return;
-        }
-        let Some(quiescent) = params
-            .and_then(|p| p.get(QUIESCENT_FIELD))
-            .and_then(serde_json::Value::as_bool)
-        else {
+        let Some(reading) = ServerStatusReading::from_notification(method, params) else {
             return;
         };
 
@@ -405,7 +379,7 @@ impl IndexingTracker {
         let sticky_ready = matches!(
             server.tracked,
             Some(TrackedIndexing::Signalled(Signalled::ServerStatus {
-                reading: StatusReading::Ready,
+                reading: ServerStatusReading::Ready,
                 ..
             }))
         );
@@ -416,11 +390,7 @@ impl IndexingTracker {
         server.seen = Some(IndexingSignalSource::ServerStatus);
         server.log_wait_ended(server_id);
         server.tracked = Some(TrackedIndexing::Signalled(Signalled::ServerStatus {
-            reading: if quiescent {
-                StatusReading::Ready
-            } else {
-                StatusReading::Loading
-            },
+            reading,
             last_updated: Instant::now(),
         }));
     }
@@ -471,6 +441,10 @@ impl IndexingTracker {
         let Some(kind) = ProgressKind::from_value(&params.value) else {
             return;
         };
+        // The gate is begin-anchored; reports feed only the load window.
+        if kind == ProgressKind::Report {
+            return;
+        }
         if let Some(server) = self.servers.get(server_id) {
             match &server.tracked {
                 Some(TrackedIndexing::Signalled(Signalled::ServerStatus { .. })) => return,
@@ -529,6 +503,7 @@ impl IndexingTracker {
                 // Else at PROGRESS_OPEN_CAP already -- deliberately not inserted; `state` fails open instead.
                 entry.empty_since = None;
             }
+            ProgressKind::Report => {}
             ProgressKind::End => {
                 if entry.open.remove(&params.token).is_some() && entry.open.is_empty() {
                     entry.empty_since = Some(now);
@@ -597,7 +572,7 @@ impl IndexingTracker {
                 reading,
                 last_updated,
             } => {
-                if *reading == StatusReading::Loading
+                if *reading == ServerStatusReading::Loading
                     && last_updated.elapsed() >= INDEXING_STALENESS_BOUND
                 {
                     IndexingState::Unknown
@@ -677,23 +652,30 @@ mod tests {
     }
 
     #[test]
-    fn test_progress_settles_unless_disabled_or_server_status() {
+    fn test_every_server_settles_unless_disabled() {
         let mut tracker = IndexingTracker::new();
         let id = test_server();
-        assert!(tracker.progress_settles(&id));
-        tracker.observe_progress(&id, &progress("begin", 1));
-        assert!(tracker.progress_settles(&id));
-        tracker.observe_server_status(
-            &id,
-            SERVER_STATUS_METHOD,
-            Some(&serde_json::json!({ "quiescent": true })),
-        );
-        assert!(!tracker.progress_settles(&id));
-        tracker.reset(&id, IndexingReset::Forget);
-        assert!(!tracker.progress_settles(&id));
+        assert!(tracker.settles(&id));
+        server_status(&mut tracker, &id, true);
+        assert!(tracker.settles(&id));
 
         tracker.set_policy(id.clone(), IndexingPolicy::Disabled);
-        assert!(!tracker.progress_settles(&id));
+        assert!(!tracker.settles(&id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_report_frame_neither_creates_nor_refreshes_an_entry() {
+        let mut tracker = IndexingTracker::new();
+        let id = test_server();
+        tracker.observe_progress(&id, &progress("report", 1));
+        assert_eq!(tracker.state(&id), IndexingState::Unknown);
+
+        tracker.observe_progress(&id, &progress("begin", 1));
+        tokio::time::advance(INDEXING_STALENESS_BOUND / 2).await;
+        tracker.observe_progress(&id, &progress("report", 1));
+        tokio::time::advance(INDEXING_STALENESS_BOUND / 2).await;
+
+        assert_eq!(tracker.state(&id), IndexingState::Unknown);
     }
 
     #[test]

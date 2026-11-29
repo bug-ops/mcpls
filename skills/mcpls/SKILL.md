@@ -106,7 +106,14 @@ no environment variable equivalent.
 | `--http-allowed-origin <ORIGIN>` | — | `MCPLS_HTTP_ALLOWED_ORIGINS` | none | Extra browser origin (`http(s)://host[:port]`, repeatable or comma-separated) accepted besides loopback origins on the bound port. The request's `Host` must be allowed too (`--http-allowed-host`). |
 | `--http-allowed-host <HOST>` | — | `MCPLS_HTTP_ALLOWED_HOSTS` | none | Extra `Host` header value (`host[:port]`, no wildcards, repeatable or comma-separated) accepted besides `localhost`, `127.0.0.1`, `::1` and the bound IP address; without a port any port matches; ports 80, 443 and 0 are rejected (clients omit the default ports). Needed when reaching mcpls by name or when bound to `0.0.0.0`. |
 
-Plus standard `--version` / `--help`. No subcommands.
+Plus standard `--version` / `--help`.
+
+The only subcommand is `doctor`. `mcpls doctor` checks the setup without an MCP client: it
+starts every server a normal run would, shuts it down again and prints a JSON report on
+stdout (`verdict`, and per server its applicability, executable, `initialize` outcome and
+tool coverage). It exits `1` when an admitted server fails to initialize. Options go before
+the subcommand (`mcpls --config mcpls.toml doctor`). It runs the servers, so for code you do
+not trust add `--workspace-trust untrusted`.
 
 ## Registering with an MCP client
 

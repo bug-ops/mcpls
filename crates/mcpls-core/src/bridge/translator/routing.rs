@@ -15,10 +15,12 @@ use crate::bridge::{
 use crate::config::{
     FileKey, LanguageId, NoServerReason, ServerId, ToolKind, ToolRouter, base_language_id,
 };
-use crate::error::{EchoedUri, Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure};
+use crate::error::{
+    BackgroundTask, EchoedUri, Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure,
+};
 use crate::lsp::{LspClient, ProgressMark};
 use crate::spelling::spelled_enum;
-use crate::util::lock_std;
+use crate::util::{lock_std, on_blocking_pool};
 
 /// Total time `Translator::flush_pending_closes` may spend per call.
 const FLUSH_PENDING_CLOSES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -604,21 +606,21 @@ pub(super) enum RouteLookup<T> {
 /// naming that catch-all, the retryable state, rather than a terminal failure.
 pub(super) fn lookup_route<T>(
     candidates: &LanguageCandidates,
-    resolve: impl Fn(&str) -> Option<ServerId>,
+    resolve: impl Fn(&LanguageId) -> Option<ServerId>,
     registered: impl Fn(&ServerId) -> Option<T>,
     is_expected: impl Fn(&ServerId) -> bool,
-    pending_catch_all: impl Fn(&str) -> Option<ServerId>,
+    pending_catch_all: impl Fn(&LanguageId) -> Option<ServerId>,
     startup_failure: impl Fn(&ServerId) -> Option<ServerSpawnFailure>,
 ) -> RouteLookup<T> {
     for language in candidates.iter() {
-        let Some(server_id) = resolve(language.as_str()) else {
+        let Some(server_id) = resolve(language) else {
             continue;
         };
         return if let Some(found) = registered(&server_id) {
             RouteLookup::Registered(server_id, found)
         } else if is_expected(&server_id) {
             RouteLookup::Initializing(server_id)
-        } else if let Some(catch_all) = pending_catch_all(language.as_str()) {
+        } else if let Some(catch_all) = pending_catch_all(language) {
             RouteLookup::Initializing(catch_all)
         } else if let Some(failure) = startup_failure(&server_id) {
             RouteLookup::Failed(Box::new(failure))
@@ -637,7 +639,7 @@ pub(super) fn lookup_route<T>(
 fn pending_catch_all(
     router: &ToolRouter,
     servers: &super::servers::Servers,
-    language: &str,
+    language: &LanguageId,
 ) -> Option<ServerId> {
     router
         .catch_all_for(language)
@@ -769,7 +771,7 @@ pub(super) fn configured_failure<T>(
 ) -> Option<T> {
     candidates
         .iter()
-        .find_map(|lang| failure_of(configured.resolve(lang.as_str(), tool)?))
+        .find_map(|lang| failure_of(configured.resolve(lang, tool)?))
 }
 
 /// Whether `failure` is a refusal by untrusted-workspace mode rather than a
@@ -965,9 +967,7 @@ impl Translator {
                 }
                 let has_language = {
                     let router = lock_std(&self.router);
-                    candidates
-                        .iter()
-                        .any(|lang| router.has_language(lang.as_str()))
+                    candidates.iter().any(|lang| router.has_language(lang))
                 };
                 let language = candidates.language().clone();
                 if has_language {
@@ -1153,7 +1153,7 @@ impl Translator {
         let in_flight = self
             .document_tracker
             .mark_in_flight(validated_path.as_path());
-        let progress_mark = client.progress().mark();
+        let progress_mark = client.load_window().mark();
         // Drained unconditionally, before propagating `ensure_open`'s
         // result: even on its error path (e.g. a `didOpen`/`didChange`
         // notify failure), `DocumentTracker::open` may already have evicted
@@ -1208,7 +1208,11 @@ impl Translator {
     /// dropped, which [`Self::take_vanished`] also yields for announcement.
     pub(crate) async fn prune_vanished_documents(&self) -> Vec<PathBuf> {
         let candidates = self.next_vanish_candidates();
-        let gone = match tokio::task::spawn_blocking(move || missing_paths(candidates)).await {
+        let checked = on_blocking_pool(BackgroundTask::VanishedFileCheck, move || {
+            missing_paths(candidates)
+        })
+        .await;
+        let gone = match checked {
             Ok(gone) => gone,
             Err(error) => {
                 tracing::warn!(error = %ErrorChain(&error), "checking for vanished files failed");

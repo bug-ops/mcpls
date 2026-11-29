@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Why a path received from a client is not a usable file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum InvalidClientPath {
     /// The path is empty.
     #[error("file path is empty")]

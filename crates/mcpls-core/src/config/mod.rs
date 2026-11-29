@@ -23,7 +23,7 @@ pub(crate) mod text_newtype;
 mod trust;
 mod workspace_root;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 
@@ -66,6 +66,7 @@ pub use workspace_root::{ConfiguredRoot, InvalidWorkspaceRoot};
 
 use crate::bridge::{ResourceLimits, WorkspaceRoots, probe_root};
 use crate::error::{ConfigError, Error, Result, TomlParseError};
+use crate::mcp::McpTool;
 use crate::util::{OpenRegularFileError, ReadBoundedError, RegularFile};
 
 /// Maps file extensions to LSP language identifiers.
@@ -178,6 +179,137 @@ pub struct McpConfig {
     /// names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_prefix: Option<ToolPrefix>,
+
+    /// Restricts which tools are listed, callable and reported. Omit to
+    /// expose every tool. Fixed for the life of the process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolSelection>,
+
+    /// How the location tools spell the document of each location.
+    #[serde(default, skip_serializing_if = "LocationFormat::is_default")]
+    pub location_format: LocationFormat,
+}
+
+impl McpConfig {
+    /// Whether [`Self::tools`] leaves `tool` available.
+    pub(crate) fn exposes(&self, tool: McpTool) -> bool {
+        match &self.tools {
+            None => true,
+            Some(ToolSelection::Enabled(enabled)) => enabled.0.contains(&tool),
+            Some(ToolSelection::Disabled(disabled)) => !disabled.0.contains(&tool),
+        }
+    }
+}
+
+/// The `[mcp] location_format` setting: how `get_definition`, `get_references`,
+/// `go_to_implementation`, `go_to_type_definition` and `go_to_declaration`
+/// spell a location's `uri`.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::config::{LocationFormat, ServerConfig};
+///
+/// let config: ServerConfig =
+///     toml::from_str("[mcp]\nlocation_format = \"relative\"").unwrap();
+/// assert_eq!(config.mcp.location_format, LocationFormat::Relative);
+/// assert_eq!(LocationFormat::default(), LocationFormat::Uri);
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LocationFormat {
+    /// Every location carries the URI the language server sent.
+    #[default]
+    Uri,
+    /// Locations under one workspace root are relative to it, and the root is
+    /// stated once in `workspace_root`.
+    Relative,
+}
+
+impl LocationFormat {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `skip_serializing_if` requires `fn(&T) -> bool`"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A validated `[mcp] tools` setting: exactly one of `enabled = [...]` or
+/// `disabled = [...]`, naming tools without the configured prefix.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::config::{ServerConfig, ToolSelection};
+///
+/// let config: ServerConfig =
+///     toml::from_str("[mcp]\ntools = { enabled = [\"get_hover\"] }").unwrap();
+/// assert!(matches!(config.mcp.tools, Some(ToolSelection::Enabled(_))));
+/// assert!(toml::from_str::<ServerConfig>("[mcp]\ntools = { enabled = [] }").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "RawToolSelection")]
+#[non_exhaustive]
+pub enum ToolSelection {
+    /// Only these tools are exposed.
+    Enabled(EnabledTools),
+    /// Every tool except these is exposed.
+    Disabled(DisabledTools),
+}
+
+/// The non-empty set of tools named by `enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnabledTools(BTreeSet<McpTool>);
+
+/// The set of tools named by `disabled`, which never covers every tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DisabledTools(BTreeSet<McpTool>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawToolSelection {
+    enabled: Option<BTreeSet<McpTool>>,
+    disabled: Option<BTreeSet<McpTool>>,
+}
+
+impl TryFrom<RawToolSelection> for ToolSelection {
+    type Error = InvalidToolSelection;
+
+    fn try_from(raw: RawToolSelection) -> std::result::Result<Self, Self::Error> {
+        match (raw.enabled, raw.disabled) {
+            (Some(_), Some(_)) => Err(InvalidToolSelection::Both),
+            (None, None) => Err(InvalidToolSelection::Neither),
+            (Some(enabled), None) if enabled.is_empty() => {
+                Err(InvalidToolSelection::NothingEnabled)
+            }
+            (Some(enabled), None) => Ok(Self::Enabled(EnabledTools(enabled))),
+            (None, Some(disabled)) if disabled.len() == McpTool::ALL.len() => {
+                Err(InvalidToolSelection::EverythingDisabled)
+            }
+            (None, Some(disabled)) => Ok(Self::Disabled(DisabledTools(disabled))),
+        }
+    }
+}
+
+/// Why a `[mcp] tools` table is not a valid [`ToolSelection`].
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidToolSelection {
+    /// Both `enabled` and `disabled` were given.
+    #[error("mcp.tools takes either `enabled` or `disabled`, not both")]
+    Both,
+    /// Neither `enabled` nor `disabled` was given.
+    #[error("mcp.tools needs `enabled` or `disabled` (omit `tools` to expose every tool)")]
+    Neither,
+    /// `enabled` was an empty list.
+    #[error("mcp.tools.enabled cannot be empty (omit `tools` to expose every tool)")]
+    NothingEnabled,
+    /// `disabled` named every tool.
+    #[error("mcp.tools.disabled cannot name every tool")]
+    EverythingDisabled,
 }
 
 /// Maximum byte length of a configured [`McpConfig::title`].
@@ -3385,6 +3517,43 @@ mod tests {
     // ------------------------------------------------------------------
     // ToolPrefix tests
     // ------------------------------------------------------------------
+
+    #[test]
+    fn test_tool_selection_rejects_what_it_cannot_apply() {
+        let every_tool: Vec<String> = McpTool::ALL
+            .iter()
+            .map(|tool| format!("\"{}\"", tool.name()))
+            .collect();
+        for (tools, reason) in [
+            ("{}".to_owned(), "needs `enabled` or `disabled`"),
+            ("{ enabled = [] }".to_owned(), "cannot be empty"),
+            (
+                "{ enabled = [\"get_hover\"], disabled = [] }".to_owned(),
+                "not both",
+            ),
+            (
+                format!("{{ disabled = [{}] }}", every_tool.join(",")),
+                "cannot name every tool",
+            ),
+            ("{ enabled = [\"nope\"] }".to_owned(), "unknown tool `nope`"),
+        ] {
+            let error = toml::from_str::<McpConfig>(&format!("tools = {tools}")).unwrap_err();
+            assert!(error.to_string().contains(reason), "{tools}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_tool_selection_round_trips_and_applies() {
+        let config: McpConfig =
+            toml::from_str("tools = { disabled = [\"restart_server\", \"restart_server\"] }")
+                .unwrap();
+
+        let reloaded: McpConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+
+        assert_eq!(reloaded.tools, config.tools);
+        assert!(!config.exposes(McpTool::RestartServer));
+        assert!(config.exposes(McpTool::GetHover));
+    }
 
     #[test]
     fn test_tool_prefix_accepts_valid_and_round_trips() {

@@ -170,6 +170,7 @@ THEN it is answered without a fixed delay beyond what a cold start of that serve
 | FR-009 | THE existing indexing-readiness behavior of a cold start SHALL NOT change | must |
 | FR-010 | THE diagnostics tools SHALL keep reporting `indexing_in_progress` and SHALL report it as true for a replacement in the FR-001 state | should |
 | FR-011 | THE playbook and the coverage status for restart under `.local/testing/` SHALL gain the case "query immediately after restart" and be reset | must |
+| FR-012 | WHEN a replacement is committed by restart or respawn THE SYSTEM SHALL apply the lifecycle frames already read from the new process to the tracker before the replacement is swapped in: within the same cache guard, right after the reset of FR-001 and before the notification consumer starts, without awaiting (#1017; see [[bridge/006-lsp-indexing-readiness-gate/spec\|bridge/006]] FR-018). The replacement also starts a new cold window (bridge/006 FR-016) | must |
 
 ## 4. Non-Functional Requirements
 

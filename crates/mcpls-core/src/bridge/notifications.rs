@@ -17,6 +17,7 @@ use crate::bridge::{
     DiagnosticsAvailability, DocumentTracker, DocumentVersion, Opening, uri_to_path,
 };
 use crate::config::{BoundedText, ServerId};
+use crate::lsp::tsserver_pin::warn_if_pin_ignored;
 use crate::util::{WarnLimiter, truncate_string};
 
 mod bounds;
@@ -2238,11 +2239,10 @@ impl NotificationCache {
         self.indexing.set_policy(server_id, policy);
     }
 
-    /// Whether a `$/progress` overlap of a request to `server_id` is worth
-    /// waiting out -- see
-    /// [`crate::bridge::indexing::IndexingTracker::progress_settles`].
-    pub(crate) fn progress_settles(&self, server_id: &ServerId) -> bool {
-        self.indexing.progress_settles(server_id)
+    /// Whether a request to `server_id` waits for its load to settle -- see
+    /// [`crate::bridge::indexing::IndexingTracker::settles`].
+    pub(crate) fn settles(&self, server_id: &ServerId) -> bool {
+        self.indexing.settles(server_id)
     }
 
     /// Current tracked workspace-indexing readiness for `server_id`.
@@ -2706,10 +2706,24 @@ pub async fn on_lifecycle(
     pinned_tsserver: Option<&std::path::Path>,
     notif: crate::lsp::LspNotification,
 ) {
-    crate::lsp::tsserver_pin::warn_if_pin_ignored(pinned_tsserver, &notif, server_id);
-    if let Some(cache) = cache {
-        apply_lifecycle_notification(&mut *cache.lock().await, server_id, notif);
+    match cache {
+        Some(cache) => {
+            on_lifecycle_locked(&mut *cache.lock().await, server_id, pinned_tsserver, notif);
+        }
+        None => warn_if_pin_ignored(pinned_tsserver, &notif, server_id),
     }
+}
+
+/// The synchronous part of [`on_lifecycle`], for a caller that already holds
+/// the cache.
+pub fn on_lifecycle_locked(
+    cache: &mut NotificationCache,
+    server_id: &ServerId,
+    pinned_tsserver: Option<&std::path::Path>,
+    notif: crate::lsp::LspNotification,
+) {
+    warn_if_pin_ignored(pinned_tsserver, &notif, server_id);
+    apply_lifecycle_notification(cache, server_id, notif);
 }
 
 #[cfg(test)]

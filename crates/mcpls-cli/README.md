@@ -32,6 +32,7 @@ Other invocations:
 ```bash
 mcpls --config ./mcpls.toml     # use a specific configuration file
 mcpls --log-level debug         # verbose logs on standard error
+mcpls doctor                    # check the language servers, print a JSON report
 mcpls --help                    # every option
 ```
 
@@ -46,6 +47,8 @@ Rust projects work with no configuration. For other languages, see [Minimal Conf
 - Several language servers at once, started concurrently and stopped with mcpls, with graceful degradation
 - stdio transport by default; optional HTTP transport behind the `transport-http` feature
 - Untrusted-workspace mode (`--workspace-trust untrusted`) for code you do not trust
+- Optional tool selection (`mcp.tools`) and workspace-relative location results (`mcp.location_format`)
+- A tool-usage skill served to the client over MCP
 - Diagnostics resources (`lsp-diagnostics://`) update on disk edits for subscribed clients, files whose `publishDiagnostics` was dropped read `evicted` instead of stale, and cancelled calls cancel the language server request
 
 ## Learn more

@@ -16,7 +16,7 @@ use super::restart::{
 };
 use super::servers::Backend;
 use crate::bridge::indexing::IndexingReset;
-use crate::bridge::{DiagnosticsKey, DiagnosticsRole, NotificationCache, on_lifecycle};
+use crate::bridge::{DiagnosticsKey, DiagnosticsRole, NotificationCache};
 use crate::config::{LanguageId, ServerId};
 use crate::error::{Error, Result};
 use crate::lsp::{LspClient, LspServer, ServerInitConfig, SpawnedServer, VettedInitConfig};
@@ -383,7 +383,7 @@ impl Translator {
         &self,
         attempt: AttemptGuard<'_>,
         new_server: LspServer,
-        receivers: NotificationReceivers,
+        mut receivers: NotificationReceivers,
         routing: NotificationRouting<'_>,
         language_id: &LanguageId,
         cache: Option<tokio::sync::MutexGuard<'_, NotificationCache>>,
@@ -400,7 +400,8 @@ impl Translator {
         // the cache, and `clear_server_diagnostics` is scoped to one server's
         // own entries (#266), so a crashed rust-analyzer never wipes a
         // healthy pyright's cached diagnostics.
-        let cleared = cache.map_or_default(|mut cache| {
+        let mut cache = cache;
+        let cleared = cache.as_deref_mut().map_or_default(|cache| {
             let push = match routing {
                 NotificationRouting::Pump(_) => PushDelivery::Live,
                 NotificationRouting::Discard => {
@@ -416,20 +417,26 @@ impl Translator {
                     PushDelivery::Degraded
                 }
             };
-            reset_server_cache(
-                &mut cache,
+            let cleared = reset_server_cache(
+                cache,
                 id,
                 IndexingReset::AwaitReplacement {
                     within: self.indexing_ready_timeout,
                 },
                 role,
                 push,
-            )
+            );
+            // Before the replacement is visible, as at startup (#1017).
+            receivers.drain_buffered_lifecycle(cache, id);
+            cleared
         });
+        drop(cache);
 
         let consumer = match routing {
             NotificationRouting::Pump(wiring) => wiring.spawn_pump(id.clone(), receivers, role),
-            NotificationRouting::Discard => self.spawn_discard_consumer(id, receivers),
+            NotificationRouting::Discard => {
+                receivers.spawn_discarding(id.clone(), self.notification_cache.clone())
+            }
         };
         let old_client = self.swap_in(id, new_server, &consumer);
         self.document_tracker.forget_server(id);
@@ -468,45 +475,6 @@ impl Translator {
                 None
             }
         }
-    }
-
-    /// Drain the replacement's notification lane and forward its lifecycle
-    /// lane into the cache, returning the lifecycle forwarder's handle.
-    ///
-    /// The forwarder has no cancellation hook (the shutdown watch lives in
-    /// `serve_with`'s scope), so it writes until its channel closes.
-    fn spawn_discard_consumer(
-        &self,
-        id: &ServerId,
-        receivers: NotificationReceivers,
-    ) -> tokio::task::AbortHandle {
-        let NotificationReceivers {
-            notifications,
-            mut lifecycle,
-            pinned_tsserver,
-        } = receivers;
-        // Dropping the mailbox reader makes the writer stop buffering; only the
-        // log/showMessage channel needs draining.
-        let crate::lsp::NotificationInbox {
-            mut messages,
-            publishes,
-        } = notifications;
-        drop(publishes);
-        tokio::spawn(async move { while messages.recv().await.is_some() {} });
-        let cache = self.notification_cache.clone();
-        let lifecycle_id = id.clone();
-        let forwarder = tokio::spawn(async move {
-            while let Some(notif) = lifecycle.recv().await {
-                on_lifecycle(
-                    cache.as_deref(),
-                    &lifecycle_id,
-                    pinned_tsserver.as_deref(),
-                    notif,
-                )
-                .await;
-            }
-        });
-        forwarder.abort_handle()
     }
 }
 
@@ -570,6 +538,50 @@ mod tests {
     use crate::config::ServerId;
     #[cfg(unix)]
     use crate::test_lsp::client_path;
+
+    /// #1017: the replacement's buffered readiness frames are in the tracker
+    /// when the commit returns, before its consumer has run.
+    #[tokio::test]
+    async fn test_commit_respawn_applies_buffered_frames_before_the_consumer_runs() {
+        let id = ServerId::from_static("pyright");
+        let cache = Arc::new(Mutex::new(NotificationCache::new()));
+        let translator = Translator::new().with_notification_cache(Arc::clone(&cache));
+        translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
+        translator.register_server(id.clone(), crate::lsp::fake_lsp_server());
+        let (_messages_tx, messages) = tokio::sync::mpsc::channel(1);
+        let (lifecycle_tx, lifecycle) = tokio::sync::mpsc::channel(1);
+        lifecycle_tx
+            .try_send(crate::lsp::LspNotification::Other {
+                method: "experimental/serverStatus".into(),
+                params: Some(serde_json::json!({"quiescent": false})),
+            })
+            .unwrap();
+        let receivers = NotificationReceivers::new(
+            crate::lsp::ServerLanes {
+                notifications: crate::lsp::NotificationInbox::new(
+                    messages,
+                    crate::lsp::PublishReader::closed(),
+                ),
+                lifecycle,
+            },
+            None,
+        );
+        let committed = translator.commit_respawn(
+            AttemptGuard::begin(&translator, &id),
+            crate::lsp::fake_lsp_server(),
+            receivers,
+            NotificationRouting::Discard,
+            &LanguageId::from_static("python"),
+            Some(cache.lock().await),
+        );
+
+        // `try_lock` does not yield, so the consumer has not run yet.
+        let after = cache.try_lock().unwrap();
+        let state = after.indexing_state(&id);
+        drop(after);
+        assert_eq!(state, crate::bridge::IndexingState::Loading);
+        drop(committed);
+    }
 
     #[test]
     fn test_respawn_backoff_remaining_returns_none_once_delay_elapsed() {

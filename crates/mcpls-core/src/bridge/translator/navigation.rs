@@ -1,6 +1,8 @@
 //! Hover, go-to-definition/implementation/type-definition, and references
 //! handlers.
 
+use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use lsp_types::ReferenceContext;
@@ -8,21 +10,23 @@ use tokio::time::Instant;
 
 use super::Translator;
 use super::dto::{
-    HoverResult, IndexCoverage, Location, LocationsResult, Position, PositionDegradation, Range,
+    HoverResult, IndexCoverage, LocationsResult, Position, PositionDegradation, Range,
     ReferencesResult,
 };
 use super::enclosing::{Contextualized, LocationContext};
 use super::encoding_ctx::EncodingCtx;
-use super::positioned::{FromPosition, GotoRequest, Positioned};
-use super::routing::{Capability, IndexingGate};
+use super::positioned::{FromPosition, GotoRequest, Positioned, PositionedCall, Settled};
+use super::routing::{Capability, IndexingGate, PreparedDocument};
 use super::source::SpanRule;
 use crate::bridge::indexing::{
     DEFAULT_INDEXING_READY_TIMEOUT_SECS, INDEXING_STALENESS_BOUND, PROGRESS_LATCH_IDLE,
     PROGRESS_SETTLE,
 };
-use crate::bridge::{ClientPath, IndexingState};
+use crate::bridge::workspace_roots::same_file_lexical;
+use crate::bridge::{ClientPath, Indexed, IndexingState, uri_to_path};
 use crate::config::ServerId;
 use crate::error::{Error, Result};
+use crate::lsp::ReferencesQuirk;
 
 /// Default maximum time [`Translator::wait_for_indexing_ready`] waits for a
 /// routed LSP server to report it has finished its initial workspace load,
@@ -255,11 +259,9 @@ async fn normalize_locations(
             (TargetRanges::Normalize | TargetRanges::Skip, _) => None,
         };
         locations.push(NormalizedLocation {
-            location: Location {
-                range: ctx.normalize_range(&loc.uri, loc.range).await,
-                out_of_workspace: ctx.is_out_of_workspace(&loc.uri),
-                uri: loc.uri,
-            },
+            range: ctx.normalize_range(&loc.uri, loc.range).await,
+            out_of_workspace: ctx.is_out_of_workspace(&loc.uri),
+            uri: loc.uri,
             target_range,
         });
     }
@@ -270,9 +272,43 @@ async fn normalize_locations(
     }
 }
 
+/// Removes from `all` every location that contains `queried` in the document at
+/// `path` and that `without` lacks: the declarations the caller asked about.
+///
+/// Containment compares decoded file paths, since a server may escape a URI
+/// differently from the request; presence in `without` compares the server's
+/// own spelling.
+///
+/// Both lists are the server's raw answers, so the work is bounded here:
+/// `without` is read up to [`MAX_NORMALIZED_LOCATIONS`], and `all` keeps one
+/// entry more than that so the caller still sees it was cut.
+fn drop_queried_declarations(
+    all: &mut Vec<lsp_types::Location>,
+    without: &[lsp_types::Location],
+    path: &Path,
+    queried: lsp_types::Position,
+) {
+    let without: HashSet<&lsp_types::Location> =
+        without.iter().take(MAX_NORMALIZED_LOCATIONS).collect();
+    let mut kept = 0_usize;
+    all.retain(|location| {
+        if kept > MAX_NORMALIZED_LOCATIONS {
+            return false;
+        }
+        let contains = location.range.start <= queried
+            && queried <= location.range.end
+            && uri_to_path(&location.uri).is_some_and(|found| same_file_lexical(&found, path));
+        let keep = !contains || without.contains(location);
+        kept = kept.saturating_add(usize::from(keep));
+        keep
+    });
+}
+
 /// One normalized location with the link target range the source pass reads.
 pub(super) struct NormalizedLocation {
-    pub(super) location: Location,
+    pub(super) uri: lsp_types::Uri,
+    pub(super) range: Range,
+    pub(super) out_of_workspace: bool,
     /// The go-to link's `targetRange`; `None` without a link or under
     /// [`TargetRanges::Skip`].
     pub(super) target_range: Option<Range>,
@@ -561,6 +597,7 @@ impl Translator {
             truncated,
             positions_degraded,
             enrichment,
+            workspace_root: None,
         }
     }
 
@@ -640,13 +677,10 @@ impl Translator {
         position: Position,
         include_declaration: bool,
         context: LocationContext,
-    ) -> Result<ReferencesResult> {
-        let Positioned {
-            result: response,
-            ctx,
-            doc,
-        } = self
-            .position_request_settled::<lsp_types::ReferencesRequest>(
+    ) -> Result<Indexed<ReferencesResult>> {
+        let started = Instant::now();
+        let PositionedCall { doc, ctx, params } = self
+            .position_call::<lsp_types::ReferencesRequest>(
                 &file_path,
                 position,
                 IndexingGate::Required(Capability::References),
@@ -655,6 +689,11 @@ impl Translator {
                 },
             )
             .await?;
+        let Settled {
+            result: response,
+            settlement,
+        } = self.references_answer(&doc, params, started).await?;
+        let indexing = settlement.into();
 
         let normalized = lsp_locations_to_mcp(response.unwrap_or_default(), &ctx).await;
         let result = self
@@ -664,9 +703,51 @@ impl Translator {
             .locations
             .is_empty()
             .then(|| self.index_coverage(doc.server_id()));
-        Ok(ReferencesResult {
+        Ok(Indexed::new(
+            ReferencesResult {
+                result,
+                index_coverage,
+            },
+            indexing,
+        ))
+    }
+
+    /// Sends the references request, working around a server that drops more
+    /// than the declaration when told to exclude it: it is asked both ways and
+    /// only the queried declarations are removed. Both asks share the deadline
+    /// counted from `started`.
+    async fn references_answer(
+        &self,
+        doc: &PreparedDocument,
+        params: lsp_types::ReferenceParams,
+        started: Instant,
+    ) -> Result<Settled<Option<Vec<lsp_types::Location>>>> {
+        if params.context.include_declaration
+            || doc.client().references_quirk() == ReferencesQuirk::Standard
+        {
+            return self
+                .settled_request::<lsp_types::ReferencesRequest>(doc, params, started)
+                .await;
+        }
+
+        let mut including = params.clone();
+        including.context.include_declaration = true;
+        let queried = params.text_document_position_params.position;
+        let all = self
+            .settled_request::<lsp_types::ReferencesRequest>(doc, including, started)
+            .await?;
+        let without = self
+            .settled_request::<lsp_types::ReferencesRequest>(doc, params, started)
+            .await?;
+
+        let mut result = all.result;
+        if let Some(locations) = &mut result {
+            let kept = without.result.unwrap_or_default();
+            drop_queried_declarations(locations, &kept, doc.path(), queried);
+        }
+        Ok(Settled {
             result,
-            index_coverage,
+            settlement: all.settlement.max(without.settlement),
         })
     }
 
@@ -781,7 +862,7 @@ mod tests {
     use crate::bridge::encoding::PositionEncoding;
     use crate::bridge::translator::testing::*;
     use crate::bridge::{NotificationCache, path_to_uri};
-    use crate::config::{IndexingReadyTimeoutSecs, ServerId};
+    use crate::config::{IndexingReadyTimeoutSecs, ServerId, ToolKind};
     use crate::test_lsp::client_path;
     use crate::util::lock_std;
 
@@ -1245,9 +1326,9 @@ mod tests {
         .await;
 
         let result = handle.await.unwrap().unwrap();
-        assert!(result.result.locations.is_empty());
+        assert!(result.result.result.locations.is_empty());
         assert_eq!(
-            result.index_coverage,
+            result.result.index_coverage,
             Some(IndexCoverage {
                 synced_documents: 1,
                 server_restarted: false,
@@ -1609,6 +1690,244 @@ mod tests {
         );
     }
 
+    type Spot = (&'static str, u32, u32, u32);
+
+    fn located(spot: Spot) -> lsp_types::Location {
+        let (file, line, start, end) = spot;
+        let uri = Url::from_file_path(tracked_path(file)).unwrap();
+        let at = |character| lsp_types::Position { line, character };
+        lsp_types::Location {
+            uri: lsp_types::Uri::from(uri.as_str()),
+            range: lsp_types::Range {
+                start: at(start),
+                end: at(end),
+            },
+        }
+    }
+
+    const CONSUMER_IMPORT: Spot = ("consumer.ts", 0, 9, 11);
+    const CONSUMER_CALL: Spot = ("consumer.ts", 1, 17, 19);
+    const BARREL: Spot = ("index.ts", 0, 9, 11);
+    const MAIN_IMPORT: Spot = ("main.ts", 0, 9, 11);
+    const MAIN_CALL: Spot = ("main.ts", 5, 11, 13);
+    const FUNCTION: Spot = ("target.ts", 0, 16, 18);
+    const SHAPE_BARREL: Spot = ("index.ts", 1, 14, 19);
+    const SHAPE_IMPORT: Spot = ("main.ts", 1, 14, 19);
+    const SHAPE_ANNOTATION: Spot = ("main.ts", 3, 31, 36);
+    const SHAPE_TYPE: Spot = ("main.ts", 8, 16, 21);
+    const SHAPE: Spot = ("target.ts", 3, 17, 22);
+    const AREA_IMPL: Spot = ("main.ts", 4, 2, 6);
+    const AREA_CALL: Spot = ("main.ts", 9, 19, 23);
+    const AREA: Spot = ("target.ts", 4, 2, 6);
+
+    /// #973: the ten positions measured on TypeScript 7.0.2. Each row is the
+    /// queried file and position, both answers of the native server, and the
+    /// one location the caller's `include_declaration: false` removes.
+    #[test]
+    fn test_drop_queried_declarations_matches_the_measured_positions() {
+        let function_all = [
+            CONSUMER_IMPORT,
+            CONSUMER_CALL,
+            BARREL,
+            MAIN_IMPORT,
+            MAIN_CALL,
+            FUNCTION,
+        ];
+        let function_uses = [CONSUMER_CALL, MAIN_CALL];
+        let shape_all = [
+            SHAPE_BARREL,
+            SHAPE_IMPORT,
+            SHAPE_ANNOTATION,
+            SHAPE_TYPE,
+            SHAPE,
+        ];
+        let shape_uses = [SHAPE_ANNOTATION, SHAPE_TYPE];
+        let area_all = [AREA_IMPL, AREA_CALL, AREA];
+        let area_uses = [AREA_CALL];
+        let function = (&function_all[..], &function_uses[..]);
+        let shape = (&shape_all[..], &shape_uses[..]);
+        let area = (&area_all[..], &area_uses[..]);
+
+        for (file, line, character, (all, without), removed) in [
+            ("target.ts", 0, 16, function, Some(FUNCTION)),
+            ("main.ts", 5, 11, function, None),
+            ("main.ts", 0, 9, function, Some(MAIN_IMPORT)),
+            ("index.ts", 0, 9, function, Some(BARREL)),
+            ("consumer.ts", 0, 9, function, Some(CONSUMER_IMPORT)),
+            ("target.ts", 3, 17, shape, Some(SHAPE)),
+            ("main.ts", 3, 31, shape, None),
+            ("target.ts", 4, 2, area, Some(AREA)),
+            ("main.ts", 4, 2, area, Some(AREA_IMPL)),
+            ("main.ts", 9, 19, area, None),
+        ] {
+            let mut locations: Vec<_> = all.iter().copied().map(located).collect();
+            let without: Vec<_> = without.iter().copied().map(located).collect();
+
+            drop_queried_declarations(
+                &mut locations,
+                &without,
+                &tracked_path(file),
+                lsp_types::Position { line, character },
+            );
+
+            let expected: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|spot| Some(*spot) != removed)
+                .map(located)
+                .collect();
+            assert_eq!(locations, expected, "{file}:{line}:{character}");
+        }
+    }
+
+    /// The raw answers are bounded before they are compared, and the one
+    /// entry over the cap still marks the result as cut.
+    #[test]
+    fn test_drop_queried_declarations_bounds_the_raw_answers() {
+        let many = u32::try_from(MAX_NORMALIZED_LOCATIONS).unwrap() + 100;
+        let mut all: Vec<_> = (0..many)
+            .map(|line| located(("a.ts", line, 0, 1)))
+            .collect();
+        let without = all.clone();
+
+        drop_queried_declarations(
+            &mut all,
+            &without,
+            &tracked_path("a.ts"),
+            lsp_types::Position {
+                line: 0,
+                character: 0,
+            },
+        );
+
+        assert_eq!(all.len(), MAX_NORMALIZED_LOCATIONS + 1);
+    }
+
+    fn at_start(path: &std::path::Path) -> (lsp_types::Location, lsp_types::Position) {
+        let uri = Url::from_file_path(path).unwrap();
+        let position = lsp_types::Position {
+            line: 0,
+            character: 0,
+        };
+        let location = lsp_types::Location {
+            uri: lsp_types::Uri::from(uri.as_str()),
+            range: lsp_types::Range {
+                start: position,
+                end: position,
+            },
+        };
+        (location, position)
+    }
+
+    /// #973: containment compares decoded paths, so a server that escapes `@`
+    /// and `[` differently from the request still matches.
+    #[test]
+    fn test_drop_queried_declarations_compares_decoded_paths() {
+        let path = tracked_path("@scope").join("[slug].ts");
+        let (plain, position) = at_start(&path);
+        let escaped = lsp_types::Location {
+            uri: lsp_types::Uri::from(
+                plain
+                    .uri
+                    .as_ref()
+                    .replace('@', "%40")
+                    .replace('[', "%5B")
+                    .replace(']', "%5D")
+                    .as_str(),
+            ),
+            range: plain.range,
+        };
+        let not_a_file = lsp_types::Location {
+            uri: lsp_types::Uri::from("untitled:slug"),
+            range: plain.range,
+        };
+        let mut locations = vec![escaped.clone(), not_a_file.clone(), escaped];
+
+        drop_queried_declarations(&mut locations, &[], &path, position);
+
+        assert_eq!(locations, [not_a_file]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_drop_queried_declarations_ignores_the_case_of_a_drive_letter() {
+        let (lower, position) = at_start(std::path::Path::new(r"c:\test\a.ts"));
+        let mut locations = vec![lower];
+
+        drop_queried_declarations(
+            &mut locations,
+            &[],
+            std::path::Path::new(r"C:\test\a.ts"),
+            position,
+        );
+
+        assert_eq!(locations, []);
+    }
+
+    /// #973: a server that treats declarations as references is asked both
+    /// ways, with the declaration first, and only for the caller's exclusion.
+    #[tokio::test]
+    async fn test_handle_references_asks_a_quirked_server_both_ways() {
+        for (quirk, include_declaration, sent) in [
+            (
+                ReferencesQuirk::DeclarationsAsReferences,
+                false,
+                vec![true, false],
+            ),
+            (ReferencesQuirk::DeclarationsAsReferences, true, vec![true]),
+            (ReferencesQuirk::Standard, false, vec![false]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let server_id = ServerId::from_static("rust");
+            let caps = lsp_types::ServerCapabilities {
+                references_provider: Some(lsp_types::ReferencesProvider::Bool(true)),
+                ..Default::default()
+            };
+            let (translator, mut server) = translator_with_capabilities(&dir, &server_id, caps);
+            let path = dir.path().join("main.rs");
+            fs::write(&path, "fn main() {}").unwrap();
+            let (_, client) = translator
+                .client_for_file(&path, ToolKind::References)
+                .unwrap();
+            client.set_references_quirk(quirk);
+            let translator = Arc::new(translator);
+
+            let handle = {
+                let translator = Arc::clone(&translator);
+                let path = path.to_string_lossy().into_owned();
+                tokio::spawn(async move {
+                    translator
+                        .handle_references(
+                            client_path(path),
+                            pos(1, 4),
+                            include_declaration,
+                            LocationContext::None,
+                        )
+                        .await
+                })
+            };
+            let mut wire = BufReader::new(&mut server.write_stdout);
+            let opened = read_framed_message(&mut wire).await;
+            assert_eq!(opened["method"], "textDocument/didOpen");
+            for expected in &sent {
+                let request = read_framed_message(&mut wire).await;
+                assert_eq!(
+                    request["params"]["context"]["includeDeclaration"],
+                    serde_json::json!(expected)
+                );
+                write_response(
+                    &mut server.read_half_stdin,
+                    &request["id"],
+                    serde_json::json!([]),
+                )
+                .await;
+            }
+
+            let result = handle.await.unwrap().unwrap();
+            assert!(result.result.result.locations.is_empty());
+        }
+    }
+
     /// #415 (revised per critic C1) companion for `handle_references`: an
     /// out-of-workspace location must pass through unfiltered, same as an
     /// in-workspace one -- see `test_handle_definition_does_not_filter_out_of_workspace_location`.
@@ -1673,7 +1992,7 @@ mod tests {
             .expect("handle_references should not hang")
             .unwrap()
             .unwrap();
-        assert!(result.index_coverage.is_none());
+        assert!(result.result.index_coverage.is_none());
         assert!(
             serde_json::to_value(&result)
                 .unwrap()
@@ -1683,12 +2002,13 @@ mod tests {
         let result = result.result;
 
         assert_eq!(
-            result.locations.len(),
+            result.result.locations.len(),
             2,
             "both the in-workspace and out-of-workspace locations must survive"
         );
         let by_uri = |uri: &str| {
             result
+                .result
                 .locations
                 .iter()
                 .map(|l| &l.inner.location)
@@ -1766,9 +2086,9 @@ mod tests {
             .unwrap()
             .result;
 
-        assert_eq!(result.locations.len(), MAX_NORMALIZED_LOCATIONS);
+        assert_eq!(result.result.locations.len(), MAX_NORMALIZED_LOCATIONS);
         assert!(
-            result.truncated,
+            result.result.truncated,
             "a references response past MAX_NORMALIZED_LOCATIONS must set truncated: true"
         );
     }
@@ -2231,7 +2551,7 @@ mod tests {
             result
                 .locations
                 .iter()
-                .all(|l| l.location.range.end.character().get() == 4),
+                .all(|l| l.range.end.character().get() == 4),
             "MCP columns are 1-based, so LSP byte offset 3 in all-ASCII \"hello\" must convert \
              to 4"
         );

@@ -200,17 +200,57 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-006 | WHEN the readiness-gate mechanism is implemented THE SYSTEM SHALL apply it generically across LSP servers (not hard-coded to rust-analyzer only), using server-agnostic LSP signals where available and degrading gracefully per FR-004 for servers without them | must |
 | FR-007 | WHEN the routed LSP server is already fully indexed at the time of a request THE SYSTEM SHALL answer without incurring the bounded-wait timeout (no added latency in the already-ready case) | must |
 | FR-008 | WHEN `get_document_symbols` or `workspace_symbol_search` is invoked THE SYSTEM SHALL apply whichever readiness treatment is decided at plan time — `[NEEDS CLARIFICATION: should get_document_symbols remain ungated per the zeenix precedent (file-local analysis is valid mid-index), and should workspace_symbol_search be gated like the whole-workspace tools since it is workspace-wide by nature?]` | should |
-| FR-009 | FOR `rename_symbol`, `get_references` and the hierarchy walks (incoming and outgoing calls, supertypes, subtypes), unless the server's indexing policy is disabled or it reports `experimental/serverStatus`, THE SYSTEM SHALL watch work-done progress on the connection that carries the request: a first answer is returned at once only when no work was open when the request was sent, none began since the document was synced to the server, and none is open when the answer is read. Otherwise it SHALL wait until no token is open and send the request once more (at most two sends) (#972) | must |
+| FR-009 | FOR `rename_symbol`, `get_references` and the hierarchy walks (incoming and outgoing calls, supertypes, subtypes), unless the server's indexing policy is disabled or it reports `experimental/serverStatus`, THE SYSTEM SHALL watch work-done progress on the connection that carries the request: a first answer is returned at once only when no work was open when the request was sent, none began since the document was synced to the server, and none is open when the answer is read. Otherwise it SHALL wait until no token is open and send the request once more (at most two sends) (#972) Amended by FR-012 to FR-019: the `serverStatus` exclusion is removed; only a disabled indexing policy skips this wait. | must |
 | FR-010 | THE gate wait and the wait of FR-009 SHALL share one deadline per call, call start plus the indexing-ready timeout. WHEN it passes during the FR-009 wait, `rename_symbol` SHALL fail with the retryable still-indexing error, and references and hierarchy walks SHALL return the first answer; WHEN it passes in the gate wait, every one of these calls SHALL fail with the still-indexing error (FR-002). `rename_symbol` SHALL also fail so when work is open as the second request is sent or answered. WHEN the second request answers `null` or an empty result and the first answer is non-empty, THE SYSTEM SHALL NOT replace the first answer with it: `rename_symbol` SHALL fail with the retryable still-indexing error, and references and hierarchy walks SHALL return the first answer. References and hierarchy walks return the first answer when the second request fails, and never gain a new error from this logic (#972) | must |
-| FR-011 | A work-done token SHALL count as open for at most 60 s from its `begin` frame (a `report` does not refresh it); a string token longer than 256 B is ignored and at most 64 open tokens are kept (#972) | must |
+| FR-011 | A work-done token SHALL count as open for at most 60 s from its `begin` frame (a `report` does not refresh it); a string token longer than 256 B is ignored and at most 64 open tokens are kept (#972) Amended by FR-012 and FR-013: this begin-anchored rule stays for the readiness gate; settled requests use the two bases of FR-013. | must |
 
 > [!warning] Limitations of FR-009 to FR-011
-> - A server that sends no work-done progress is not covered; pyright's cold rename can still be partial (#1016).
-> - A load that runs longer than 60 s without a new `begin` stops counting as open (#1018).
-> - References and hierarchy results carry no signal that they may be incomplete (#1019).
-> - rust-analyzer is excluded (it reports `serverStatus`); empty references from it are tracked in #1017.
-> - A server that reports per-request progress can cost a second send (#1023).
+> - A server that reports per-request progress can cost a second send, and the readiness gate can make the next gated call within 3 s wait for it (#1023).
 > - A server that holds a token open makes these calls wait up to the indexing-ready timeout; `indexing = "disabled"` for that server turns the wait off.
+> - The limits formerly listed here (#1016 to #1019) are addressed by FR-012 to FR-019.
+
+### Readiness of settled requests (#1016, #1017, #1018, #1019)
+
+"Settled requests" are `rename_symbol` (which fails when it cannot settle) and `get_references`, incoming and outgoing calls, supertypes and subtypes (which answer and disclose). The readiness gate of FR-001 to FR-007 is unchanged: progress `report` frames are not forwarded to the indexing tracker.
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-012 | THE decision whether the server was loading during a settled request SHALL be made from a per-connection load window fed by the reader in wire order, which records `begin`, `report` and `end` of each work-done token and the latest `experimental/serverStatus` reading. Once a status reading was seen on the connection, progress tokens SHALL NOT count as loading of their own and only refresh the status. THE `serverStatus` parse SHALL be shared by the window and the indexing tracker | must |
+| FR-013 | THE window SHALL answer whether work is open against one of two typed bases. Begun: a token counts while its `begin` is younger than 60 s, and a loading status while its status frame is younger than 60 s; reports do not refresh. Active: a token is refreshed by each `begin` or `report`, and a loading status counts while any status or `$/progress` frame is younger than 60 s. A `quiescent: true` reading ends the loading at once. The basis SHALL follow from the request class and SHALL NOT be chosen by the caller (#1018) | must |
+| FR-014 | FOR requests that answer and disclose, THE SYSTEM SHALL wait only while work is open on the Begun basis, and no longer than the call deadline (call start plus the indexing-ready timeout). The result is unsettled IF work is open on the Active basis at return, the deadline passed, the resend failed, the resend answered empty where the first answer was not (the first answer is kept), or the cold window of FR-016 had not elapsed (#1018, #1019) | must |
+| FR-015 | `rename_symbol` SHALL wait and decide on the Active basis: for the whole reporting load every call fails with the retryable `WorkspaceIndexing` at the deadline while work is open, and it succeeds only when no work is open at the final answer and the cold window has elapsed or a `quiescent: true` was read. A server silent for 60 s goes stale on both bases, so it never blocks rename forever (#1018). For every settled request, a server error answer received while load work is open (open on the request's basis at send, begun since the document was synced, or open now) is not returned: the request waits for idle on its basis and resends once. A server error while work is still open, or past the deadline, becomes the retryable `WorkspaceIndexing`; a server error with no work open, and operational errors (transport, timeout, cancellation), propagate (#1017) Rejections are classified on the Active basis while answer-and-disclose requests still wait on Begun, so references and hierarchy walks rejected during a long reporting load fail with `WorkspaceIndexing`. | must |
+| FR-016 | BEFORE the first send of a settled request THE SYSTEM SHALL wait until the earlier of the deadline and the end of the cold window, unless an authoritative `quiescent: true` was already read. The window is anchored at the moment the `initialized` notification has been written on the connection; the anchor is a typed value, pending or set, and the first set wins. WHILE it is pending the full window is waited from call start, so a missing anchor never means no wait. The rule applies to every server whose indexing policy is not disabled, whether or not it has sent a signal, and a respawned or restarted server is anchored by its own handshake. IF the deadline comes first the result is unsettled. This pre-send wait and the idle wait of FR-014 are separate bounds: the cold window SHALL NOT shorten the idle wait (#1016) | must |
+| FR-017 | THE cold window (`COLD_WINDOW`) SHALL be 2 s. Measured through mcpls, pyright sends no `$/progress` during startup and rename (it does wrap each references request in its own begin and end pair), and its source enumeration ends at most 0.75 s after `initialized`, which leaves about 2.7 times headroom. Both figures were measured with a warm filesystem cache; a cold disk was not measured and falls under the residual limitations below. The anchor and the waits use the async runtime's clock, so paused-clock tests advance them. There is no configuration key; tests may set the window to zero through a crate-internal setting (#1016) | must |
+| FR-018 | WHEN a server's startup settles, lifecycle frames already read from it SHALL be applied to the indexing tracker before the server becomes visible to requests: the buffered frames are drained without blocking, through the same steps as the notification pump, under one cache lock that also sets the indexing policy. With no notification cache nothing is drained. The respawn and restart paths follow [[bridge/012-indexing-gate-after-restart/spec\|bridge/012]] FR-012 (#1017) | must |
+| FR-019 | WHEN a settled request that answers and discloses is unsettled THE SYSTEM SHALL set `indexing_in_progress` on its result ([[bridge/015-empty-result-index-coverage-caveat/spec\|bridge/015]] FR-015) and SHALL NOT turn it into an error, except as FR-015 states for a server error answer (#1019) | must |
+
+> [!warning] Residual limitations of FR-012 to FR-019
+> - A server that sends no readiness signal and takes longer than the cold window to enumerate its project can still return a partial answer.
+> - A server that is silent for 60 s while loading counts as having stopped reporting.
+> - A server that reports progress forever keeps `rename_symbol` failing; the escape hatch is `indexing = "disabled"` for that server, which also skips the cold window.
+> - There is no pyright-specific readiness marker; both limits of the time-based window remain for it (#1028).
+> - A `quiescent: true` that arrives during the pre-send sleep does not cut the cold window short, which can add up to 2 s to the first settled request (#1030).
+
+#### Acceptance criteria (paused clock)
+
+```
+GIVEN a token that reports every 2 s for 120 s
+WHEN at t = 90 s get_references and rename_symbol are called
+THEN get_references answers without waiting, with indexing_in_progress true
+  AND rename_symbol waits to its deadline and returns the retryable indexing error
+
+GIVEN the same token silent from t = 100 s
+WHEN the calls are made at t = 161 s
+THEN rename_symbol succeeds and get_references reports indexing_in_progress false
+
+GIVEN a status quiescent: false and progress reports every 5 s for 120 s
+WHEN the calls are made at t = 90 s
+THEN get_references is not delayed and is flagged, and rename_symbol fails
+
+GIVEN a connection whose `initialized` was written at t = 0 and the default cold window
+WHEN a settled request is made at t = 0
+THEN nothing is sent before the earlier of t = 2 s and the deadline
+```
 
 ## 4. Non-Functional Requirements
 

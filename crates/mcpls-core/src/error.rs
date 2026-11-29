@@ -390,6 +390,14 @@ pub enum BackgroundTask {
     FileOpen,
     /// Planning which configured servers to start, on the blocking pool.
     ServerPlanning,
+    /// Indexing the lines of a large document, on the blocking pool.
+    DocumentIndex,
+    /// Canonicalizing a path a server published diagnostics for.
+    PublishedPathResolution,
+    /// Checking the path of a server-supplied workspace edit.
+    EditPathCheck,
+    /// Checking whether tracked files still exist.
+    VanishedFileCheck,
     /// The reaper that expires idle HTTP sessions.
     IdleSessionReaper,
     /// The task that delivers `resources/updated` notifications to one session.
@@ -405,6 +413,10 @@ impl fmt::Display for BackgroundTask {
             Self::PathValidation => "path validation",
             Self::FileOpen => "file open",
             Self::ServerPlanning => "server start planning",
+            Self::DocumentIndex => "document line indexing",
+            Self::PublishedPathResolution => "published path resolution",
+            Self::EditPathCheck => "edit path check",
+            Self::VanishedFileCheck => "vanished file check",
             Self::IdleSessionReaper => "idle HTTP session reaper",
             Self::SessionDelivery => "resources/updated delivery",
         })
@@ -1838,9 +1850,11 @@ mod tests {
                 path: path.clone(),
                 source: io(),
             },
-            Error::from(ResourceUriError::InvalidPath(huge.clone())),
-            Error::from(ResourceUriError::InvalidScheme(huge.clone())),
-            Error::from(ResourceUriError::NotAFilePath(huge)),
+            Error::from(ResourceUriError::InvalidPath(EchoedPath::new(Path::new(
+                &huge,
+            )))),
+            Error::from(ResourceUriError::MissingScheme(EchoedUri::new(&huge))),
+            Error::from(ResourceUriError::NotAFilePath(EchoedUri::new(&huge))),
         ];
         for error in &errors {
             let text = ErrorChain(error).to_string();

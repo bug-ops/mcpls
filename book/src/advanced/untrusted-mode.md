@@ -34,6 +34,12 @@ Neither flag has an environment variable or a configuration key, so a file plant
 
 > **Important:** Put the mode in your user-scoped client configuration. A project-scoped file, such as a `.mcp.json` in the analyzed repository, is controlled by the repository and can drop the flag.
 
+To see what this lets start before you connect a client, run the same options with [`doctor`](../reference/cli.md#doctor). Refused servers appear with the reason, and are not started:
+
+```bash
+mcpls --workspace-trust untrusted --allow-server rust doctor
+```
+
 ## What it enforces
 
 ```mermaid

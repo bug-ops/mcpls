@@ -24,9 +24,16 @@ use crate::config::text_newtype::impl_text_newtype;
 use crate::config::{BoundedText, InvalidBoundedText};
 use crate::error::{Error, Result, SymbolCandidate, SymbolResolutionData};
 use crate::redaction::{Redactions, ServerText};
+use crate::util::truncate_string;
 
 /// Longest accepted symbol name, container or kind text, in bytes.
 pub const MAX_SYMBOL_NAME_BYTES: usize = 256;
+
+/// A server's symbol or container name, bounded so a result that repeats it per
+/// item stays small.
+pub(super) fn bounded_name(name: String) -> String {
+    truncate_string(name, MAX_SYMBOL_NAME_BYTES)
+}
 
 /// Candidates listed in an ambiguity error; more are reported as truncated.
 const MAX_CANDIDATES: usize = 50;
@@ -561,10 +568,10 @@ async fn locate_identifier(
 
 fn candidate(entry: &SymbolEntry, position: Position2D) -> SymbolCandidate {
     SymbolCandidate {
-        name: entry.name.clone(),
+        name: bounded_name(entry.name.clone()),
         kind: u32::from(entry.kind),
         kind_name: format!("{:?}", entry.kind),
-        container: entry.container.clone(),
+        container: entry.container.clone().map(bounded_name),
         line: position.line().get(),
         character: position.character().get(),
     }
@@ -648,9 +655,9 @@ impl Translator {
                     IdentifierPosition::Verified(position, source) => Ok(ResolvedTarget {
                         position: Position::from_server_output(position),
                         resolved: Some(ResolvedSymbol {
-                            name: entry.name.clone(),
+                            name: bounded_name(entry.name.clone()),
                             kind: u32::from(entry.kind),
-                            container: entry.container.clone(),
+                            container: entry.container.clone().map(bounded_name),
                             position,
                             position_source: source,
                         }),
@@ -1347,6 +1354,33 @@ mod resolver_tests {
         .unwrap();
 
         assert_eq!(resolved.position, pos(2, 8));
+        assert_eq!(
+            resolved.resolved.unwrap().container,
+            Some(bounded_name(header))
+        );
+    }
+
+    /// #1021: the name of `resolved_symbol` is cut like a candidate's.
+    #[tokio::test]
+    async fn test_resolved_symbol_name_is_bounded() {
+        let qualified = format!("{}::new", "A".repeat(2 * MAX_SYMBOL_NAME_BYTES));
+        let resolved = resolve(
+            "fn new() {}\n",
+            |_| {
+                json!([hierarchical(
+                    &qualified,
+                    12,
+                    range(0, 0, 0, 11),
+                    range(0, 3, 0, 6),
+                    json!([])
+                )])
+            },
+            query_target("new", None, None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.resolved.unwrap().name, bounded_name(qualified));
     }
 
     /// All candidates of one call draw on one scan budget: once it is spent, a

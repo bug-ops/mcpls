@@ -6,9 +6,10 @@ In this chapter you find every command-line flag of the `mcpls` binary and its e
 
 ```bash
 mcpls [OPTIONS]
+mcpls [OPTIONS] doctor
 ```
 
-mcpls takes no subcommands. With no options it serves MCP over stdio using the discovered configuration.
+Without a subcommand mcpls serves MCP; with no options at all it does so over stdio using the discovered configuration. The only subcommand is [`doctor`](#doctor).
 
 ## Options
 
@@ -60,12 +61,82 @@ Accepts `trace`, `debug`, `info`, `warn`, `error` and `off`, in any case, or dir
 
 See [Transports](../advanced/transports.md) for the behavior, limits and the Host and Origin rules. Every invalid value of an HTTP option is a usage error with exit code 2. `--http-path` is validated even when `--listen` is not given.
 
+## `doctor`
+
+Use `mcpls doctor` to find out why a language does not work before you involve an MCP client. It starts every server a normal run would start, in the current workspace, waits until each has initialized or failed, shuts them down and prints a JSON report:
+
+```bash
+mcpls doctor
+```
+
+Options go **before** the subcommand, and mean what they mean in a normal run:
+
+```bash
+mcpls --config mcpls.toml --workspace-trust untrusted --allow-server rust doctor
+```
+
+Here is a shortened report for a workspace where the Rust server works, the configured Python command does not exist, and a Go server has no project marker:
+
+```json
+{
+  "verdict": "unhealthy",
+  "servers": [
+    {
+      "id": "rust",
+      "language": "rust",
+      "applicability": "admitted",
+      "executable": "/home/me/.cargo/bin/rust-analyzer",
+      "initialize": {
+        "outcome": "succeeded",
+        "coverage": {
+          "languages": [
+            {
+              "language": "rust",
+              "tools": [
+                { "tool": "hover", "status": "supported" },
+                { "tool": "type_hierarchy", "status": "capability_not_advertised", "capability": "typeHierarchyProvider" }
+              ]
+            }
+          ],
+          "workspace_symbols": { "status": "supported" }
+        }
+      }
+    },
+    {
+      "id": "python",
+      "language": "python",
+      "applicability": "admitted",
+      "executable": null,
+      "initialize": { "outcome": "failed", "error": "failed to spawn LSP server 'no-such-server': ..." }
+    },
+    { "id": "go", "language": "go", "applicability": "not_applicable" }
+  ]
+}
+```
+
+| Field | Values |
+|-------|--------|
+| `verdict` | `unhealthy` if and only if an admitted server failed to initialize, else `healthy` |
+| `applicability` | `admitted` (started), `refused` by untrusted mode (with `reason`), or `not_applicable` (no project marker found) |
+| `executable` | The file mcpls runs, or `null` when none was found |
+| `initialize.outcome` | `succeeded` (with `coverage`) or `failed` (with `error`, secrets redacted) |
+| `coverage` | The tools routed to this server, following the same routing as [`get_tool_support`](../tools/server-control.md#get_tool_support) |
+| `tool` | A routing name, as used in [`handles`](../reference/config.md#handles) |
+| `status` | `supported`, `push_only` (diagnostics from the push cache) or `capability_not_advertised` |
+
+Keep in mind:
+
+- A `healthy` verdict does not mean every language is covered: refused and not applicable servers do not count against it. Read `applicability`.
+- `doctor` runs the servers, so they run workspace code as in a normal run. For code you do not trust, add `--workspace-trust untrusted`; a refused server is never started.
+- Each server's wait is bounded by its `timeout_seconds`. `doctor` does not wait for indexing.
+- The report goes to standard output, logs to standard error. An invalid configuration produces an error and no report.
+
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| `0` | Clean shutdown |
-| `1` | A startup or runtime error, logged before exit |
+| `0` | Clean shutdown, or a healthy `doctor` verdict |
+| `1` | A startup or runtime error, logged before exit, or an unhealthy `doctor` verdict |
 | `2` | A command-line usage error |
 | `101` | mcpls panicked; language servers are still reaped |
 

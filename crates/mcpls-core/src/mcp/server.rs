@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -14,12 +14,12 @@ use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Json;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CustomRequest, CustomResult,
-    DiscoverResult, ErrorCode, Implementation, InitializeRequestParams, InitializeResult,
-    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ProtocolVersion,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ResourceTemplate, ResourceUpdatedNotificationParam, ServerCapabilities,
-    ServerConfig as RmcpServerConfig, SubscribeRequestParams, SubscriptionFilter, ToolAnnotations,
-    UnsubscribeRequestParams,
+    DiscoverResult, ErrorCode, GetSkillRequestParams, GetSkillResult, Implementation,
+    InitializeRequestParams, InitializeResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListSkillsResult, ListToolsResult, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    ResourceUpdatedNotificationParam, ServerCapabilities, ServerConfig as RmcpServerConfig,
+    SubscribeRequestParams, SubscriptionFilter, ToolAnnotations, UnsubscribeRequestParams,
 };
 use rmcp::service::SubscriptionContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -45,9 +45,11 @@ use super::tools::{
     ServerMessagesParams, SymbolTargetInput, SymbolTargetParams, ToolSupportParams,
     TypeHierarchyWalkParams, WorkspaceSymbolParams,
 };
+use super::usage_skill::{SKILL_MIME_TYPE, SKILL_URI, UsageSkill};
 use crate::bridge::resources::{
     DIAGNOSTICS_URI_TEMPLATE, DIAGNOSTICS_URI_TEMPLATE_DESCRIPTION, DiagnosticsResourceUri,
-    MAX_SUBSCRIPTIONS, PREFIX as RESOURCE_URI_PREFIX, ResolvedResource, make_uri, parse_uri,
+    MAX_SUBSCRIPTIONS, PREFIX as RESOURCE_URI_PREFIX, ResolvedResource, ResourceUriError, make_uri,
+    parse_uri,
 };
 use crate::bridge::{
     AddressableTool, Addressed, BoundedRange, CallHierarchyPrepareResult, CheckedHierarchyItem,
@@ -62,9 +64,10 @@ use crate::bridge::{
     SymbolTarget, Translator, TypeHierarchyResult, WorkspaceQuery, WorkspaceRoots,
     WorkspaceSymbolResult,
 };
-use crate::config::{McpConfig, ProjectConfigStatus, ServerId, ToolPrefix};
+use crate::config::{LocationFormat, McpConfig, ProjectConfigStatus, ServerId};
+use crate::error::BackgroundTask;
 use crate::redaction::{Redactions, ServerText};
-use crate::util::{MAX_ECHOED_NAME_BYTES, escape_bounded};
+use crate::util::{MAX_ECHOED_NAME_BYTES, escape_bounded, on_blocking_pool};
 
 /// Built-in `serverInfo.title`, used when `[mcp].title` is not configured.
 const DEFAULT_SERVER_TITLE: &str = "MCPLS - MCP to LSP Bridge";
@@ -133,28 +136,28 @@ const _: () = assert!(
 /// Tool-description sentences shared by every tool carrying `positions_degraded`.
 macro_rules! positions_note_request {
     () => {
-        "`positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact."
+        "`positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact."
     };
 }
 
 /// Tool-description sentence for the tools that accept a symbol name.
 macro_rules! name_addressing_note {
     () => {
-        "Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing."
+        "Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason."
     };
 }
 
 /// Tool-description sentence for tools accepting `context: \"enclosing_symbol\"`.
 macro_rules! enclosing_symbol_note {
     () => {
-        "Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`."
+        "`context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level."
     };
 }
 
 /// Tool-description sentence for the tools that report `indexing_in_progress`.
 macro_rules! indexing_note {
     () => {
-        "`indexing_in_progress: true`: the routed server was still indexing, so an empty or partial result may be incomplete."
+        "`indexing_in_progress: true`: the server was loading during the read, or its load state could not be settled, so the result may be incomplete."
     };
 }
 
@@ -214,6 +217,9 @@ pub struct McplsServer {
     /// `self.tool_router.call(..)` auto-derefs through the `Arc`, so this is
     /// transparent to the macro-generated code.
     tool_router: Arc<ToolRouter<Self>>,
+
+    /// Rendered once for the configured tool names and selection.
+    usage_skill: Arc<UsageSkill>,
 
     /// Cancelled before a shutdown cancels any request token, so a call
     /// stopped by the serve loop can report shutdown instead of a client
@@ -572,7 +578,8 @@ impl McplsServer {
         project_config_status: ProjectConfigStatus,
         mcp: McpConfig,
     ) -> Self {
-        let tool_router = Arc::new(Self::build_tool_router(mcp.tool_prefix.as_ref()));
+        let tool_router = Arc::new(Self::build_tool_router(&mcp));
+        let usage_skill = Arc::new(UsageSkill::render(&mcp));
         let context = Arc::new(BridgeContext::new(
             translator,
             notification_cache,
@@ -584,6 +591,7 @@ impl McplsServer {
         Self {
             context,
             tool_router,
+            usage_skill,
             stop: CancellationToken::new(),
         }
     }
@@ -675,6 +683,7 @@ impl McplsServer {
         Self {
             context,
             tool_router: Arc::clone(&self.tool_router),
+            usage_skill: Arc::clone(&self.usage_skill),
             stop: self.stop.clone(),
         }
     }
@@ -709,9 +718,10 @@ impl McplsServer {
         router
     }
 
-    /// Router for every MCP tool, with the read-only classification applied
-    /// and, when `prefix` is configured, every tool name rewritten to
-    /// `{prefix}_{name}`.
+    /// Router for the MCP tools `mcp` exposes, with the read-only
+    /// classification applied and, when a prefix is configured, every tool name
+    /// rewritten to `{prefix}_{name}`. A tool left out here is neither listed
+    /// nor callable.
     ///
     /// Every mcpls tool is a read-only LSP query: `rename_symbol`,
     /// `format_document` and `get_code_actions` return a *proposed*
@@ -722,7 +732,7 @@ impl McplsServer {
     /// mutating tool to write down an explicit classification rather than
     /// inherit this default silently.
     ///
-    /// With `prefix: None` this returns byte-for-byte what it always has --
+    /// With a default `mcp` this returns byte-for-byte what it always has --
     /// `test_tool_surface_matches_golden_snapshot` pins that as the
     /// backward-compatibility guarantee for the default, unprefixed surface.
     ///
@@ -734,10 +744,15 @@ impl McplsServer {
     /// `test_no_route_is_ever_disabled` below), but a latent bug the moment
     /// that changes: any future `disable_route` call must name the
     /// already-prefixed tool name and must run strictly after this rename.
-    pub(super) fn build_tool_router(prefix: Option<&ToolPrefix>) -> ToolRouter<Self> {
+    pub(super) fn build_tool_router(mcp: &McpConfig) -> ToolRouter<Self> {
         let mut router = Self::unshaped_tool_router();
+        for tool in McpTool::ALL {
+            if !mcp.exposes(tool) {
+                router.map.remove(tool.name());
+            }
+        }
         shape_tool_schemas(router.map.values_mut().map(|route| &mut route.attr));
-        if let Some(prefix) = prefix {
+        if let Some(prefix) = mcp.tool_prefix.as_ref() {
             debug_assert!(router.map.keys().all(|name| router.has_route(name)));
             let unprefixed = std::mem::take(&mut router.map);
             let entry_count = unprefixed.len();
@@ -779,7 +794,12 @@ impl McplsServer {
         self.addressed(
             target,
             AddressableTool::Definition,
-            |file_path, position| translator.handle_definition(file_path, position, context),
+            |file_path, position| async move {
+                translator
+                    .handle_definition(file_path, position, context)
+                    .await
+                    .map(|result| self.in_location_format(result))
+            },
         )
         .await
     }
@@ -796,14 +816,19 @@ impl McplsServer {
             include_declaration,
             context,
         }): Parameters<ReferencesParams>,
-    ) -> Result<Json<Addressed<ReferencesResult>>, McpError> {
+    ) -> Result<Json<Indexed<Addressed<ReferencesResult>>>, McpError> {
         let translator = &self.context.translator;
-        self.addressed(
+        self.addressed_as(
             target,
             AddressableTool::References,
-            |file_path, position| {
-                translator.handle_references(file_path, position, include_declaration, context)
+            |file_path, position| async move {
+                let mut found = translator
+                    .handle_references(file_path, position, include_declaration, context)
+                    .await?;
+                found.result.result = self.in_location_format(found.result.result);
+                Ok(found)
             },
+            hoist_indexing,
         )
         .await
     }
@@ -1035,7 +1060,7 @@ impl McplsServer {
     async fn get_incoming_calls(
         &self,
         Parameters(CallHierarchyCallsParams { item }): Parameters<CallHierarchyCallsParams>,
-    ) -> Result<Json<IncomingCallsResult>, McpError> {
+    ) -> Result<Json<Indexed<IncomingCallsResult>>, McpError> {
         self.structured_result(
             self.context
                 .translator
@@ -1052,7 +1077,7 @@ impl McplsServer {
     async fn get_outgoing_calls(
         &self,
         Parameters(CallHierarchyCallsParams { item }): Parameters<CallHierarchyCallsParams>,
-    ) -> Result<Json<OutgoingCallsResult>, McpError> {
+    ) -> Result<Json<Indexed<OutgoingCallsResult>>, McpError> {
         self.structured_result(
             self.context
                 .translator
@@ -1091,7 +1116,7 @@ impl McplsServer {
     async fn get_supertypes(
         &self,
         Parameters(TypeHierarchyWalkParams { item }): Parameters<TypeHierarchyWalkParams>,
-    ) -> Result<Json<TypeHierarchyResult>, McpError> {
+    ) -> Result<Json<Indexed<TypeHierarchyResult>>, McpError> {
         self.structured_result(
             self.context
                 .translator
@@ -1108,7 +1133,7 @@ impl McplsServer {
     async fn get_subtypes(
         &self,
         Parameters(TypeHierarchyWalkParams { item }): Parameters<TypeHierarchyWalkParams>,
-    ) -> Result<Json<TypeHierarchyResult>, McpError> {
+    ) -> Result<Json<Indexed<TypeHierarchyResult>>, McpError> {
         self.structured_result(
             self.context
                 .translator
@@ -1236,7 +1261,7 @@ impl McplsServer {
 
     /// Get cached diagnostics for a file.
     #[tool(
-        description = concat!("Cached diagnostics from server notifications. Faster than the pull-model diagnostics tool, no new analysis. Errors with a retryable `ServerInitializing` while the file's server is still starting, and with `ServerFailedToStart` if it failed to start, instead of returning an empty list. ", availability_note!(), " `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. ", positions_note_response!()),
+        description = concat!("Cached diagnostics from server notifications. Faster than the pull-model diagnostics tool, no new analysis. Errors with a retryable `ServerInitializing` while the file's server is still starting, and with `ServerFailedToStart` if it failed to start, instead of returning an empty list. ", availability_note!(), " `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. ", positions_note_response!(), " ", out_of_workspace_note!()),
         title = "Cached Diagnostics"
     )]
     async fn get_cached_diagnostics(
@@ -1262,6 +1287,7 @@ impl McplsServer {
                 diag_info.as_ref(),
                 encoding,
                 self.context.translator.document_tracker(),
+                &self.context.workspace_roots,
             )
             .await;
             Ok::<_, crate::error::Error>(CachedDiagnosticsResponse {
@@ -1350,7 +1376,12 @@ impl McplsServer {
         self.addressed(
             target,
             AddressableTool::Implementation,
-            |file_path, position| translator.handle_implementation(file_path, position, context),
+            |file_path, position| async move {
+                translator
+                    .handle_implementation(file_path, position, context)
+                    .await
+                    .map(|result| self.in_location_format(result))
+            },
         )
         .await
     }
@@ -1368,7 +1399,12 @@ impl McplsServer {
         self.addressed(
             target,
             AddressableTool::TypeDefinition,
-            |file_path, position| translator.handle_type_definition(file_path, position, context),
+            |file_path, position| async move {
+                translator
+                    .handle_type_definition(file_path, position, context)
+                    .await
+                    .map(|result| self.in_location_format(result))
+            },
         )
         .await
     }
@@ -1391,12 +1427,12 @@ impl McplsServer {
         }): Parameters<DeclarationParams>,
     ) -> Result<Json<LocationsResult>, McpError> {
         let file_path = parse_client_path(file_path)?;
-        self.structured_result(
-            self.context
-                .translator
-                .handle_declaration(file_path, parse_position(line, character)?, context)
-                .await,
-        )
+        let found = self
+            .context
+            .translator
+            .handle_declaration(file_path, parse_position(line, character)?, context)
+            .await;
+        self.structured_result(found.map(|result| self.in_location_format(result)))
     }
 
     /// Restart LSP servers.
@@ -1445,7 +1481,7 @@ impl McplsServer {
         self.structured_result(file_language.map(|file_language| {
             let languages =
                 file_language.map_or_else(|| snapshot.languages(), |language| vec![language]);
-            ToolSupportReport::build(&snapshot, &languages, self.context.mcp.tool_prefix.as_ref())
+            ToolSupportReport::build(&snapshot, &languages, &self.context.mcp)
         }))
     }
 
@@ -1491,17 +1527,24 @@ impl McplsServer {
             })
     }
 
+    /// Spells `result` as `[mcp] location_format` asks. Applied to a finished
+    /// result, so enrichment and lookups only ever see absolute URIs.
+    fn in_location_format(&self, mut result: LocationsResult) -> LocationsResult {
+        if self.context.mcp.location_format == LocationFormat::Relative {
+            result.relativize(&self.context.workspace_roots);
+        }
+        result
+    }
+
     /// [`DiagnosticsResourceUri::resolve`] on the blocking pool, so a slow
     /// filesystem cannot stall a runtime worker.
     async fn resolve_resource(&self, raw: &str) -> crate::error::Result<ResolvedResource> {
         let raw = raw.to_owned();
         let roots = self.context.workspace_roots.clone();
-        tokio::task::spawn_blocking(move || DiagnosticsResourceUri::resolve(&raw, &roots))
-            .await
-            .map_err(|source| crate::error::Error::TaskFailed {
-                task: crate::error::BackgroundTask::PathValidation,
-                source,
-            })?
+        on_blocking_pool(BackgroundTask::PathValidation, move || {
+            DiagnosticsResourceUri::resolve(&raw, &roots)
+        })
+        .await?
     }
 
     /// [`render_error`] with the secrets of every live server.
@@ -1622,6 +1665,11 @@ impl McplsServer {
         &self,
         request: ReadResourceRequestParams,
     ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri == SKILL_URI {
+            let contents = ResourceContents::text(self.usage_skill.text(), request.uri)
+                .with_mime_type(SKILL_MIME_TYPE);
+            return Ok(ReadResourceResult::new(vec![contents]).into());
+        }
         let path = parse_uri(&request.uri).map_err(client_input_error)?;
         let response = self.resource_diagnostics_response(&path).await?;
 
@@ -1679,9 +1727,10 @@ impl McplsServer {
         let permit = self.context.session.registry().try_reserve_listen()?;
         let roots = self.context.workspace_roots.clone();
         let accepted = accepted.to_vec();
-        let uris = tokio::task::spawn_blocking(move || ListenUris::resolve(&accepted, &roots))
-            .await
-            .map_err(listen_join_error)?;
+        let uris = on_blocking_pool(BackgroundTask::ListenResolution, move || {
+            ListenUris::resolve(&accepted, &roots)
+        })
+        .await?;
         if uris.is_empty() {
             return Err(crate::error::Error::NoResolvableListenUris);
         }
@@ -1741,11 +1790,30 @@ fn start_listen_lease(context: &SubscriptionContext) {
     }
 }
 
-const fn listen_join_error(source: tokio::task::JoinError) -> crate::error::Error {
-    crate::error::Error::TaskFailed {
-        task: crate::error::BackgroundTask::ListenResolution,
-        source,
+/// Reports a path `resources/list` leaves out. A network path is expected to
+/// have no resource URI; any other failure is not.
+fn log_unlisted_path(path: &Path, error: &ResourceUriError) {
+    const SKIPPED: &str = "Skipping path in list_resources (make_uri failed)";
+    match error {
+        ResourceUriError::HostPath(_) => {
+            tracing::debug!(path = %path.display(), %error, "{SKIPPED}");
+        }
+        ResourceUriError::InvalidPath(_)
+        | ResourceUriError::MissingScheme(_)
+        | ResourceUriError::NonEmptyAuthority(_)
+        | ResourceUriError::UrlParse(_)
+        | ResourceUriError::NotAFilePath(_)
+        | ResourceUriError::ClientPath(_) => {
+            tracing::warn!(path = %path.display(), %error, "{SKIPPED}");
+        }
     }
+}
+
+/// Whether the session's protocol version defines freshness hints on results.
+fn has_cache_hints(context: &rmcp::service::RequestContext<RoleServer>) -> bool {
+    context
+        .protocol_version()
+        .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28)
 }
 
 #[expect(
@@ -1814,10 +1882,7 @@ impl ServerHandler for McplsServer {
         context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let result = ListToolsResult::with_all_items(self.tool_router.list_all());
-        let has_cache_hints = context
-            .protocol_version()
-            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
-        Ok(if has_cache_hints {
+        Ok(if has_cache_hints(&context) {
             result
                 .with_ttl_ms(TOOLS_LIST_TTL_MS)
                 .with_cache_scope(CacheScope::Public)
@@ -1864,13 +1929,7 @@ impl ServerHandler for McplsServer {
                     .into_iter()
                     .filter_map(|path| {
                         let uri = make_uri(&path)
-                            .inspect_err(|e| {
-                                tracing::warn!(
-                                    path = %path.display(),
-                                    error = %e,
-                                    "Skipping path in list_resources (make_uri failed)"
-                                );
-                            })
+                            .inspect_err(|e| log_unlisted_path(&path, e))
                             .ok()?;
                         Some((uri, path))
                     })
@@ -1883,7 +1942,7 @@ impl ServerHandler for McplsServer {
                     paginate_resource_uris(&uris, cursor.as_deref(), RESOURCE_PAGE_SIZE)?;
                 let first = uris.subslice_range(page).map_or(0, |range| range.start);
 
-                let resources: Vec<_> = page
+                let mut resources: Vec<_> = page
                     .iter()
                     .zip(paths.iter().skip(first))
                     .map(|(uri, path)| {
@@ -1897,6 +1956,10 @@ impl ServerHandler for McplsServer {
                             .with_description("LSP diagnostics for this file")
                     })
                     .collect();
+                // Once, after the last page of diagnostics resources.
+                if next_cursor.is_none() {
+                    resources.push(UsageSkill::resource());
+                }
 
                 Ok(ListResourcesResult {
                     next_cursor,
@@ -1914,6 +1977,47 @@ impl ServerHandler for McplsServer {
         _context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
         contain_panic(self.read_resource_inner(request), "read_resource").await
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        let result = ListSkillsResult::with_all_items(vec![self.usage_skill.skill().clone()]);
+        Ok(if has_cache_hints(&context) {
+            ListSkillsResult {
+                ttl_ms: Some(TOOLS_LIST_TTL_MS),
+                cache_scope: Some(CacheScope::Public),
+                ..result
+            }
+        } else {
+            result
+        })
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        if request.uri != SKILL_URI {
+            return Err(McpError::invalid_params(
+                format!(
+                    "unknown skill `{}`",
+                    escape_bounded(&request.uri, MAX_ECHOED_NAME_BYTES)
+                ),
+                None,
+            ));
+        }
+        let result = GetSkillResult::new(self.usage_skill.skill().clone());
+        Ok(if has_cache_hints(&context) {
+            result
+                .with_ttl_ms(TOOLS_LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public)
+        } else {
+            result
+        })
     }
 
     async fn call_tool(
@@ -2170,11 +2274,15 @@ impl ServerHandler for McplsServer {
             .enable_tools()
             .enable_resources()
             .enable_resources_subscribe()
+            .enable_skills()
             .build();
         let mut server_info = RmcpServerConfig::new(capabilities);
         server_info.server_info = implementation;
         let mut instructions = self.context.mcp.instructions.as_ref().map_or_else(
             || {
+                if !self.context.mcp.exposes(McpTool::GetToolSupport) {
+                    return DEFAULT_INSTRUCTIONS.to_string();
+                }
                 format!(
                     "{DEFAULT_INSTRUCTIONS} Call {} to see which tools work for which languages.",
                     prefixed_tool_name(
@@ -2211,13 +2319,21 @@ mod tests {
         Capability, IndexingSignal, LocationContext, LogLevel, NewName, ResultContext, RouteSignals,
     };
     use crate::config::{
-        FileExtension, LanguageId, McpDescription, McpInstructions, McpTitle, ServerCommand,
+        FileExtension, LanguageId, LocationFormat, McpDescription, McpInstructions, McpTitle,
+        ServerCommand, ToolPrefix,
     };
     #[cfg(unix)]
     use crate::config::{PositionEncodings, TimeoutSecs};
     use crate::lsp::JsonRpcError;
     use crate::mcp::tool_support::ToolBackend;
     use crate::test_lsp::client_path;
+
+    fn prefixed_config(prefix: &ToolPrefix) -> McpConfig {
+        McpConfig {
+            tool_prefix: Some(prefix.clone()),
+            ..McpConfig::default()
+        }
+    }
 
     #[test]
     fn test_symbol_resolution_error_maps_to_invalid_params_with_the_outcome_as_data() {
@@ -3271,6 +3387,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_info_does_not_point_to_a_disabled_tool_support_tool() {
+        let mcp: McpConfig =
+            toml::from_str("tools = { disabled = [\"get_tool_support\"] }").unwrap();
+        let info =
+            create_test_server_with_mcp_config(ProjectConfigStatus::NotIgnored, mcp).get_info();
+
+        assert_eq!(info.instructions.as_deref(), Some(DEFAULT_INSTRUCTIONS));
+    }
+
+    #[tokio::test]
+    async fn test_read_resource_serves_the_usage_skill() {
+        let server = create_test_server();
+
+        let response = server
+            .read_resource_inner(ReadResourceRequestParams::new(SKILL_URI))
+            .await
+            .unwrap();
+
+        let rmcp::model::ReadResourceResponse::Complete(result) = response else {
+            panic!("the skill needs no input: {response:?}");
+        };
+        let contents = serde_json::to_value(result.contents).unwrap();
+        assert_eq!(contents[0]["mimeType"], SKILL_MIME_TYPE);
+        assert_eq!(contents[0]["text"], server.usage_skill.text());
+    }
+
+    #[tokio::test]
     async fn test_get_info_default_instructions_name_the_prefixed_tool_support_tool() {
         let mcp = McpConfig {
             tool_prefix: Some("p".parse().unwrap()),
@@ -3289,6 +3432,8 @@ mod tests {
             description: Some(McpDescription::new("Custom description").unwrap()),
             instructions: Some(McpInstructions::new("Custom instructions.").unwrap()),
             tool_prefix: None,
+            tools: None,
+            location_format: LocationFormat::default(),
         };
         let server = create_test_server_with_mcp_config(ProjectConfigStatus::NotIgnored, mcp);
         let info = server.get_info();
@@ -3314,6 +3459,8 @@ mod tests {
             description: None,
             instructions: Some(McpInstructions::new(instructions.clone()).unwrap()),
             tool_prefix: None,
+            tools: None,
+            location_format: LocationFormat::default(),
         };
         let server = create_test_server_with_mcp_config(ProjectConfigStatus::IgnoredUntrusted, mcp);
         let info = server.get_info();
@@ -3895,7 +4042,9 @@ mod tests {
         use crate::config::ServerId;
         use crate::error::RetryableErrorData;
 
-        let tools = serde_json::to_value(McplsServer::build_tool_router(None).list_all()).unwrap();
+        let tools =
+            serde_json::to_value(McplsServer::build_tool_router(&McpConfig::default()).list_all())
+                .unwrap();
         let mut visited = 0;
         for tool in tools.as_array().unwrap() {
             if let Some(schema) = tool.get("outputSchema") {
@@ -4598,8 +4747,9 @@ mod tests {
         let resource = serde_json::to_string(&resource).unwrap();
 
         let kept_uri = "file:///SuperSecretValue123/a.rs";
-        assert!(resource.contains(kept_uri), "{resource}");
-        for output in [tool, resource.replace(kept_uri, "")] {
+        for output in [tool, resource] {
+            assert!(output.contains(kept_uri), "{output}");
+            let output = output.replace(kept_uri, "");
             assert!(output.contains("[redacted:API_TOKEN]"), "{output}");
             assert!(!output.contains("SuperSecretValue123"), "{output}");
         }
@@ -5350,7 +5500,7 @@ sleep 0.3
     /// Every registered tool must carry `ToolAnnotations` (plus the current-spec
     /// `Tool.title`) so MCP clients can decide when to skip confirmation dialogs
     /// (read-only tools) or must prompt the user (destructive tools) without
-    /// invoking the tool first. Sourced from `build_tool_router(None).list_all()`
+    /// invoking the tool first. Sourced from `build_tool_router(&McpConfig::default()).list_all()`
     /// (not a hand-written list of tool names). This test alone does not catch a
     /// future *mutating* tool that omits `annotations(...)`: `build_tool_router()`'s
     /// central pass (see its doc comment) blanket-labels any such tool
@@ -5360,7 +5510,7 @@ sleep 0.3
     /// though it does not verify that classification is truthful.
     #[test]
     fn test_all_tools_carry_annotations() {
-        let tools = McplsServer::build_tool_router(None).list_all();
+        let tools = McplsServer::build_tool_router(&McpConfig::default()).list_all();
         assert!(!tools.is_empty(), "no tools registered");
 
         for tool in &tools {
@@ -5402,7 +5552,7 @@ sleep 0.3
     /// checked against the actual registered count.
     #[test]
     fn test_tool_annotation_classifications_match_intent() {
-        let tools = McplsServer::build_tool_router(None).list_all();
+        let tools = McplsServer::build_tool_router(&McpConfig::default()).list_all();
         let by_name: std::collections::HashMap<&str, &rmcp::model::ToolAnnotations> = tools
             .iter()
             .map(|tool| {
@@ -6713,7 +6863,10 @@ sleep 0.3
     async fn test_listen_join_error_maps_to_internal_error() {
         let handle = tokio::spawn(std::future::pending::<()>());
         handle.abort();
-        let err = listen_join_error(handle.await.unwrap_err());
+        let err = crate::error::Error::TaskFailed {
+            task: BackgroundTask::ListenResolution,
+            source: handle.await.unwrap_err(),
+        };
         assert_eq!(map_bridge_error(err).code, ErrorCode::INTERNAL_ERROR);
     }
 
@@ -7028,18 +7181,18 @@ sleep 0.3
     #[test]
     #[ignore = "run manually to (re)generate tool_surface.json"]
     fn dump_tool_surface() {
-        let tools = McplsServer::build_tool_router(None).list_all();
+        let tools = McplsServer::build_tool_router(&McpConfig::default()).list_all();
         println!("{}", serde_json::to_string_pretty(&tools).unwrap());
     }
 
     /// Pins the client-visible tool surface (name, description, title,
-    /// annotations, input schema) exposed by `build_tool_router(None).list_all()`.
+    /// annotations, input schema) exposed by `build_tool_router(&McpConfig::default()).list_all()`.
     /// `serde_json::Value` comparison, not string comparison, so key
     /// order/whitespace drift doesn't cause false failures -- only an actual
     /// change to what an MCP client sees does.
     #[test]
     fn test_tool_surface_matches_golden_snapshot() {
-        let tools = McplsServer::build_tool_router(None).list_all();
+        let tools = McplsServer::build_tool_router(&McpConfig::default()).list_all();
         let actual = serde_json::to_value(&tools).unwrap();
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("tool_surface.json")).unwrap();
@@ -7054,7 +7207,7 @@ sleep 0.3
     /// two closed values; `get_cached_diagnostics` must not.
     #[test]
     fn test_context_param_is_declared_only_on_enrichment_tools() {
-        let tools = McplsServer::build_tool_router(None).list_all();
+        let tools = McplsServer::build_tool_router(&McpConfig::default()).list_all();
         let with_context: std::collections::BTreeSet<&str> = tools
             .iter()
             .filter(|tool| {
@@ -7130,7 +7283,7 @@ sleep 0.3
     /// `Result<Json<T>, McpError>`.
     #[test]
     fn test_every_tool_has_output_schema() {
-        let tools = McplsServer::build_tool_router(None).list_all();
+        let tools = McplsServer::build_tool_router(&McpConfig::default()).list_all();
         assert!(!tools.is_empty(), "no tools registered");
 
         for tool in &tools {
@@ -7889,7 +8042,7 @@ sleep 0.3
     /// the rekey.
     #[test]
     fn test_no_route_is_ever_disabled() {
-        let router = McplsServer::build_tool_router(None);
+        let router = McplsServer::build_tool_router(&McpConfig::default());
         for name in router.map.keys() {
             assert!(
                 !router.is_disabled(name),
@@ -7906,7 +8059,7 @@ sleep 0.3
     /// confusing prefix-length failure far away in `config`.
     #[test]
     fn test_registered_tool_names_fit_max_tool_name_bytes() {
-        let router = McplsServer::build_tool_router(None);
+        let router = McplsServer::build_tool_router(&McpConfig::default());
         for tool in router.list_all() {
             assert!(
                 tool.name.len() <= MAX_TOOL_NAME_BYTES,
@@ -7926,8 +8079,8 @@ sleep 0.3
     #[test]
     fn test_build_tool_router_with_prefix_renames_only_name() {
         let prefix: ToolPrefix = "optics".parse().unwrap();
-        let unprefixed = McplsServer::build_tool_router(None).list_all();
-        let prefixed = McplsServer::build_tool_router(Some(&prefix)).list_all();
+        let unprefixed = McplsServer::build_tool_router(&McpConfig::default()).list_all();
+        let prefixed = McplsServer::build_tool_router(&prefixed_config(&prefix)).list_all();
 
         assert_eq!(unprefixed.len(), prefixed.len());
         for (before, after) in unprefixed.iter().zip(prefixed.iter()) {
@@ -7947,7 +8100,7 @@ sleep 0.3
     #[test]
     fn test_build_tool_router_map_keys_match_route_names() {
         let prefix: ToolPrefix = "optics".parse().unwrap();
-        let router = McplsServer::build_tool_router(Some(&prefix));
+        let router = McplsServer::build_tool_router(&prefixed_config(&prefix));
         for (key, route) in &router.map {
             assert_eq!(key.as_ref(), route.attr.name.as_ref());
         }

@@ -1906,7 +1906,7 @@ file_patterns = ["**/*.ts", "**/*.tsx"]"#;
     #[test]
     fn test_native_entry_replacing_default_typescript_entry_routes() {
         let router = ToolRouter::from_configs(&native_entries("")).unwrap();
-        assert!(router.has_language("typescript"));
+        assert!(router.has_language(&LanguageId::from_static("typescript")));
     }
 
     #[test]

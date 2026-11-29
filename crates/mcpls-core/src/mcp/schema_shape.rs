@@ -388,9 +388,10 @@ mod tests {
     }
 
     use super::super::server::McplsServer;
+    use crate::config::McpConfig;
 
     /// Total serialized `tools` array budget (compact bytes).
-    const TOOLS_LIST_TOTAL_BUDGET_BYTES: usize = 149_000;
+    const TOOLS_LIST_TOTAL_BUDGET_BYTES: usize = 150_500;
     /// Largest serialized single `Tool` (compact bytes).
     const TOOL_BUDGET_BYTES: usize = 9_500;
     /// Sum of all schema `description` bytes.
@@ -439,7 +440,10 @@ mod tests {
     fn measure_tools_list() {
         for (label, tools) in [
             ("unshaped", McplsServer::unshaped_tool_router().list_all()),
-            ("shaped", McplsServer::build_tool_router(None).list_all()),
+            (
+                "shaped",
+                McplsServer::build_tool_router(&McpConfig::default()).list_all(),
+            ),
         ] {
             let mut rows: Vec<(String, usize)> = tools
                 .iter()
@@ -458,7 +462,7 @@ mod tests {
     }
 
     fn shaped_tools() -> Vec<Tool> {
-        McplsServer::build_tool_router(None).list_all()
+        McplsServer::build_tool_router(&McpConfig::default()).list_all()
     }
 
     #[test]

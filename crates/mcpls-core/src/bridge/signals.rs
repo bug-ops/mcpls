@@ -17,9 +17,10 @@ use crate::redaction::{Redactions, ServerText};
 /// incomplete" rather than "nothing here".
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct IndexingSignal {
-    /// `true` if the routed server reported workspace indexing in progress during this read.
+    /// Server loading or unsettled during the read: result may be partial.
     ///
-    /// The result may reflect a partial index.
+    /// Set when the routed server was loading during the read, or its load state could not be
+    /// settled.
     pub indexing_in_progress: bool,
 }
 

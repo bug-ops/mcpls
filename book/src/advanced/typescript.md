@@ -106,6 +106,14 @@ Do not add this as a second `typescript` entry next to the default one. Two entr
 
 The native server reports diagnostics through pull requests only, does not support type hierarchy, and loads no tsconfig plugins.
 
+### References without the declaration
+
+Asked to leave out the declaration, the native server also drops imports, re-exports and implementing members, so a symbol that is only re-exported looks unused. mcpls recognizes the server by the name it reports at startup (`typescript-go`). For `get_references` with `include_declaration: false` it asks both ways and removes only the declaration at the queried position.
+
+As with `typescript-language-server`, a query from a use removes nothing: query from the declaration (or use `symbol_name`) to leave it out.
+
+One difference remains. For a symbol with several declarations (overloads, merged interfaces or namespaces, module augmentations), `typescript-language-server` removes all of them, while here only the queried one is removed and the others stay listed.
+
 ## What's Next
 
 Next, see how mcpls makes sure no language server process outlives it: [Process Lifetime](process-lifetime.md).

@@ -53,6 +53,15 @@ process down silently.
 | FR-005 | THE `util::supervise(what, run, cancel, delays)` helper SHALL rerun a task after a caught panic with `RestartBackoff` until cancelled, and the delivery and session supervisors SHALL use it; the backoff's panic log SHALL escape its payload | must |
 | FR-006 | WHEN the runtime body panics THE `mcpls` binary SHALL shut the runtime down with a bounded grace period (dropping every task and so every LSP child) and exit with the panicked outcome | must |
 
+### Blocking-pool join failures (#956)
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-007 | THE SYSTEM SHALL run fallible blocking-pool work through one helper that names the operation with a `BackgroundTask`: a panic is re-raised (the hook reports it once), a cancelled join becomes `Error::TaskFailed`. Every place that re-raises a joined panic uses one shared function A lint disallows spawning blocking tasks directly, with that helper as the one production exception. | must |
+| FR-008 | THE `BackgroundTask` kinds SHALL include document indexing, published-path resolution, edit-path checking and the vanished-file check | must |
+| FR-009 | A panic SHALL NOT be mapped to a transient filesystem error or to an I/O error, and SHALL NOT be retried. A site that treats a failed join as a fail-closed default does so for cancellation only; a panic in the edit-path check fails the call instead of dropping one edit from the result | must |
+| FR-010 | A canonicalization panic re-raised inside the diagnostics pump ends that pump through its panic containment: the server is marked push-degraded and its indexing state reset. On a tool path the caller receives an error through the tool panic containment | must |
+
 ## 3. Non-Functional Requirements
 
 | ID | Category | Requirement |

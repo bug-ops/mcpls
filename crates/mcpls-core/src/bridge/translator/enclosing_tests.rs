@@ -254,6 +254,7 @@ async fn run_references(
         .unwrap()
         .unwrap()
         .result
+        .result
 }
 
 fn outcome(result: &crate::bridge::LocationsResult, index: usize) -> EnclosingSymbolOutcome {
@@ -845,7 +846,7 @@ async fn test_enrichment_deadline_skips_remaining_files() {
         expect_request(&mut wire, "textDocument/didOpen").await;
         expect_request(&mut wire, "textDocument/documentSymbol").await;
     }
-    let result = handle.await.unwrap().unwrap().result;
+    let result = handle.await.unwrap().unwrap().result.result;
 
     assert_matches!(
         outcome(&result, 0),

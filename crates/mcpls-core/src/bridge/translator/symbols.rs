@@ -9,10 +9,10 @@ use lsp_types::{
 };
 
 use super::Translator;
-use super::addressing::MAX_SYMBOL_NAME_BYTES;
+use super::addressing::bounded_name;
 use super::dto::{
-    DocumentSymbolsResult, Location, ServerOutcome, ServerStatus, Symbol, WorkspaceQuery,
-    WorkspaceSymbol, WorkspaceSymbolResult, lsp_kind_to_u32,
+    DocumentSymbolsResult, Location, LocationUri, ServerOutcome, ServerStatus, Symbol,
+    WorkspaceQuery, WorkspaceSymbol, WorkspaceSymbolResult, lsp_kind_to_u32,
 };
 use super::encoding_ctx::EncodingCtx;
 use super::kind_filter::SymbolKindFilter;
@@ -25,7 +25,7 @@ use super::routing::{
 use crate::bridge::{ClientPath, Indexed};
 use crate::config::{ServerId, ToolKind};
 use crate::error::{Error, Result, ServerSpawnFailure};
-use crate::util::{lock_std, truncate_string};
+use crate::util::lock_std;
 
 /// The `workspace/symbol` request for `query`.
 fn workspace_symbol_params(query: WorkspaceQuery) -> LspWorkspaceSymbolParams {
@@ -49,12 +49,6 @@ pub(super) struct FetchedSymbols {
     pub(super) doc: PreparedDocument,
     pub(super) ctx: EncodingCtx,
     pub(super) response: Option<lsp_types::DocumentSymbolResponse>,
-}
-
-/// A server's symbol or container name, bounded so a result that repeats it per
-/// item stays small.
-fn bounded_name(name: String) -> String {
-    truncate_string(name, MAX_SYMBOL_NAME_BYTES)
 }
 
 /// Convert LSP document symbol to MCP symbol. `uri` is the queried
@@ -332,6 +326,7 @@ impl Translator {
         limit: u32,
         members: FanOutMembers,
     ) -> Result<WorkspaceSymbolResult> {
+        let asked = query.clone();
         let params = workspace_symbol_params(query);
         let ask = |(id, presence): (ServerId, MemberPresence)| {
             let params = params.clone();
@@ -347,9 +342,8 @@ impl Translator {
             futures::future::join_all(rest.into_iter().map(&ask))
         );
 
-        // One extra unique symbol is enough to know the result was cut.
         let effective_limit = effective_limit(limit);
-        let mut merged = MergedSymbols::new(effective_limit.saturating_add(1));
+        let mut merged = MergedSymbols::default();
         let mut outcomes = Vec::with_capacity(rest.len().saturating_add(1));
         let mut kind_filtered_out = 0_usize;
         let mut record = |(id, answer): (ServerId, Answer)| match answer {
@@ -400,7 +394,7 @@ impl Translator {
             Tally::Answered(producers) => producers,
         };
 
-        let (accepted, truncated) = merged.finish(effective_limit);
+        let (accepted, truncated) = merged.finish(asked.as_str(), effective_limit);
         let mut symbols = Vec::with_capacity(accepted.len());
         for (producer, raw) in accepted {
             symbols.push(
@@ -711,43 +705,70 @@ struct SymbolIdentity {
     range: lsp_types::Range,
 }
 
-/// The unique symbols of a fan-out, concatenated in config order, collection
-/// stopping at `cap`.
+/// How well a symbol of a merged search answers the query; the variant order is
+/// the rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchTier {
+    ExactInside,
+    Inside,
+    ExactOutside,
+    Outside,
+}
+
+impl MatchTier {
+    fn of(symbol: &RawWorkspaceSymbol, query: &str) -> Self {
+        match (symbol.out_of_workspace, symbol.name == query) {
+            (false, true) => Self::ExactInside,
+            (false, false) => Self::Inside,
+            (true, true) => Self::ExactOutside,
+            (true, false) => Self::Outside,
+        }
+    }
+}
+
+/// The unique symbols of a fan-out, collected in config order and ranked only
+/// once every server's are in.
+#[derive(Default)]
 struct MergedSymbols {
-    cap: usize,
     seen: HashSet<SymbolIdentity>,
     accepted: Vec<(Arc<Producer>, RawWorkspaceSymbol)>,
+    /// A server had a symbol beyond what is collected from it.
+    left_out: bool,
 }
 
 impl MergedSymbols {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            seen: HashSet::new(),
-            accepted: Vec::new(),
-        }
-    }
-
-    /// Adds `symbols` of `producer`, dropping any already accepted from this
-    /// server or an earlier one before it counts towards the cap.
+    /// Adds up to [`MAX_NORMALIZED_LOCATIONS`] symbols of `producer`, dropping
+    /// any already accepted from this server or an earlier one.
     fn extend(
         &mut self,
         producer: &Arc<Producer>,
         symbols: impl IntoIterator<Item = RawWorkspaceSymbol>,
     ) {
-        for symbol in symbols {
-            if self.accepted.len() >= self.cap {
-                return;
-            }
-            if self.seen.insert(symbol.identity()) {
-                self.accepted.push((Arc::clone(producer), symbol));
-            }
+        let seen = &mut self.seen;
+        let mut symbols = symbols.into_iter();
+        let unique = symbols
+            .by_ref()
+            .filter(|symbol| seen.insert(symbol.identity()))
+            .take(MAX_NORMALIZED_LOCATIONS);
+        for symbol in unique {
+            self.accepted.push((Arc::clone(producer), symbol));
         }
+        // Not inserted: a later server may still contribute this symbol.
+        self.left_out |= symbols.any(|symbol| !seen.contains(&symbol.identity()));
     }
 
-    /// The first `limit` symbols, and whether more were collected.
-    fn finish(mut self, limit: usize) -> (Vec<(Arc<Producer>, RawWorkspaceSymbol)>, bool) {
-        let truncated = self.accepted.len() > limit;
+    /// The best `limit` symbols for `query`, and whether any server had more.
+    ///
+    /// The sort is stable, so within a tier config order and then each
+    /// server's own order hold.
+    fn finish(
+        mut self,
+        query: &str,
+        limit: usize,
+    ) -> (Vec<(Arc<Producer>, RawWorkspaceSymbol)>, bool) {
+        self.accepted
+            .sort_by_cached_key(|(_, symbol)| MatchTier::of(symbol, query));
+        let truncated = self.left_out || self.accepted.len() > limit;
         self.accepted.truncate(limit);
         (self.accepted, truncated)
     }
@@ -789,7 +810,7 @@ impl RawWorkspaceSymbol {
             name: bounded_name(self.name),
             kind: lsp_kind_to_u32(self.kind),
             location: Location {
-                uri: self.uri,
+                uri: LocationUri::Absolute(self.uri),
                 range,
                 out_of_workspace: self.out_of_workspace,
             },
@@ -2601,22 +2622,68 @@ mod fan_out_tests {
     }
 
     #[test]
-    fn merged_symbols_stop_collecting_at_the_cap() {
-        let mut merged = MergedSymbols::new(3);
-        merged.extend(&producer("a"), (0..10).map(|line| raw("s", line)));
-        merged.extend(&producer("b"), (10..20).map(|line| raw("s", line)));
-        let (accepted, truncated) = merged.finish(2);
+    fn merged_symbols_cap_each_server_and_cut_only_at_the_end() {
+        let mut merged = MergedSymbols::default();
+        let many = u32::try_from(MAX_NORMALIZED_LOCATIONS).unwrap() + 5;
+        merged.extend(&producer("a"), (0..many).map(|line| raw("s", line)));
+        merged.extend(&producer("b"), [raw("s", many)]);
+        assert_eq!(merged.accepted.len(), MAX_NORMALIZED_LOCATIONS + 1);
+
+        let (accepted, truncated) = merged.finish("s", 2);
         assert_eq!(accepted.len(), 2);
         assert!(truncated);
     }
 
     #[test]
     fn merged_symbols_keep_the_same_name_at_a_different_range() {
-        let mut merged = MergedSymbols::new(10);
+        let mut merged = MergedSymbols::default();
         merged.extend(&producer("a"), [raw("s", 0), raw("s", 0), raw("s", 1)]);
-        let (accepted, truncated) = merged.finish(10);
+        let (accepted, truncated) = merged.finish("s", 10);
         assert_eq!(accepted.len(), 2);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn merged_symbols_rank_by_workspace_then_exact_name_keeping_config_order() {
+        let external = |name: &str, line| RawWorkspaceSymbol {
+            out_of_workspace: true,
+            ..raw(name, line)
+        };
+        let mut merged = MergedSymbols::default();
+        merged.extend(
+            &producer("a"),
+            [
+                external("add_all", 0),
+                external("add", 1),
+                raw("add_one", 2),
+            ],
+        );
+        merged.extend(&producer("b"), [raw("add", 3), raw("Add", 4)]);
+
+        let (accepted, truncated) = merged.finish("add", 4);
+
+        let lines: Vec<u32> = accepted
+            .iter()
+            .map(|(_, symbol)| symbol.range.start.line)
+            .collect();
+        assert_eq!(lines, [3, 2, 4, 1]);
+        assert!(truncated);
+    }
+
+    /// A server with more unique symbols than are collected marks the result
+    /// cut even when `limit` would hold everything collected.
+    #[test]
+    fn merged_symbols_report_what_a_server_had_beyond_the_cap() {
+        let cap = u32::try_from(MAX_NORMALIZED_LOCATIONS).unwrap();
+        for (returned, cut) in [(cap, false), (cap + 1, true)] {
+            let mut merged = MergedSymbols::default();
+            merged.extend(&producer("a"), (0..returned).map(|line| raw("s", line)));
+
+            let (accepted, truncated) = merged.finish("s", MAX_NORMALIZED_LOCATIONS);
+
+            assert_eq!(accepted.len(), MAX_NORMALIZED_LOCATIONS);
+            assert_eq!(truncated, cut, "{returned} symbols");
+        }
     }
 
     fn timed_out() -> MemberFailure {

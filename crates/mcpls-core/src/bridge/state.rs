@@ -28,7 +28,9 @@ use super::{LspLine, Utf16Column, WorkspacePath, WorkspaceRoots};
 use crate::config::{DocumentLimit, LanguageId, LanguageMap, ServerId, SizeLimit};
 use crate::error::{BackgroundTask, Error, Result};
 use crate::lsp::LspClient;
-use crate::util::{BoundedUtf8Error, RegularFile, SizeExceeded, check_bounded_utf8, lock_std};
+use crate::util::{
+    BoundedUtf8Error, RegularFile, SizeExceeded, check_bounded_utf8, lock_std, on_blocking_pool,
+};
 
 /// Debounce window for re-reading a file's content when its mtime is not yet
 /// [`mtime_settled`]. The stat itself is never debounced -- only this
@@ -162,9 +164,7 @@ impl DocumentText {
         if content.len() <= INLINE_INDEX_MAX_BYTES {
             return Ok(Self::new(content));
         }
-        tokio::task::spawn_blocking(move || Self::new(content))
-            .await
-            .map_err(|e| Error::Io(std::io::Error::other(e)))
+        on_blocking_pool(BackgroundTask::DocumentIndex, move || Self::new(content)).await
     }
 
     /// The full text.
@@ -1602,20 +1602,19 @@ impl DocumentTracker {
         let opened = match gate {
             OpenGate::Contained { roots, path } => {
                 let (roots, path) = (roots.clone(), path.clone());
-                tokio::task::spawn_blocking(move || roots.open_contained(&path))
+                on_blocking_pool(BackgroundTask::FileOpen, move || {
+                    roots.open_contained(&path)
+                })
+                .await?
             }
             OpenGate::Ungated(path) => {
                 let owned = path.to_path_buf();
-                tokio::task::spawn_blocking(move || {
+                on_blocking_pool(BackgroundTask::FileOpen, move || {
                     RegularFile::open(&owned).map_err(|error| error.into_error(&owned))
                 })
+                .await?
             }
-        }
-        .await
-        .map_err(|source| Error::TaskFailed {
-            task: BackgroundTask::FileOpen,
-            source,
-        })?;
+        };
         let (file, meta) = opened?.into_parts();
         self.check_file_size(meta.len())?;
         Ok((fs::File::from_std(file), meta))

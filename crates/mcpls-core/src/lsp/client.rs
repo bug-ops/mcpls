@@ -1,7 +1,7 @@
 //! LSP client implementation with async request/response handling.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 
 use lsp_types::{ErrorCodes, LspErrorCodes, LspRequestMethod};
 use serde::Serialize;
@@ -18,20 +18,19 @@ use crate::lsp::transport::{LspTransport, LspTransportReader, MAX_CONTENT_LENGTH
 use crate::lsp::types::{
     DecodedPublish, DroppedNotification, InboundMessage, JsonRpcError, JsonRpcNotification,
     JsonRpcOutcome, JsonRpcReply, JsonRpcRequest, JsonRpcResponse, JsonRpcVersion, LostPublish,
-    LspNotification, RequestId, UndecodableReason,
+    LspNotification, ProgressKind, RequestId, UndecodableReason,
 };
-use crate::lsp::{DropLog, Lane, NotificationSink, ServerMessage};
+use crate::lsp::{DropLog, Lane, NotificationSink, ReferencesQuirk, ServerMessage};
 use crate::redaction::{RedactedText, Redactions};
 use crate::util::{DropCounter, MAX_ERROR_MESSAGE_CALLER_BYTES};
 
 mod cancel;
+mod load_window;
 mod notification;
-mod progress;
 
 use cancel::{InFlightRequest, PendingRegistration, PendingRequests, Resolution};
+pub use load_window::{ColdAnchor, LoadBasis, LoadWindow, ProgressMark};
 use notification::OutboundNotification;
-pub use progress::ProgressMark;
-use progress::ProgressWindow;
 
 /// Maximum number of retry attempts for server-cancelled requests.
 const SERVER_CANCELLED_MAX_RETRIES: u32 = 3;
@@ -301,8 +300,11 @@ pub struct LspClient {
     /// Identity of the connection, shared by every clone.
     connection_id: ConnectionId,
 
-    /// `$/progress` activity as read by the message loop, shared by every clone.
-    progress: Arc<ProgressWindow>,
+    /// Load activity as read by the message loop, shared by every clone.
+    load: Arc<LoadWindow>,
+
+    /// Set once from the `initialize` answer, shared by every clone.
+    references_quirk: Arc<OnceLock<ReferencesQuirk>>,
 }
 
 /// Identity of one client connection, and so of one server process.
@@ -337,7 +339,8 @@ impl Clone for LspClient {
             receiver_task: None,
             redactions: Arc::clone(&self.redactions),
             connection_id: self.connection_id,
-            progress: Arc::clone(&self.progress),
+            load: Arc::clone(&self.load),
+            references_quirk: Arc::clone(&self.references_quirk),
         }
     }
 }
@@ -357,7 +360,7 @@ struct InboundState {
     lanes: Option<Lanes>,
     redactions: Arc<Redactions>,
     settings: Option<Arc<LspSettings>>,
-    progress: Arc<ProgressWindow>,
+    load: Arc<LoadWindow>,
 }
 
 /// Where an inbound notification goes, with the sender that takes it; see
@@ -439,7 +442,8 @@ impl LspClient {
             receiver_task: None,
             redactions: Arc::default(),
             connection_id: ConnectionId::next(),
-            progress: Arc::default(),
+            load: Arc::default(),
+            references_quirk: Arc::default(),
         }
     }
 
@@ -505,7 +509,7 @@ impl LspClient {
 
         let (command_tx, command_rx) = mpsc::channel(100);
 
-        let progress = Arc::<ProgressWindow>::default();
+        let load = Arc::<LoadWindow>::default();
 
         let receiver_task = tokio::spawn(Self::message_loop(
             transport,
@@ -516,7 +520,7 @@ impl LspClient {
                 lanes,
                 redactions: Arc::clone(&redactions),
                 settings: Self::shared_settings(&config),
-                progress: Arc::clone(&progress),
+                load: Arc::clone(&load),
             },
         ));
 
@@ -531,7 +535,8 @@ impl LspClient {
             receiver_task: Some(receiver_task),
             redactions,
             connection_id: ConnectionId::next(),
-            progress,
+            load,
+            references_quirk: Arc::default(),
         }
     }
 
@@ -540,9 +545,20 @@ impl LspClient {
         config.settings.clone().map(Arc::new)
     }
 
-    /// The `$/progress` activity of this connection, ordered with its responses.
-    pub(crate) fn progress(&self) -> &ProgressWindow {
-        &self.progress
+    /// Records how this server treats excluded declarations; the first call
+    /// wins.
+    pub(crate) fn set_references_quirk(&self, quirk: ReferencesQuirk) {
+        self.references_quirk.get_or_init(|| quirk);
+    }
+
+    /// See [`ReferencesQuirk`]; standard until `initialize` was answered.
+    pub(crate) fn references_quirk(&self) -> ReferencesQuirk {
+        self.references_quirk.get().copied().unwrap_or_default()
+    }
+
+    /// The load activity of this connection, ordered with its responses.
+    pub(crate) fn load_window(&self) -> &LoadWindow {
+        &self.load
     }
 
     /// Identity of the connection this client and its clones talk over.
@@ -1115,8 +1131,9 @@ impl LspClient {
     /// via [`crate::lsp::types::ProgressKind::from_value`] (shared with
     /// `bridge::indexing::IndexingTracker::observe_progress` so the two can't
     /// drift out of sync on which `kind`s are recognized) and goes to the
-    /// floor. So does an *unparseable* `$/progress` notification (e.g.
-    /// missing the mandatory `token` field), which falls back to
+    /// floor; only the connection's load window sees it. So does an
+    /// *unparseable* `$/progress` notification (e.g. missing the mandatory
+    /// `token` field), which falls back to
     /// `LspNotification::Other { method: "$/progress", .. }` at parse time:
     /// otherwise a server whose `report` payloads fail to deserialize could
     /// bypass the `kind`-based filter with malformed frames.
@@ -1135,11 +1152,12 @@ impl LspClient {
             LspNotification::ShowMessage(params) => {
                 Route::Messages(&lanes.notifications, ServerMessage::Show(params))
             }
-            LspNotification::Progress(params)
-                if crate::lsp::types::ProgressKind::from_value(&params.value).is_some() =>
-            {
-                Route::Lifecycle(&lanes.lifecycle, LspNotification::Progress(params))
-            }
+            LspNotification::Progress(params) => match ProgressKind::from_value(&params.value) {
+                Some(ProgressKind::Begin | ProgressKind::End) => {
+                    Route::Lifecycle(&lanes.lifecycle, LspNotification::Progress(params))
+                }
+                Some(ProgressKind::Report) | None => Route::Floor,
+            },
             LspNotification::Other { method, params }
                 if !matches!(
                     lsp_types::LspNotificationMethod::from(method.as_ref()),
@@ -1148,7 +1166,7 @@ impl LspClient {
             {
                 Route::Lifecycle(&lanes.lifecycle, LspNotification::Other { method, params })
             }
-            LspNotification::Progress(_) | LspNotification::Other { .. } => Route::Floor,
+            LspNotification::Other { .. } => Route::Floor,
         }
     }
 
@@ -1326,7 +1344,7 @@ impl LspClient {
             lanes,
             redactions,
             settings,
-            progress,
+            load,
         } = inbound;
         let lanes = lanes.as_ref();
         let settings = settings.as_deref();
@@ -1385,9 +1403,7 @@ impl LspClient {
                 // Parse notification into typed variant
                 let mut typed = LspNotification::parse(&notification.method, notification.params);
                 // Before routing, which drops everything on a client without lanes.
-                if let LspNotification::Progress(params) = &typed {
-                    progress.observe(params);
-                }
+                load.observe(&typed);
                 Self::redact_notification(&mut typed, redactions);
 
                 let route = Self::route(typed, lanes);
@@ -2607,6 +2623,35 @@ mod tests {
         );
     }
 
+    /// #1018: `report` frames reach the load window over the wire, so a load
+    /// that keeps reporting stays open past the staleness bound.
+    #[tokio::test(start_paused = true)]
+    async fn test_report_frames_from_the_wire_keep_a_load_open() {
+        let (client, mut server) = crate::test_lsp::fake_lsp_client();
+        let progress = |kind: &str| serde_json::json!({"token": 1, "value": {"kind": kind}});
+        let settle = || tokio::time::sleep(Duration::from_millis(1));
+
+        crate::test_lsp::write_notification(
+            &mut server.read_half_stdin,
+            "$/progress",
+            progress("begin"),
+        )
+        .await;
+        settle().await;
+        tokio::time::advance(Duration::from_secs(50)).await;
+        crate::test_lsp::write_notification(
+            &mut server.read_half_stdin,
+            "$/progress",
+            progress("report"),
+        )
+        .await;
+        settle().await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+
+        assert!(!client.load_window().is_open(LoadBasis::Begun));
+        assert!(client.load_window().is_open(LoadBasis::Active));
+    }
+
     /// #249 continuation: a client about to be discarded (e.g. superseded by
     /// a respawned replacement) must fail every still-pending request
     /// immediately rather than leaving callers to wait out their timeout.
@@ -2626,7 +2671,8 @@ mod tests {
             receiver_task: None,
             redactions: Arc::default(),
             connection_id: ConnectionId::next(),
-            progress: Arc::default(),
+            load: Arc::default(),
+            references_quirk: Arc::default(),
         };
 
         let (tx1, rx1) = oneshot::channel::<Result<Value>>();

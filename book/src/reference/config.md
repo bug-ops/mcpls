@@ -27,8 +27,44 @@ Overrides the text mcpls reports about itself. Every field is optional; omitting
 | `description` | `serverInfo.description` | The crate description | 1024 bytes |
 | `instructions` | `ServerInfo.instructions` | Built-in capability text | 4096 bytes |
 | `tool_prefix` | Every tool name, as `{tool_prefix}_{tool}` | No prefix | 32 bytes |
+| [`tools`](#tools) | Which tools are listed, callable and reported | Every tool | |
+| [`location_format`](#location_format) | How the five location tools spell each `uri` | `"uri"` | |
 
 Limits are in UTF-8 bytes. A whitespace-only value is rejected as empty; omit the key instead. `instructions` replaces the built-in text rather than appending to it. `tool_prefix` may contain only ASCII letters, digits, `_` and `-`, and must start and end with a letter or digit.
+
+### `tools`
+
+Limits which tools mcpls offers, for example to keep an assistant to read-only navigation or to save context. Set exactly one of `enabled` or `disabled`, naming tools without the `tool_prefix`:
+
+```toml
+[mcp]
+tools = { enabled = ["get_hover", "get_definition", "get_references"] }
+```
+
+```toml
+[mcp]
+tools = { disabled = ["restart_server"] }
+```
+
+A tool that is not exposed:
+
+- is absent from `tools/list` and cannot be called;
+- is left out of `get_tool_support`;
+- is named as disabled in the [tool-usage skill](../tools/overview.md#the-tool-usage-skill).
+
+The selection is fixed for the life of the process. Startup fails for an unknown or prefixed name, for both keys or neither, for an empty `enabled`, and for a `disabled` list that covers every tool.
+
+> [!IMPORTANT]
+> This is not access control. It restricts tools only: [diagnostics resources](../advanced/diagnostics.md#diagnostics-as-mcp-resources) stay readable and subscribable even when `get_diagnostics` and `get_cached_diagnostics` are disabled.
+
+### `location_format`
+
+`"uri"` (default) or `"relative"`. Absolute paths repeated in every entry take much of a long reference list. With `"relative"`, the five location tools (`get_definition`, `get_references`, `go_to_implementation`, `go_to_type_definition`, `go_to_declaration`) state the workspace root once and shorten the `uri` values under it. See [Relative location URIs](../tools/overview.md#relative-location-uris).
+
+```toml
+[mcp]
+location_format = "relative"
+```
 
 ## `[workspace]`
 
@@ -72,7 +108,7 @@ Servers starting at the same time. Others start as earlier ones finish `initiali
 
 Integer, above 3 and below 60. Default `30`.
 
-How long whole-workspace queries (hover, definition, references, rename, completions, code actions, call hierarchy) wait for the routed server to finish indexing, once a readiness signal has shown that indexing is in progress.
+How long whole-workspace queries (hover, definition, references, rename, completions, code actions, call hierarchy) wait for the routed server to finish indexing, once a readiness signal has shown that indexing is in progress. It also bounds every wait of [the calls that wait for the load to settle](../advanced/lifecycle.md#requests-that-wait-for-the-load-to-settle), including their 2 second cold window.
 
 ### `language_extensions`
 
@@ -235,11 +271,11 @@ Rules:
 - If two servers for one language are both applicable in the same workspace and share an identity, both omit `handles`, or both claim a tool, mcpls refuses to start and names the entries. Mutually exclusive `heuristics` make a pair unambiguous.
 - If the server a tool is routed to fails to spawn, the tool falls back to the language's catch-all, if one is running. Otherwise it reports that no server is available, and never falls back to a server that declined it through `handles`.
 - When a language has no catch-all, mcpls logs a warning naming the routing values no server claims.
-- `workspace_symbol_search` has no language. It is sent to every server that claims `workspace_symbols` and to every catch-all, merged in config order, and fails only if none of them answers.
+- `workspace_symbol_search` has no language. It is sent to every server that claims `workspace_symbols` and to every catch-all, merged and [ranked](../tools/code-intelligence.md#workspace_symbol_search), and fails only if none of them answers.
 
 ### `indexing`
 
-Set to `"disabled"` to exempt this server from indexing-readiness gating, for a server whose readiness signal is unreliable or too slow to use as a gate.
+Set to `"disabled"` to exempt this server from indexing-readiness gating, for a server whose readiness signal is unreliable or too slow to use as a gate. It also turns off the [cold window and load waits](../advanced/lifecycle.md#requests-that-wait-for-the-load-to-settle) of rename, references and the hierarchy walks, so their answers are returned as the server gives them.
 
 ### `selection`
 

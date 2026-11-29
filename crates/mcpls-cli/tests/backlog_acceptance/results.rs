@@ -298,11 +298,12 @@ fn test_resources_list_cursor_is_stable_when_a_document_opens_between_pages() {
     let second = mcp.request("resources/list", &json!({"cursor": cursor}));
 
     let page = second["result"]["resources"].as_array().expect("resources");
-    assert_eq!(page.len(), 1, "{second}");
-    assert!(
-        page[0]["uri"]
-            .as_str()
-            .is_some_and(|uri| uri.ends_with("b100.fk")),
-        "{second}"
-    );
+    let uris: Vec<&str> = page
+        .iter()
+        .filter_map(|entry| entry["uri"].as_str())
+        .collect();
+    assert_eq!(page.len(), 2, "{second}");
+    assert_eq!(uris.len(), 2, "{second}");
+    assert!(uris[0].ends_with("b100.fk"), "{second}");
+    assert_eq!(uris[1], "skill://mcpls-tool-usage/SKILL.md", "{second}");
 }

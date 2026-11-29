@@ -7,8 +7,8 @@ and [Complete Examples](https://bug-ops.github.io/mcpls/reference/config.html#co
 
 ## `[mcp]` fields
 
-Overrides the text mcpls reports about itself over MCP; every field is optional and
-independent, defaulting to mcpls's built-in text when omitted. `serverInfo.name`,
+Controls what mcpls reports over MCP; every field is optional and independent, with
+mcpls's built-in behavior when omitted. `serverInfo.name`,
 `version`, and `website_url` are not configurable here.
 
 | Field | Type | Default | Max size | Notes |
@@ -17,6 +17,8 @@ independent, defaulting to mcpls's built-in text when omitted. `serverInfo.name`
 | `description` | string | crate's `Cargo.toml` description | 1024 bytes | Overrides `serverInfo.description`. |
 | `instructions` | string | built-in capability blurb | 4096 bytes | **Replaces** `ServerInfo.instructions` entirely — does not append to the built-in text. Read it at connection time instead of assuming the built-in blurb; see the note below. |
 | `tool_prefix` | string | unprefixed tool names | 32 bytes | Prefixes every tool name with `{tool_prefix}_`, so a client running multiple mcpls bridges can tell their tools apart. Charset `[A-Za-z0-9_-]`, must start/end with a letter or digit. |
+| `tools` | table with `enabled` or `disabled` | every tool | — | Names without the prefix, e.g. `{ disabled = ["restart_server"] }`. Exactly one key; an unknown name, an empty `enabled` or disabling every tool fails startup. Hidden tools are not listed, callable or reported by `get_tool_support`. Not access control: MCP resources are unaffected. |
+| `location_format` | `"uri"` or `"relative"` | `"uri"` | — | `"relative"` makes `get_definition`, `get_references`, `go_to_implementation`, `go_to_type_definition` and `go_to_declaration` state `workspace_root` once and shorten `uri` values under it; other locations stay absolute. |
 
 Limits are UTF-8 bytes, not characters, and apply to the raw configured string,
 including surrounding whitespace — a whitespace-only value is rejected as empty

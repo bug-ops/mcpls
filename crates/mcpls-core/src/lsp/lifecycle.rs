@@ -29,8 +29,8 @@ use crate::config::{
     launch_defaults,
 };
 use crate::error::{
-    BackgroundTask, Error, InitFailureHint, InitPhase, Result, ServerSpawnFailure, StartupFailure,
-    StdioStream, UntrustedRefusal,
+    BackgroundTask, Error, ErrorChain, InitFailureHint, InitPhase, Result, ServerSpawnFailure,
+    StartupFailure, StdioStream, UntrustedRefusal,
 };
 use crate::lsp::client::{LspClient, SHUTDOWN_TIMEOUT};
 #[cfg(unix)]
@@ -47,6 +47,7 @@ use crate::lsp::{
     process_env, tsserver_pin,
 };
 use crate::redaction::Redactions;
+use crate::util::on_blocking_pool;
 
 /// Environment variables passed through to a spawned LSP server even though
 /// its environment is otherwise cleared.
@@ -443,12 +444,7 @@ impl ServerInitConfig {
         plan: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let config = self.clone();
-        crate::on_blocking_pool(move || plan(&config))
-            .await
-            .map_err(|source| Error::TaskFailed {
-                task: crate::error::BackgroundTask::ServerPlanning,
-                source,
-            })?
+        on_blocking_pool(BackgroundTask::ServerPlanning, move || plan(&config)).await?
     }
 
     /// This config with `tsserver` recorded as the pin mcpls chose.
@@ -868,7 +864,7 @@ impl LspServer {
     /// pool is shutting down.
     async fn init_failure_hint(config: &ServerInitConfig) -> Option<InitFailureHint> {
         let config = config.clone();
-        let hint = crate::on_blocking_pool(move || {
+        let hint = on_blocking_pool(BackgroundTask::ServerPlanning, move || {
             tsserver_pin::init_failure_hint(
                 config.server_config(),
                 config.workspace_roots(),
@@ -877,7 +873,7 @@ impl LspServer {
         })
         .await;
         hint.unwrap_or_else(|error| {
-            debug!(%error, "Dropped the init failure hint");
+            debug!(error = %ErrorChain(&error), "Dropped the init failure hint");
             None
         })
     }
@@ -1091,16 +1087,30 @@ impl LspServer {
             }),
             folding_range: Some(Self::folding_range_capabilities()),
             // typescript-language-server publishes nothing unless this object is present;
-            // only `versionSupport`, the one field the diagnostics cache retains.
-            publish_diagnostics: Some(lsp_types::PublishDiagnosticsClientCapabilities {
-                version_support: Some(true),
-                ..Default::default()
-            }),
+            // everything the diagnostics results carry, which excludes `data`.
+            publish_diagnostics: Some(Self::publish_diagnostics_capabilities()),
             selection_range: Some(lsp_types::SelectionRangeClientCapabilities {
                 dynamic_registration: Some(false),
             }),
             code_action: Some(Self::code_action_capabilities()),
             ..Default::default()
+        }
+    }
+
+    fn publish_diagnostics_capabilities() -> lsp_types::PublishDiagnosticsClientCapabilities {
+        lsp_types::PublishDiagnosticsClientCapabilities {
+            version_support: Some(true),
+            diagnostics_capabilities: lsp_types::DiagnosticsCapabilities {
+                related_information: Some(true),
+                tag_support: Some(lsp_types::ClientDiagnosticsTagOptions {
+                    value_set: vec![
+                        lsp_types::DiagnosticTag::Unnecessary,
+                        lsp_types::DiagnosticTag::Deprecated,
+                    ],
+                }),
+                code_description_support: Some(true),
+                ..Default::default()
+            },
         }
     }
 
@@ -1274,6 +1284,10 @@ impl LspServer {
                 }
             })?;
 
+        client.set_references_quirk(ReferencesQuirk::from_server_info(
+            result.server_info.as_ref(),
+        ));
+
         let position_encoding = result
             .capabilities
             .position_encoding
@@ -1291,6 +1305,7 @@ impl LspServer {
             InitializedParams {},
         )
         .await?;
+        client.load_window().mark_initialized();
         notify_handshake::<DidChangeConfigurationNotification>(
             client,
             InitPhase::DidChangeConfiguration,
@@ -1584,6 +1599,30 @@ where
             hint: None,
             stderr: None,
         })
+}
+
+/// How a server treats `textDocument/references` with the declaration
+/// excluded, decided once from the name it reports at `initialize`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReferencesQuirk {
+    /// Excludes only the declaration.
+    #[default]
+    Standard,
+    /// Also excludes imports, re-exports and implementing members as if they
+    /// were declarations (the native TypeScript server, #973).
+    DeclarationsAsReferences,
+}
+
+impl ReferencesQuirk {
+    /// The name the native TypeScript server reports.
+    const NATIVE_TYPESCRIPT: &str = "typescript-go";
+
+    fn from_server_info(info: Option<&lsp_types::ServerInfo>) -> Self {
+        match info {
+            Some(info) if info.name == Self::NATIVE_TYPESCRIPT => Self::DeclarationsAsReferences,
+            _ => Self::Standard,
+        }
+    }
 }
 
 /// Whether `error` means the connection to the server is gone, as opposed to
@@ -1912,18 +1951,20 @@ mod tests {
     }
 
     #[test]
-    fn test_client_capabilities_advertises_publish_diagnostics_with_version_support_only() {
+    fn test_client_capabilities_advertises_what_the_diagnostic_results_carry() {
         let capabilities = LspServer::client_capabilities(&PositionEncodings::DEFAULT, None)
             .text_document
             .and_then(|t| t.publish_diagnostics)
             .unwrap();
 
         assert_eq!(
-            capabilities,
-            lsp_types::PublishDiagnosticsClientCapabilities {
-                version_support: Some(true),
-                ..Default::default()
-            }
+            serde_json::to_value(capabilities).unwrap(),
+            serde_json::json!({
+                "versionSupport": true,
+                "relatedInformation": true,
+                "tagSupport": {"valueSet": [1, 2]},
+                "codeDescriptionSupport": true,
+            })
         );
     }
 
@@ -2068,7 +2109,12 @@ mod tests {
             "foldingRange": { "collapsedText": true },
         },
         "selectionRange": unregistered,
-        "publishDiagnostics": { "versionSupport": true },
+        "publishDiagnostics": {
+            "versionSupport": true,
+            "relatedInformation": true,
+            "tagSupport": { "valueSet": [1, 2] },
+            "codeDescriptionSupport": true
+        },
         "callHierarchy": unregistered,
         "typeHierarchy": unregistered,
         "inlayHint": unregistered,
@@ -2991,6 +3037,48 @@ sleep 5
 
             // The response written above must let `initialize` complete successfully.
             init_task.await.unwrap().unwrap();
+        }
+
+        /// #973/#1016: the reported server name decides the references quirk,
+        /// and writing `initialized` anchors the cold window.
+        #[tokio::test]
+        async fn test_initialize_records_the_references_quirk_and_the_cold_anchor() {
+            for (info, expected) in [
+                (
+                    serde_json::json!({"name": "typescript-go"}),
+                    ReferencesQuirk::DeclarationsAsReferences,
+                ),
+                (
+                    serde_json::json!({"name": "typescript-go-2"}),
+                    ReferencesQuirk::Standard,
+                ),
+                (serde_json::Value::Null, ReferencesQuirk::Standard),
+            ] {
+                let (client, mut server) = fake_lsp_client();
+                let config = crate::test_lsp::init_config_for(LspServerConfig::rust_analyzer());
+                let probe = client.clone();
+                assert_eq!(
+                    probe.load_window().cold_anchor(),
+                    crate::lsp::ColdAnchor::Pending
+                );
+                let init_task =
+                    tokio::spawn(async move { LspServer::initialize(&client, &config).await });
+
+                let mut reader = BufReader::new(&mut server.write_stdout);
+                let request = read_framed_message(&mut reader).await;
+                let mut result = serde_json::json!({ "capabilities": {} });
+                if !info.is_null() {
+                    result["serverInfo"] = info;
+                }
+                write_success_response(&mut server.read_half_stdin, &request["id"], result).await;
+                init_task.await.unwrap().unwrap();
+
+                assert_eq!(probe.references_quirk(), expected);
+                assert_ne!(
+                    probe.load_window().cold_anchor(),
+                    crate::lsp::ColdAnchor::Pending
+                );
+            }
         }
 
         /// The three client frames of a handshake: `initialize`, `initialized`

@@ -14,6 +14,7 @@ In this chapter you find every boundary mcpls enforces or cannot cross, in one p
 | Largest file opened | 10 MiB (at most 1 GiB) | `workspace.max_file_size` |
 | Servers starting at once | 8 | `workspace.max_concurrent_server_starts` |
 | Wait for indexing | 30 s (above 3, below 60) | `workspace.indexing_ready_timeout_seconds` |
+| Cold window before rename, references and hierarchy walks | 2 s after the server's handshake | Not configurable |
 | Handshake timeout | 30 s (1 to 900) | `timeout_seconds` |
 | Request timeout | 30 s (1 to 900) | `request_timeout_seconds` |
 | Project-marker search depth | 10 (at most 64) | `workspace.heuristics_max_depth` |
@@ -34,6 +35,7 @@ In this chapter you find every boundary mcpls enforces or cannot cross, in one p
 | Server log buffer, server message buffer | 100 and 50 entries per server, each text at most 256 KiB, so at worst about 38 MiB of text per server |
 | Completion and signature help documentation | 512 bytes per text, 16 KiB per call |
 | Symbol names in results | 256 bytes |
+| Diagnostic `source`; related entries per diagnostic; each related message | 128 bytes; 8; 1024 bytes |
 | Diagnostics sent with a code action request | 64 |
 | Indentation inference for formatting | the first 500 lines, up to 64 KiB |
 | `resources/list` cursor | 64 KiB |

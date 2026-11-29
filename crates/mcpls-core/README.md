@@ -48,6 +48,7 @@ async fn main() {
 - TOML configuration, server discovery by project markers, and trust controls (untrusted launcher, open-then-verify file access)
 - Cancellation of in-flight tool calls, forwarded to the language server as `$/cancelRequest`
 - Opt-in `symbol_source` context for location results, bounded per item and per call
+- `doctor`: a one-shot check of the configured language servers
 - Fan-out workspace symbol search across all eligible servers, with per-server outcomes and indexing status
 - stdio and optional HTTP transports; stdio requests over 4 MiB or undecodable are answered with `-32600` or `-32700`; an oversized LSP frame (10-256 MiB) fails only its own request
 

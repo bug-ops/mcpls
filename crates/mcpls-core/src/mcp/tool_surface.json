@@ -154,7 +154,7 @@
   {
     "name": "format_range",
     "title": "Format Range",
-    "description": "Format only a range with language-specific rules. Returns text edits the server reports for that range; edits are not filtered or applied. A line past the end of the file is rejected. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact.",
+    "description": "Format only a range with language-specific rules. Returns text edits the server reports for that range; edits are not filtered or applied. A line past the end of the file is rejected. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact.",
     "inputSchema": {
       "$defs": {
         "TabSize": {
@@ -334,7 +334,7 @@
   {
     "name": "get_cached_diagnostics",
     "title": "Cached Diagnostics",
-    "description": "Cached diagnostics from server notifications. Faster than the pull-model diagnostics tool, no new analysis. Errors with a retryable `ServerInitializing` while the file's server is still starting, and with `ServerFailedToStart` if it failed to start, instead of returning an empty list. `availability`: `published` (an empty list means clean), `pending` (nothing published yet) or `evicted` (a publish was dropped); an empty list next to `pending` or `evicted` is not clean. `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact.",
+    "description": "Cached diagnostics from server notifications. Faster than the pull-model diagnostics tool, no new analysis. Errors with a retryable `ServerInitializing` while the file's server is still starting, and with `ServerFailedToStart` if it failed to start, instead of returning an empty list. `availability`: `published` (an empty list means clean), `pending` (nothing published yet) or `evicted` (a publish was dropped); an empty list next to `pending` or `evicted` is not clean. `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -360,6 +360,10 @@
                 "null"
               ]
             },
+            "code_description_href": {
+              "description": "Documentation of `code`.",
+              "type": "string"
+            },
             "message": {
               "description": "Diagnostic message.",
               "type": "string"
@@ -367,8 +371,23 @@
             "range": {
               "$ref": "#/$defs/Range"
             },
+            "related_information": {
+              "items": {
+                "$ref": "#/$defs/RelatedDiagnostic"
+              },
+              "type": "array"
+            },
             "severity": {
               "$ref": "#/$defs/DiagnosticSeverity"
+            },
+            "source": {
+              "type": "string"
+            },
+            "tags": {
+              "items": {
+                "$ref": "#/$defs/DiagnosticTagKind"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -399,6 +418,18 @@
             {
               "const": "hint",
               "description": "Hint diagnostic.",
+              "type": "string"
+            }
+          ]
+        },
+        "DiagnosticTagKind": {
+          "oneOf": [
+            {
+              "const": "unnecessary",
+              "type": "string"
+            },
+            {
+              "const": "deprecated",
               "type": "string"
             }
           ]
@@ -471,6 +502,37 @@
             "end"
           ],
           "type": "object"
+        },
+        "RelatedDiagnostic": {
+          "properties": {
+            "location": {
+              "properties": {
+                "out_of_workspace": {
+                  "type": "boolean"
+                },
+                "range": {
+                  "$ref": "#/$defs/Range"
+                },
+                "uri": {
+                  "description": "URI; may be relative.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "uri",
+                "range"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "location",
+            "message"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -487,7 +549,7 @@
           "type": "array"
         },
         "indexing_in_progress": {
-          "description": "`true` if the routed server reported workspace indexing in progress during this read.",
+          "description": "Server loading or unsettled during the read: result may be partial.",
           "type": "boolean"
         },
         "positions_degraded": {
@@ -517,7 +579,7 @@
   {
     "name": "get_code_actions",
     "title": "Code Actions",
-    "description": "Code actions for range. Returns quick fixes, refactorings, and source actions with edits. Capped at a fixed maximum; `truncated: true` on the result means some actions, diagnostics, or edits were left out. An action's `edit.dropped` field, when non-empty, means some of that edit's changes were withheld (e.g. out-of-workspace files). The end line must exist in the file; a line past the end is rejected as invalid params. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Code actions for range. Returns quick fixes, refactorings, and source actions with edits. Capped at a fixed maximum; `truncated: true` on the result means some actions, diagnostics, or edits were left out. An action's `edit.dropped` field, when non-empty, means some of that edit's changes were withheld (e.g. out-of-workspace files). The end line must exist in the file; a line past the end is rejected as invalid params. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -668,6 +730,10 @@
                 "null"
               ]
             },
+            "code_description_href": {
+              "description": "Documentation of `code`.",
+              "type": "string"
+            },
             "message": {
               "description": "Diagnostic message.",
               "type": "string"
@@ -675,8 +741,23 @@
             "range": {
               "$ref": "#/$defs/Range"
             },
+            "related_information": {
+              "items": {
+                "$ref": "#/$defs/RelatedDiagnostic"
+              },
+              "type": "array"
+            },
             "severity": {
               "$ref": "#/$defs/DiagnosticSeverity"
+            },
+            "source": {
+              "type": "string"
+            },
+            "tags": {
+              "items": {
+                "$ref": "#/$defs/DiagnosticTagKind"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -707,6 +788,18 @@
             {
               "const": "hint",
               "description": "Hint diagnostic.",
+              "type": "string"
+            }
+          ]
+        },
+        "DiagnosticTagKind": {
+          "oneOf": [
+            {
+              "const": "unnecessary",
+              "type": "string"
+            },
+            {
+              "const": "deprecated",
               "type": "string"
             }
           ]
@@ -908,6 +1001,37 @@
           "required": [
             "start",
             "end"
+          ],
+          "type": "object"
+        },
+        "RelatedDiagnostic": {
+          "properties": {
+            "location": {
+              "properties": {
+                "out_of_workspace": {
+                  "type": "boolean"
+                },
+                "range": {
+                  "$ref": "#/$defs/Range"
+                },
+                "uri": {
+                  "description": "URI; may be relative.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "uri",
+                "range"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "location",
+            "message"
           ],
           "type": "object"
         },
@@ -1133,7 +1257,7 @@
   {
     "name": "get_definition",
     "title": "Go to Definition",
-    "description": "Definition location of a symbol. Returns file path, line, and character where declared. Capped at a fixed maximum for a pathological case; `truncated: true` on the result means more locations exist than are returned. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Definition location of a symbol. Returns file path, line, and character where declared. Capped at a fixed maximum for a pathological case; `truncated: true` on the result means more locations exist than are returned. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "LocationContext": {
@@ -1273,7 +1397,7 @@
               "$ref": "#/$defs/SourceOutcome"
             },
             "uri": {
-              "description": "URI of the document.",
+              "description": "URI; may be relative.",
               "type": "string"
             }
           },
@@ -1661,6 +1785,10 @@
         "truncated": {
           "description": "Whether `locations` was capped below the server's full response.",
           "type": "boolean"
+        },
+        "workspace_root": {
+          "description": "Root of the relative `uri` entries.",
+          "type": "string"
         }
       },
       "required": [
@@ -1678,7 +1806,7 @@
   {
     "name": "get_diagnostics",
     "title": "Diagnostics",
-    "description": "Diagnostics for a file. Returns errors, warnings, and hints with severity and location. `origin`: `pull`, `push_cache` when the server has no pull provider, or `cache_after_failed_pull` when the pull failed and the cache answered. `availability`: `published` (an empty list means clean), `pending` (nothing published yet) or `evicted` (a publish was dropped); an empty list next to `pending` or `evicted` is not clean. `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact. Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Diagnostics for a file. Returns errors, warnings, and hints with severity and location. `origin`: `pull`, `push_cache` when the server has no pull provider, or `cache_after_failed_pull` when the pull failed and the cache answered. `availability`: `published` (an empty list means clean), `pending` (nothing published yet) or `evicted` (a publish was dropped); an empty list next to `pending` or `evicted` is not clean. `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact. `context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "ResultContext": {
@@ -1727,6 +1855,10 @@
                 "null"
               ]
             },
+            "code_description_href": {
+              "description": "Documentation of `code`.",
+              "type": "string"
+            },
             "enclosing_symbol": {
               "$ref": "#/$defs/EnclosingSymbolOutcome",
               "description": "Present only when `context: \"enclosing_symbol\"` was requested."
@@ -1739,9 +1871,27 @@
               "$ref": "#/$defs/Range",
               "description": "Range where the diagnostic applies."
             },
+            "related_information": {
+              "description": "Other places involved, such as a conflicting definition; the first few only.",
+              "items": {
+                "$ref": "#/$defs/RelatedDiagnostic"
+              },
+              "type": "array"
+            },
             "severity": {
               "$ref": "#/$defs/DiagnosticSeverity",
               "description": "Severity of the diagnostic."
+            },
+            "source": {
+              "description": "What reported it, such as a compiler or linter.",
+              "type": "string"
+            },
+            "tags": {
+              "description": "Editor hints about the code the range covers.",
+              "items": {
+                "$ref": "#/$defs/DiagnosticTagKind"
+              },
+              "type": "array"
             }
           },
           "required": [
@@ -1772,6 +1922,18 @@
             {
               "const": "hint",
               "description": "Hint diagnostic.",
+              "type": "string"
+            }
+          ]
+        },
+        "DiagnosticTagKind": {
+          "oneOf": [
+            {
+              "const": "unnecessary",
+              "type": "string"
+            },
+            {
+              "const": "deprecated",
               "type": "string"
             }
           ]
@@ -2004,6 +2166,37 @@
           ],
           "type": "object"
         },
+        "RelatedDiagnostic": {
+          "properties": {
+            "location": {
+              "properties": {
+                "out_of_workspace": {
+                  "type": "boolean"
+                },
+                "range": {
+                  "$ref": "#/$defs/Range"
+                },
+                "uri": {
+                  "description": "URI; may be relative.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "uri",
+                "range"
+              ],
+              "type": "object"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "location",
+            "message"
+          ],
+          "type": "object"
+        },
         "SymbolFidelity": {
           "description": "How much ancestry an [`EnclosingSymbol`] name path carries.",
           "oneOf": [
@@ -2053,7 +2246,7 @@
           "description": "Set only with `context: \"enclosing_symbol\"`: how many files were enriched or skipped."
         },
         "indexing_in_progress": {
-          "description": "`true` if the routed server reported workspace indexing in progress during this read.",
+          "description": "Server loading or unsettled during the read: result may be partial.",
           "type": "boolean"
         },
         "origin": {
@@ -2088,7 +2281,7 @@
   {
     "name": "get_document_highlights",
     "title": "Document Highlights",
-    "description": "Occurrences of the symbol at position within the same file, each marked `read`, `write` or `text`. A file-local subset of get_references. Capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact.",
+    "description": "Occurrences of the symbol at position within the same file, each marked `read`, `write` or `text`. A file-local subset of get_references. Capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -2522,7 +2715,7 @@
   {
     "name": "get_hover",
     "title": "Hover",
-    "description": "Type and documentation info for a symbol. Returns signatures, docs, and inferred types. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact.",
+    "description": "Type and documentation info for a symbol. Returns signatures, docs, and inferred types. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -2776,7 +2969,7 @@
   {
     "name": "get_incoming_calls",
     "title": "Incoming Calls",
-    "description": "Functions calling the specified item. Takes call hierarchy item, returns callers, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Functions calling the specified item. Takes call hierarchy item, returns callers, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "HierarchyItem": {
@@ -3006,6 +3199,10 @@
           },
           "type": "array"
         },
+        "indexing_in_progress": {
+          "description": "Server loading or unsettled during the read: result may be partial.",
+          "type": "boolean"
+        },
         "positions_degraded": {
           "anyOf": [
             {
@@ -3023,7 +3220,8 @@
         }
       },
       "required": [
-        "calls"
+        "calls",
+        "indexing_in_progress"
       ],
       "type": "object"
     },
@@ -3037,7 +3235,7 @@
   {
     "name": "get_inlay_hints",
     "title": "Inlay Hints",
-    "description": "Inlay hints in range. Returns inferred type/parameter annotations the editor would render inline. Capped at a fixed maximum; `truncated: true` on the result means more hints exist than are returned. The end line must exist in the file; a line past the end is rejected as invalid params. `indexing_in_progress: true`: the routed server was still indexing, so an empty or partial result may be incomplete. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact.",
+    "description": "Inlay hints in range. Returns inferred type/parameter annotations the editor would render inline. Capped at a fixed maximum; `truncated: true` on the result means more hints exist than are returned. The end line must exist in the file; a line past the end is rejected as invalid params. `indexing_in_progress: true`: the server was loading during the read, or its load state could not be settled, so the result may be incomplete. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -3175,7 +3373,7 @@
           "type": "array"
         },
         "indexing_in_progress": {
-          "description": "`true` if the routed server reported workspace indexing in progress during this read.",
+          "description": "Server loading or unsettled during the read: result may be partial.",
           "type": "boolean"
         },
         "positions_degraded": {
@@ -3210,7 +3408,7 @@
   {
     "name": "get_outgoing_calls",
     "title": "Outgoing Calls",
-    "description": "Functions called by the specified item. Takes call hierarchy item, returns callees, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Functions called by the specified item. Takes call hierarchy item, returns callees, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "HierarchyItem": {
@@ -3440,6 +3638,10 @@
           },
           "type": "array"
         },
+        "indexing_in_progress": {
+          "description": "Server loading or unsettled during the read: result may be partial.",
+          "type": "boolean"
+        },
         "positions_degraded": {
           "anyOf": [
             {
@@ -3457,7 +3659,8 @@
         }
       },
       "required": [
-        "calls"
+        "calls",
+        "indexing_in_progress"
       ],
       "type": "object"
     },
@@ -3471,7 +3674,7 @@
   {
     "name": "get_references",
     "title": "Find References",
-    "description": "References to a symbol, across workspace. Capped at a fixed maximum for an extremely common symbol; `truncated: true` on the result means more references exist than are returned. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory). On an empty result, `index_coverage` gives `synced_documents` (documents currently synced) and `server_restarted` (once true, stays true); the server may not index other files, so not proof of absence.",
+    "description": "References to a symbol, across workspace. Capped at a fixed maximum for an extremely common symbol; `truncated: true` on the result means more references exist than are returned. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory). On an empty result, `index_coverage` gives `synced_documents` (documents currently synced) and `server_restarted` (once true, stays true); the server may not index other files, so not proof of absence.",
     "inputSchema": {
       "$defs": {
         "LocationContext": {
@@ -3616,7 +3819,7 @@
               "$ref": "#/$defs/SourceOutcome"
             },
             "uri": {
-              "description": "URI of the document.",
+              "description": "URI; may be relative.",
               "type": "string"
             }
           },
@@ -4000,6 +4203,10 @@
           "$ref": "#/$defs/IndexCoverage",
           "description": "Set only when `locations` is empty: what the routed server's answer covers."
         },
+        "indexing_in_progress": {
+          "description": "Server loading or unsettled during the read: result may be partial.",
+          "type": "boolean"
+        },
         "locations": {
           "description": "Locations found.",
           "items": {
@@ -4025,10 +4232,15 @@
         "truncated": {
           "description": "Whether `locations` was capped below the server's full response.",
           "type": "boolean"
+        },
+        "workspace_root": {
+          "description": "Root of the relative `uri` entries.",
+          "type": "string"
         }
       },
       "required": [
-        "locations"
+        "locations",
+        "indexing_in_progress"
       ],
       "type": "object"
     },
@@ -4417,7 +4629,7 @@
   {
     "name": "get_signature_help",
     "title": "Signature Help",
-    "description": "Signature help at position. Returns parameter info, active signature/parameter, and documentation while typing a call. `indexing_in_progress: true`: the routed server was still indexing, so an empty or partial result may be incomplete. `positions_degraded: \"request\"` (non-UTF-16 servers only) means the queried position was sent unconverted, so the result may not match the position asked about and should not be trusted.",
+    "description": "Signature help at position. Returns parameter info, active signature/parameter, and documentation while typing a call. `indexing_in_progress: true`: the server was loading during the read, or its load state could not be settled, so the result may be incomplete. `positions_degraded: \"request\"` (non-UTF-16 servers only) means the queried position was sent unconverted, so the result may not match the position asked about and should not be trusted.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -4531,7 +4743,7 @@
           ]
         },
         "indexing_in_progress": {
-          "description": "`true` if the routed server reported workspace indexing in progress during this read.",
+          "description": "Server loading or unsettled during the read: result may be partial.",
           "type": "boolean"
         },
         "positions_degraded": {
@@ -4573,7 +4785,7 @@
   {
     "name": "get_subtypes",
     "title": "Subtypes",
-    "description": "Subtypes (derived classes, implementors) of a type hierarchy item. Takes an item exactly as returned by prepare_type_hierarchy, get_supertypes or get_subtypes; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Subtypes (derived classes, implementors) of a type hierarchy item. Takes an item exactly as returned by prepare_type_hierarchy, get_supertypes or get_subtypes; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "HierarchyItem": {
@@ -4775,6 +4987,10 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "indexing_in_progress": {
+          "description": "Server loading or unsettled during the read: result may be partial.",
+          "type": "boolean"
+        },
         "items": {
           "description": "Type hierarchy items at the position, or the supertypes/subtypes of\nthe queried item.",
           "items": {
@@ -4792,7 +5008,8 @@
         }
       },
       "required": [
-        "items"
+        "items",
+        "indexing_in_progress"
       ],
       "type": "object"
     },
@@ -4806,7 +5023,7 @@
   {
     "name": "get_supertypes",
     "title": "Supertypes",
-    "description": "Supertypes (base classes, implemented interfaces) of a type hierarchy item. Takes an item exactly as returned by prepare_type_hierarchy, get_supertypes or get_subtypes; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Supertypes (base classes, implemented interfaces) of a type hierarchy item. Takes an item exactly as returned by prepare_type_hierarchy, get_supertypes or get_subtypes; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "HierarchyItem": {
@@ -5008,6 +5225,10 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "indexing_in_progress": {
+          "description": "Server loading or unsettled during the read: result may be partial.",
+          "type": "boolean"
+        },
         "items": {
           "description": "Type hierarchy items at the position, or the supertypes/subtypes of\nthe queried item.",
           "items": {
@@ -5025,7 +5246,8 @@
         }
       },
       "required": [
-        "items"
+        "items",
+        "indexing_in_progress"
       ],
       "type": "object"
     },
@@ -5348,7 +5570,7 @@
   {
     "name": "go_to_declaration",
     "title": "Go to Declaration",
-    "description": "Declaration location of the symbol at position. Differs from go-to-definition for languages that separate declaration from definition (C/C++ headers, interface members); servers without a declaration concept may return the definition. An empty result is valid. Capped at a fixed maximum; `truncated: true` on the result means more locations exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Declaration location of the symbol at position. Differs from go-to-definition for languages that separate declaration from definition (C/C++ headers, interface members); servers without a declaration concept may return the definition. An empty result is valid. Capped at a fixed maximum; `truncated: true` on the result means more locations exist than are returned. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "LocationContext": {
@@ -5419,7 +5641,7 @@
               "$ref": "#/$defs/SourceOutcome"
             },
             "uri": {
-              "description": "URI of the document.",
+              "description": "URI; may be relative.",
               "type": "string"
             }
           },
@@ -5751,6 +5973,10 @@
         "truncated": {
           "description": "Whether `locations` was capped below the server's full response.",
           "type": "boolean"
+        },
+        "workspace_root": {
+          "description": "Root of the relative `uri` entries.",
+          "type": "string"
         }
       },
       "required": [
@@ -5768,7 +5994,7 @@
   {
     "name": "go_to_implementation",
     "title": "Go to Implementation",
-    "description": "Implementation locations of a trait method or interface member. Capped at a fixed maximum for an extremely common trait/interface; `truncated: true` on the result means more implementations exist than are returned. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Implementation locations of a trait method or interface member. Capped at a fixed maximum for an extremely common trait/interface; `truncated: true` on the result means more implementations exist than are returned. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "LocationContext": {
@@ -5908,7 +6134,7 @@
               "$ref": "#/$defs/SourceOutcome"
             },
             "uri": {
-              "description": "URI of the document.",
+              "description": "URI; may be relative.",
               "type": "string"
             }
           },
@@ -6296,6 +6522,10 @@
         "truncated": {
           "description": "Whether `locations` was capped below the server's full response.",
           "type": "boolean"
+        },
+        "workspace_root": {
+          "description": "Root of the relative `uri` entries.",
+          "type": "string"
         }
       },
       "required": [
@@ -6313,7 +6543,7 @@
   {
     "name": "go_to_type_definition",
     "title": "Go to Type Definition",
-    "description": "Type definition location of an expression or symbol. Distinct from go-to-definition for variable bindings. Capped at a fixed maximum for a pathological case; `truncated: true` on the result means more locations exist than are returned. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. Pass `context: \"enclosing_symbol\"` to attach `enclosing_symbol` to each item: `status` `resolved` (with `name_path`, `kind`, `range`, `fidelity`), `top_level` (no symbol contains it), `not_computed` or `unavailable` (with a `reason`; nothing is known, never read as top level). Costs one documentSymbol request per distinct file, capped per call; `enrichment` reports files enriched or skipped and `cut_short`. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Type definition location of an expression or symbol. Distinct from go-to-definition for variable bindings. Capped at a fixed maximum for a pathological case; `truncated: true` on the result means more locations exist than are returned. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `context: \"enclosing_symbol\"` attaches `enclosing_symbol` to each item: `top_level` means no symbol contains it; `not_computed` or `unavailable` means nothing is known, never read as top level. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$defs": {
         "LocationContext": {
@@ -6453,7 +6683,7 @@
               "$ref": "#/$defs/SourceOutcome"
             },
             "uri": {
-              "description": "URI of the document.",
+              "description": "URI; may be relative.",
               "type": "string"
             }
           },
@@ -6841,6 +7071,10 @@
         "truncated": {
           "description": "Whether `locations` was capped below the server's full response.",
           "type": "boolean"
+        },
+        "workspace_root": {
+          "description": "Root of the relative `uri` entries.",
+          "type": "string"
         }
       },
       "required": [
@@ -6858,7 +7092,7 @@
   {
     "name": "prepare_call_hierarchy",
     "title": "Prepare Call Hierarchy",
-    "description": "Prepare call hierarchy for a symbol. Returns callable items for incoming/outgoing call analysis, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. `indexing_in_progress: true`: the routed server was still indexing, so an empty or partial result may be incomplete. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Prepare call hierarchy for a symbol. Returns callable items for incoming/outgoing call analysis, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. `indexing_in_progress: true`: the server was loading during the read, or its load state could not be settled, so the result may be incomplete. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7102,7 +7336,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "indexing_in_progress": {
-          "description": "`true` if the routed server reported workspace indexing in progress during this read.",
+          "description": "Server loading or unsettled during the read: result may be partial.",
           "type": "boolean"
         },
         "items": {
@@ -7155,7 +7389,7 @@
   {
     "name": "prepare_rename",
     "title": "Prepare Rename",
-    "description": "Whether the symbol at position can be renamed, before proposing a rename. `status` is `renameable` (with the identifier `range` and, when the server gives it, `placeholder`), `default_behavior` (rename is accepted but the server gives no range) or `not_renameable` (optionally with the server's `server_message`). Unsupported servers are refused with a capability error instead. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact.",
+    "description": "Whether the symbol at position can be renamed, before proposing a rename. `status` is `renameable` (with the identifier `range` and, when the server gives it, `placeholder`), `default_behavior` (rename is accepted but the server gives no range) or `not_renameable` (optionally with the server's `server_message`). Unsupported servers are refused with a capability error instead. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7318,7 +7552,7 @@
   {
     "name": "prepare_type_hierarchy",
     "title": "Prepare Type Hierarchy",
-    "description": "Prepare type hierarchy at position. Returns type items (classes, interfaces, structs) to pass to get_supertypes / get_subtypes, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `indexing_in_progress: true`: the routed server was still indexing, so an empty or partial result may be incomplete. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Prepare type hierarchy at position. Returns type items (classes, interfaces, structs) to pass to get_supertypes / get_subtypes, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. `indexing_in_progress: true`: the server was loading during the read, or its load state could not be settled, so the result may be incomplete. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7448,7 +7682,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "indexing_in_progress": {
-          "description": "`true` if the routed server reported workspace indexing in progress during this read.",
+          "description": "Server loading or unsettled during the read: result may be partial.",
           "type": "boolean"
         },
         "items": {
@@ -7483,7 +7717,7 @@
   {
     "name": "rename_symbol",
     "title": "Rename Symbol",
-    "description": "Rename symbol across workspace. Returns text edits and file operations (create, rename, delete); apply `changes` in order. A non-empty `dropped` field means some were withheld (e.g. out-of-workspace files, or `exceeds_item_cap`): the rename is incomplete, and remaining edits may depend on a withheld file operation, so do not apply blindly. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. An ambiguous name never produces an edit. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Rename symbol across workspace. Returns text edits and file operations (create, rename, delete); apply `changes` in order. A non-empty `dropped` field means some were withheld (e.g. out-of-workspace files, or `exceeds_item_cap`): the rename is incomplete, and remaining edits may depend on a withheld file operation, so do not apply blindly. Takes `line` + `character` or `symbol_name`; ambiguous names fail with candidates, unknown ones with the reason. An ambiguous name never produces an edit. `positions_degraded` (non-UTF-16 servers only): `\"request\"`: the position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"`: only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -8276,7 +8510,7 @@
               "description": "Range within the document."
             },
             "uri": {
-              "description": "URI of the document.",
+              "description": "URI; may be relative.",
               "type": "string"
             }
           },

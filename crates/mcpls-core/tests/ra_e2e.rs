@@ -1366,11 +1366,16 @@ fn sc_list_resources(client: &mut McpClient, _workspace: &Path) -> Result<(), St
         .as_array()
         .ok_or_else(|| format!("expected resources array, got {resp}"))?;
 
-    if resources.is_empty() {
+    let Some((skill, diagnostics)) = resources.split_last() else {
         return Err("list_resources: empty resources array".to_owned());
+    };
+    if skill["uri"] != "skill://mcpls-tool-usage/SKILL.md" {
+        return Err(format!(
+            "list_resources: the last entry is not the usage skill: {skill}"
+        ));
     }
 
-    for r in resources {
+    for r in diagnostics {
         let uri = r["uri"].as_str().unwrap_or("");
         if !uri.starts_with("lsp-diagnostics:///") {
             return Err(format!(

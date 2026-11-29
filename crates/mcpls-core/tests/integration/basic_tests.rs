@@ -1,5 +1,5 @@
 use mcpls_core::bridge::{Translator, WorkspaceRoots};
-use mcpls_core::config::{ServerConfig, ServerId, ToolKind, ToolRouter};
+use mcpls_core::config::{LanguageId, ServerConfig, ServerId, ToolKind, ToolRouter};
 
 #[expect(unused, reason = "shared helpers; not every test uses all of them")]
 use crate::common::test_utils::{
@@ -87,12 +87,12 @@ fn test_two_server_routing_fixture_loads_and_routes() {
         .expect("two_server_routing.toml must not be ambiguous");
 
     assert_eq!(
-        router.resolve("python", ToolKind::Diagnostics),
+        router.resolve(&LanguageId::from_static("python"), ToolKind::Diagnostics),
         Some(&ServerId::from_static("pylsp")),
         "pylsp explicitly claims diagnostics"
     );
     assert_eq!(
-        router.resolve("python", ToolKind::Hover),
+        router.resolve(&LanguageId::from_static("python"), ToolKind::Hover),
         Some(&ServerId::from_static("pyright")),
         "pyright is the catch-all for everything else"
     );
