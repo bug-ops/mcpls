@@ -16,12 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `mcpls doctor` checks that configured language servers resolve, start and support the tools, as a JSON report (#976).
-- `[mcp] tools` enables or disables tools by name (#995).
-- `[mcp] location_format = "relative"` returns location URIs relative to a stated workspace root (#977).
-- Diagnostics carry `source`, `tags`, `code_description_href` and related information (#979).
-- A tool-usage skill is served over the Skills extension and listed in `resources/list` (#980).
-- `get_references` and the hierarchy walks report `indexing_in_progress` (#1019).
+- `mcpls doctor` checks that configured language servers resolve, start and support the tools, as a JSON report (#976, #1037).
+- `[mcp] tools` enables or disables tools by name (#995, #1037).
+- `[mcp] location_format = "relative"` returns location URIs relative to a stated workspace root (#977, #1037).
+- Diagnostics carry `source`, `tags`, `code_description_href` and related information (#979, #1037).
+- A tool-usage skill is served over the Skills extension and listed in `resources/list` (#980, #1037).
+- `get_references` and the hierarchy walks report `indexing_in_progress` (#1019, #1037).
 - `get_server_logs` and `get_server_messages` name the sending server, accept `server` and buffer per server (#1011, #1027).
 - `get_tool_support` reports `not_started` routes with the server and the reason (#1002, #1027).
 - `workspace_symbol_search` reports `kind_filtered_out` (#970, #1027).
@@ -31,15 +31,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** `Location.uri` is `LocationUri`; `LocationsResult`, `Diagnostic` and `McpConfig` gain fields, and `diagnostics_from_cache_entry` takes the workspace roots (#977, #979, #995).
-- **Breaking:** `handle_references` and the hierarchy handlers return `Indexed<..>` (#1019).
-- **Breaking:** `ResourceUriError` variants are reworked and hold bounded payloads (#958).
-- **Breaking:** `ToolRouter::{resolve,catch_all_for,has_language}` take `&LanguageId` (#957).
-- **Breaking:** twelve public error and reason enums are `#[non_exhaustive]`, as are the new `InitializeOutcome`, `CoverageStatus` and `DiagnosticTagKind` (#962).
-- Declaring diagnostic tag support makes pyright report unused, unreachable and deprecated code as `hint` diagnostics (#979).
-- **Breaking:** a panic in blocking work is re-raised instead of returned as an error, and `BackgroundTask` gains variants (#956).
-- Merged `workspace_symbol_search` ranks in-workspace and exact-name matches before applying `limit` (#1004).
-- Tool descriptions are shorter, and the client declares diagnostic related information, tags and rule links (#979, #980).
+- **Breaking:** `Location.uri` is `LocationUri`; `LocationsResult`, `Diagnostic` and `McpConfig` gain fields, and `diagnostics_from_cache_entry` takes the workspace roots (#977, #979, #995, #1037).
+- **Breaking:** `handle_references` and the hierarchy handlers return `Indexed<..>` (#1019, #1037).
+- **Breaking:** `ResourceUriError` variants are reworked and hold bounded payloads (#958, #1037).
+- **Breaking:** `ToolRouter::{resolve,catch_all_for,has_language}` take `&LanguageId` (#957, #1037).
+- **Breaking:** twelve public error and reason enums are `#[non_exhaustive]`, as are the new `InitializeOutcome`, `CoverageStatus` and `DiagnosticTagKind` (#962, #1037).
+- Declaring diagnostic tag support makes pyright report unused, unreachable and deprecated code as `hint` diagnostics (#979, #1037).
+- **Breaking:** a panic in blocking work is re-raised instead of returned as an error, and `BackgroundTask` gains variants (#956, #1037).
+- Merged `workspace_symbol_search` ranks in-workspace and exact-name matches before applying `limit` (#1004, #1037).
+- Tool descriptions are shorter, and the client declares diagnostic related information, tags and rule links (#979, #980, #1037).
 - **Breaking:** `rename_symbol` and code actions return create, rename and delete file operations; `changes` is `Vec<WorkspaceChange>`, `unsupported_file_operation` is removed and `shadowed_by_changes` is renamed `shadowed` (#971, #1027).
 - **Breaking:** the HTTP transport keeps one standalone GET stream per session; a newer one ends the previous one (#1008, #1027).
 - **Breaking:** formatting without options keeps the file's indentation; `tab_size` and `insert_spaces` are `Option` and the format handlers take `IndentationRequest` (#1007, #1027).
@@ -54,13 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Rename and references right after server start wait for project enumeration instead of returning a partial result (#1016).
-- A load that keeps reporting past 60 s still fails rename retryably (#1018).
-- A request the server rejects during a load is resent after it or fails retryably (#1017).
-- Readiness signals read during startup, restart and respawn apply before the first request (#1017).
-- TypeScript 7 `get_references` without the declaration keeps imports, re-exports and implementations (#973).
-- Symbol and container names in ambiguity candidates and `resolved_symbol` are bounded (#1021).
-- `resources/list` no longer lists UNC files that cannot be read (#1020).
+- Rename and references right after server start wait for project enumeration instead of returning a partial result (#1016, #1037).
+- A load that keeps reporting past 60 s still fails rename retryably (#1018, #1037).
+- A request the server rejects during a load is resent after it or fails retryably (#1017, #1037).
+- Readiness signals read during startup, restart and respawn apply before the first request (#1017, #1037).
+- TypeScript 7 `get_references` without the declaration keeps imports, re-exports and implementations (#973, #1037).
+- Symbol and container names in ambiguity candidates and `resolved_symbol` are bounded (#1021, #1037).
+- `resources/list` no longer lists UNC files that cannot be read (#1020, #1037).
 - `mcpls-core` builds against `rmcp` 3.12 (#954, #1027).
 - Call hierarchy works with `typescript-language-server`, and a client capability is declared for every request mcpls sends (#969, #970, #1027).
 - Rename, references and hierarchy requests are re-sent when the server started loading meanwhile; rename fails retryably if it is still loading (#972, #1027).
@@ -73,8 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The name-addressing error no longer says a local or parameter is not defined (#1013, #1027).
 - `serverInfo.description` describes the server (#990, #1027).
 - Text logs carry no ANSI colours when stderr is not a terminal or `NO_COLOR` is set (#999, #1027).
-- `cargo deny` passes again: `deny.toml` ignores RUSTSEC-2026-0543 (`chrono`) and `url` is updated to 2.5.9 (#942, #945).
-- The `mcpls-bench` forced-kill process-tree test no longer races the `setsid` escapee on Linux (#943, #945).
+- `cargo deny` passes again: `deny.toml` ignores RUSTSEC-2026-0543 (`chrono`) and `url` is updated to 2.5.9 (#942, #945, #1037).
+- The `mcpls-bench` forced-kill process-tree test no longer races the `setsid` escapee on Linux (#943, #945, #1037).
 
 ## [0.10.0] - 2026-11-15
 
