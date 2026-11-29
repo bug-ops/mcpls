@@ -87,8 +87,8 @@ pub enum SymbolResolutionData {
         /// Symbols of that name excluded by the kind or container filter.
         excluded_by_filters: usize,
     },
-    /// The name occurs in the file but no symbol defines it there (an import
-    /// or a plain reference).
+    /// The name occurs in the file's text but no document symbol has it (a local
+    /// variable, a parameter, a reference or an import).
     NotDefinedInFile {
         /// The requested name.
         name: String,
@@ -147,8 +147,9 @@ impl fmt::Display for SymbolResolutionData {
             }
             Self::NotDefinedInFile { name } => write!(
                 f,
-                "`{name}` is not defined in this file (it only occurs as a reference or import); \
-                 find its definition with `workspace_symbol_search` or address it by line and character"
+                "no document symbol named `{name}` exists in this file, but the name occurs in its \
+                 text (it may be a local variable, a parameter, a reference or an import); address it \
+                 by line and character"
             ),
             Self::PositionUnverified { name, candidate } => write!(
                 f,

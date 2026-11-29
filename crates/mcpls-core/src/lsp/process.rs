@@ -227,8 +227,11 @@ impl ServerProcess {
         self.child.stderr().take()
     }
 
+    /// Non-blocking status check of the leader only: the job wrapper's own
+    /// `try_wait` reports nothing until every process in the job is gone, which
+    /// would hide a crashed server behind its live children.
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        self.child.inner_mut().try_wait()
     }
 
     /// Wait for the leader process only: the job wrapper's own `wait` blocks
@@ -270,13 +273,14 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
     }
 
-    #[tokio::test]
-    async fn test_dropping_server_process_kills_grandchild() {
+    /// A server whose leader starts a long-lived grandchild and then runs
+    /// `then`, with the grandchild's pid once it is up.
+    async fn spawn_with_grandchild(then: &str) -> (tempfile::TempDir, ServerProcess, u32) {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("grandchild.pid");
         let script = format!(
             "$p=Start-Process ping -ArgumentList '-n','600','127.0.0.1' -PassThru \
-             -WindowStyle Hidden; Set-Content -Path '{}' -Value $p.Id; Start-Sleep 600",
+             -WindowStyle Hidden; Set-Content -Path '{}' -Value $p.Id; {then}",
             pid_file.display()
         );
         let mut command = Command::new("powershell");
@@ -302,6 +306,29 @@ mod tests {
             );
             sleep(Duration::from_millis(100)).await;
         };
+        (dir, process, pid)
+    }
+
+    #[tokio::test]
+    async fn test_try_wait_reports_an_exited_leader_while_a_grandchild_lives() {
+        let (_dir, mut process, pid) = spawn_with_grandchild("exit 3").await;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "leader exit never reported");
+            sleep(Duration::from_millis(100)).await;
+        };
+
+        assert_eq!(status.code(), Some(3));
+        assert!(pid_listed(pid).await);
+    }
+
+    #[tokio::test]
+    async fn test_dropping_server_process_kills_grandchild() {
+        let (_dir, process, pid) = spawn_with_grandchild("Start-Sleep 600").await;
         assert!(pid_listed(pid).await);
 
         drop(process);

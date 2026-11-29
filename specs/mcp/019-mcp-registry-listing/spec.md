@@ -121,6 +121,7 @@ THEN none exist, so none enables untrusted-workspace mode or any other trust-rel
 | FR-007 | THE release flow SHALL publish the crate to crates.io before the registry entry, so the registry never points at a missing package | must |
 | FR-008 | THE listing SHALL add no new build artifact, image or secret to the release flow | must |
 | FR-009 | THE package SHALL contain the mcpls binary only; language servers are not bundled, and the documentation SHALL say that a registry-installed instance needs `cargo install mcpls` and separately installed language servers | must |
+| FR-022 | THE default `serverInfo.description` of `initialize` (used when `[mcp].description` is unset) SHALL equal the `description` of `server.json`, not the library crate's description (#990) | must |
 | FR-010 | THE registry-started process SHALL keep the existing runtime posture: stdio entrypoint, no new network listeners by default | must |
 
 ### Release integration

@@ -12,17 +12,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lsp_types::ServerCapabilities;
+use schemars::JsonSchema;
+use serde::Serialize;
 
 use super::Translator;
 use super::pull_support::PullSupport;
 use super::routing::{
     Capability, FanOutMembers, LanguageCandidates, MemberPresence, RouteLookup,
-    WorkspaceRouteLookup, is_untrusted_refusal, lookup_route, lookup_workspace_route,
-    workspace_fan_out_members,
+    WorkspaceRouteLookup, configured_failure, is_untrusted_refusal, lookup_route,
+    lookup_workspace_route, workspace_fan_out_members,
 };
 use crate::bridge::ClientPath;
 use crate::config::{LanguageId, LanguageMap, ServerId, ToolKind, ToolRouter};
-use crate::error::Result;
+use crate::error::{Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure};
 use crate::util::lock_std;
 
 /// Whether one route of a tool would be dispatched to a capable server.
@@ -53,8 +55,47 @@ pub enum RouteSupport {
     },
     /// The routed server is still initializing, or its capabilities are unknown.
     Initializing,
+    /// The server that would have served the tool never started, so the live
+    /// router no longer routes to it.
+    NotStarted {
+        /// The server.
+        server: ServerId,
+        /// Why it is not running.
+        reason: NotStartedReason,
+        /// The text a call to the tool fails with.
+        message: String,
+    },
     /// No server is routed for this tool.
     NoServer,
+}
+
+/// Why a configured server of a route is not running.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::bridge::NotStartedReason;
+///
+/// let wire = serde_json::to_string(&NotStartedReason::FailedToStart)?;
+/// assert_eq!(wire, r#""failed_to_start""#);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotStartedReason {
+    /// Spawning or initializing it failed.
+    FailedToStart,
+    /// Untrusted-workspace mode refused to start it.
+    Refused,
+}
+
+impl From<&StartupFailure> for NotStartedReason {
+    fn from(failure: &StartupFailure) -> Self {
+        match failure {
+            StartupFailure::Spawn(_) | StartupFailure::InitTaskPanicked => Self::FailedToStart,
+            StartupFailure::RefusedUntrustedWorkspace(_) => Self::Refused,
+        }
+    }
 }
 
 /// One server of a fanned-out workspace tool and what it would do for it.
@@ -147,7 +188,8 @@ pub struct ToolSupportSnapshot {
     language_map: Arc<LanguageMap>,
     router: Arc<ToolRouter>,
     configured_router: Arc<ToolRouter>,
-    refused: HashSet<ServerId>,
+    /// Every recorded startup failure and refusal, sorted by server id.
+    failures: Vec<ServerSpawnFailure>,
     expected: HashSet<ServerId>,
     dead: HashSet<ServerId>,
     running: HashMap<ServerId, RunningSupport>,
@@ -212,7 +254,7 @@ impl ToolSupportSnapshot {
                     .filter(|id| self.expected.contains(*id))
                     .cloned()
             },
-            |_| None,
+            |id| self.failure(id).cloned(),
         );
         match lookup {
             RouteLookup::Registered(server, ()) => {
@@ -226,9 +268,15 @@ impl ToolSupportSnapshot {
                 }
             }
             RouteLookup::Initializing(_) => RouteSupport::Initializing,
-            RouteLookup::Failed(_) | RouteLookup::Dangling { .. } | RouteLookup::Unrouted => {
-                RouteSupport::NoServer
-            }
+            RouteLookup::Failed(failure) => Self::not_started(&failure),
+            RouteLookup::Unrouted => configured_failure(
+                &self.configured_router,
+                &LanguageCandidates::new(language.clone()),
+                tool,
+                |id| self.failure(id),
+            )
+            .map_or(RouteSupport::NoServer, Self::not_started),
+            RouteLookup::Dangling { .. } => RouteSupport::NoServer,
         }
     }
 
@@ -255,9 +303,53 @@ impl ToolSupportSnapshot {
             WorkspaceRouteLookup::Initializing(_) | WorkspaceRouteLookup::AllInitializing => {
                 RouteSupport::Initializing
             }
-            WorkspaceRouteLookup::Dangling(_)
-            | WorkspaceRouteLookup::NothingConfigured
-            | WorkspaceRouteLookup::NoClaimant => RouteSupport::NoServer,
+            WorkspaceRouteLookup::Dangling(_) => RouteSupport::NoServer,
+            WorkspaceRouteLookup::NothingConfigured => self.nothing_started(tool),
+            WorkspaceRouteLookup::NoClaimant => self
+                .configured_claimant_failure(tool)
+                .map_or(RouteSupport::NoServer, Self::not_started),
+        }
+    }
+
+    fn failure(&self, id: &ServerId) -> Option<&ServerSpawnFailure> {
+        self.failures
+            .iter()
+            .find(|failure| &failure.server_id == id)
+    }
+
+    fn configured_claimant_failure(&self, tool: ToolKind) -> Option<&ServerSpawnFailure> {
+        self.failure(self.configured_router.resolve_any(tool).ok()?)
+    }
+
+    /// The route of a workspace `tool` when no server at all is running: the
+    /// call then reports every failure at once.
+    fn nothing_started(&self, tool: ToolKind) -> RouteSupport {
+        self.configured_claimant_failure(tool)
+            .or_else(|| self.failures.first())
+            .map_or(RouteSupport::NoServer, |claimant| {
+                Self::not_started_with(
+                    claimant,
+                    &Error::AllServersFailedToInit {
+                        failures: self.failures.clone(),
+                    },
+                )
+            })
+    }
+
+    fn not_started(failure: &ServerSpawnFailure) -> RouteSupport {
+        Self::not_started_with(
+            failure,
+            &Error::ServerFailedToStart(Box::new(failure.clone())),
+        )
+    }
+
+    /// Spells the message as the tool call's `error` renders it, so the two
+    /// cannot drift apart. Redaction is applied to the report as a whole.
+    fn not_started_with(failure: &ServerSpawnFailure, error: &Error) -> RouteSupport {
+        RouteSupport::NotStarted {
+            server: failure.server_id.clone(),
+            reason: NotStartedReason::from(&failure.reason),
+            message: ErrorChain(error).to_string(),
         }
     }
 
@@ -272,7 +364,7 @@ impl ToolSupportSnapshot {
         workspace_fan_out_members(
             &self.configured_router,
             tool,
-            |id| self.refused.contains(id),
+            |id| self.failure(id).is_some_and(is_untrusted_refusal),
             |id| self.registered.contains(id),
             |id| self.expected.contains(id),
         )
@@ -399,12 +491,7 @@ impl Translator {
             })
             .cloned()
             .collect();
-        let refused = servers
-            .failures()
-            .into_iter()
-            .filter(is_untrusted_refusal)
-            .map(|failure| failure.server_id)
-            .collect();
+        let failures = servers.failures();
         drop(servers);
         // Read after the registry: a settlement writes the registry first and
         // the router after, so a router that is newer than the registry only
@@ -414,7 +501,7 @@ impl Translator {
             language_map: Arc::clone(&self.language_map),
             router,
             configured_router: Arc::clone(&self.configured_router),
-            refused,
+            failures,
             expected,
             dead,
             running,
@@ -438,11 +525,14 @@ impl Translator {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use tempfile::TempDir;
 
     use super::super::testing::translator_with_capabilities;
     use super::*;
-    use crate::config::{FileExtension, ServerSettlement};
+    use crate::config::{FileExtension, ServerCommand, ServerSettlement};
+    use crate::error::UntrustedRefusal;
     use crate::test_lsp::client_path;
 
     fn rust_language_map() -> Arc<LanguageMap> {
@@ -473,7 +563,7 @@ mod tests {
             language_map: rust_language_map(),
             configured_router: Arc::clone(&router),
             router,
-            refused: HashSet::new(),
+            failures: Vec::new(),
             expected: ids(expected),
             dead: HashSet::new(),
             running: caps
@@ -749,7 +839,7 @@ mod tests {
             language_map: rust_language_map(),
             router: Arc::new(router),
             configured_router: Arc::new(ToolRouter::default()),
-            refused: HashSet::new(),
+            failures: Vec::new(),
             expected: HashSet::new(),
             dead: HashSet::new(),
             running: HashMap::new(),
@@ -799,7 +889,7 @@ mod tests {
                 ),
             ])),
             configured_router: Arc::new(ToolRouter::default()),
-            refused: HashSet::new(),
+            failures: Vec::new(),
             expected: HashSet::new(),
             dead: HashSet::new(),
             running: HashMap::new(),
@@ -814,7 +904,7 @@ mod tests {
             language_map: rust_language_map(),
             router: Arc::new(ToolRouter::default()),
             configured_router: Arc::new(ToolRouter::default()),
-            refused: HashSet::new(),
+            failures: Vec::new(),
             expected: HashSet::new(),
             dead: HashSet::new(),
             running: HashMap::new(),
@@ -871,6 +961,87 @@ mod tests {
         );
     }
 
+    fn startup_failure(id: &str, reason: StartupFailure) -> ServerSpawnFailure {
+        ServerSpawnFailure {
+            server_id: ServerId::new(id).unwrap(),
+            language_id: LanguageId::from_static("rust"),
+            command: ServerCommand::from_static("rust-analyzer"),
+            reason,
+        }
+    }
+
+    /// A translator routing `rust` to a server that never started for `reason`.
+    fn unstarted_translator(dir: &TempDir, reason: StartupFailure) -> Translator {
+        let mut translator = Translator::new()
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("rust"),
+                LanguageId::from_static("rust"),
+            )]));
+        translator.set_workspace_roots(
+            crate::bridge::WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
+        );
+        translator.record_startup_failures(&[startup_failure("rust", reason)]);
+        translator.rebind_router_to_settled();
+        translator
+    }
+
+    #[test]
+    fn test_unstarted_server_is_named_with_the_tool_call_error() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("a.rs");
+        let cases = [
+            (
+                StartupFailure::InitTaskPanicked,
+                NotStartedReason::FailedToStart,
+            ),
+            (
+                StartupFailure::RefusedUntrustedWorkspace(UntrustedRefusal::NotAllowed {
+                    builtin: None,
+                }),
+                NotStartedReason::Refused,
+            ),
+        ];
+        for (failure, expected_reason) in cases {
+            let translator = unstarted_translator(&dir, failure);
+            let call_error = translator
+                .client_for_file(&file, ToolKind::Hover)
+                .unwrap_err();
+
+            let support = translator
+                .tool_support_snapshot()
+                .document_support(&LanguageId::from_static("rust"), ToolKind::Hover);
+
+            assert_eq!(
+                support,
+                RouteSupport::NotStarted {
+                    server: ServerId::from_static("rust"),
+                    reason: expected_reason,
+                    message: ErrorChain(&call_error).to_string(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_unstarted_workspace_claimant_reports_every_failure() {
+        let dir = TempDir::new().unwrap();
+        let translator = unstarted_translator(&dir, StartupFailure::InitTaskPanicked);
+
+        let support = translator
+            .tool_support_snapshot()
+            .workspace_support(ToolKind::WorkspaceSymbols);
+
+        assert_matches!(
+            support,
+            RouteSupport::NotStarted { server, message, .. }
+                if server == "rust" && message.starts_with("all LSP servers failed to initialize")
+        );
+    }
+
     fn workspace_symbol_caps(advertised: bool) -> ServerCapabilities {
         ServerCapabilities {
             workspace_symbol_provider: advertised
@@ -903,11 +1074,23 @@ mod tests {
                 ServerSettlement::Registered
             }
         });
+        let mut failures: Vec<ServerSpawnFailure> = refused
+            .iter()
+            .map(|id| {
+                startup_failure(
+                    id.as_str(),
+                    StartupFailure::RefusedUntrustedWorkspace(UntrustedRefusal::NotAllowed {
+                        builtin: None,
+                    }),
+                )
+            })
+            .collect();
+        failures.sort_by(|a, b| a.server_id.as_str().cmp(b.server_id.as_str()));
         ToolSupportSnapshot {
             language_map: rust_language_map(),
             configured_router: Arc::new(configured),
             router: Arc::new(live),
-            refused,
+            failures,
             expected: ids(expected),
             dead: HashSet::new(),
             running: registered

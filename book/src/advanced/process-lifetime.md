@@ -18,6 +18,7 @@ Each server has its own lifeline: a small anchor process leads the server's proc
 
 Caveats:
 
+- The anchor and the watchdog search the system directories first, then the `PATH` of the server they serve: its `env.PATH` or sanitized `PATH` when set, else the `PATH` mcpls inherited.
 - The sweep needs `ps` and `awk`. Without `ps`, mcpls logs a warning and escaped descendants survive.
 - Descendants whose parent exited before the sweep (reparented to init) cannot be attributed and may survive. A `pkill -9` that matches `lsp-lifeline-watchdog` kills the watchdog and prevents the sweep.
 - Servers that exit only on stdin EOF wait out the 3 second shutdown grace and are then killed. `processId` is sent as `null` in `initialize`.

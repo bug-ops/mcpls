@@ -31,7 +31,12 @@ In this chapter you find every boundary mcpls enforces or cannot cross, in one p
 | Respawn backoff | 1 s growing to 30 s |
 | Server ids per `restart_server` call | 64 |
 | Diagnostics cache | 1000 files |
-| Server log buffer, server message buffer | 100 and 50 entries |
+| Server log buffer, server message buffer | 100 and 50 entries per server, each text at most 256 KiB, so at worst about 38 MiB of text per server |
+| Completion and signature help documentation | 512 bytes per text, 16 KiB per call |
+| Symbol names in results | 256 bytes |
+| Diagnostics sent with a code action request | 64 |
+| Indentation inference for formatting | the first 500 lines, up to 64 KiB |
+| `resources/list` cursor | 64 KiB |
 | Subscriptions per session | 1000 |
 | Diagnostics sweep | every 2 s; 64 subscribed files per tick; 256 unsubscribed companion files per server |
 | Server `env` table | 128 KiB in total; 128 KiB per entry (32767 characters on Windows) |

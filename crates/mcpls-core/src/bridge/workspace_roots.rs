@@ -148,18 +148,16 @@ pub enum Unresolved {
 }
 
 /// Whether `error` is `ELOOP`; `io::ErrorKind::FilesystemLoop` is unstable, so
-/// the raw errno is compared. Windows reports its own code, which stays
-/// transient.
+/// the raw errno is compared.
+#[cfg(unix)]
 fn is_symlink_loop(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(libc::ELOOP)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
+    error.raw_os_error() == Some(libc::ELOOP)
+}
+
+/// Windows reports its own code for a symlink loop, which stays transient.
+#[cfg(not(unix))]
+const fn is_symlink_loop(_error: &io::Error) -> bool {
+    false
 }
 
 /// Canonicalizes `path` on disk. A dangling symlink is `NotFound` for
@@ -359,7 +357,19 @@ struct ResolvedRoot {
 }
 
 impl ResolvedRoot {
-    fn from_absolute(root: &Path) -> Self {
+    /// Refuses a root that exists and is not a directory: every file would be
+    /// reported as outside the workspace.
+    fn require_directory(written: &Path, canonical: &Path) -> Result<(), Error> {
+        if canonical.metadata().is_ok_and(|meta| !meta.is_dir()) {
+            return Err(ConfigError::WorkspaceRootNotDirectory {
+                root: written.to_path_buf(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn from_absolute(root: &Path) -> Result<Self, Error> {
         let canonical = dunce::canonicalize(root).unwrap_or_else(|source| {
             warn!(
                 path = %root.display(),
@@ -369,15 +379,17 @@ impl ResolvedRoot {
             canonicalize_existing_prefix(root, &canonicalize_on_disk)
                 .unwrap_or_else(|_| root.to_path_buf())
         });
-        Self {
+        Self::require_directory(root, &canonical)?;
+        Ok(Self {
             canonical,
             aliases: vec![root.to_path_buf()],
-        }
+        })
     }
 
     fn from_relative(root: &Path, cwd: &ProcessCwd) -> Result<Self, Error> {
         let joined = join_relative_root(&cwd.physical, root);
         let canonical = probe_root(root, &cwd.physical, &joined)?;
+        Self::require_directory(root, &canonical)?;
         let mut aliases = vec![joined];
         aliases.extend(
             cwd.logical
@@ -637,7 +649,8 @@ impl WorkspaceRoots {
     /// # Errors
     ///
     /// Returns [`Error::Config`] for a relative root that cannot be
-    /// canonicalized and [`Error::Io`] when the working directory is needed
+    /// canonicalized or for a root that exists and is not a directory, and
+    /// [`Error::Io`] when the working directory is needed
     /// but unreadable.
     ///
     /// # Examples
@@ -688,7 +701,7 @@ impl WorkspaceRoots {
                     Some(cwd) if root.as_path().is_relative() => {
                         ResolvedRoot::from_relative(root.as_path(), cwd)
                     }
-                    _ => Ok(ResolvedRoot::from_absolute(root.as_path())),
+                    _ => ResolvedRoot::from_absolute(root.as_path()),
                 })
                 .collect::<Result<Vec<_>, Error>>()?,
         };
@@ -863,6 +876,40 @@ impl WorkspaceRoots {
                 EditUriVerdict::OutOfWorkspace
             }
         }
+    }
+
+    /// Whether a file operation on `uri` would touch a protected path: a
+    /// configured root or an ancestor of one, or anything at or below a
+    /// `.git` entry of a root. Both the written path and its canonical form
+    /// (longest existing prefix resolved) are checked; a path that cannot be
+    /// resolved counts as protected. Resolution runs on the blocking pool.
+    pub(crate) async fn protects(&self, uri: &Uri) -> bool {
+        let Some(path) = plain_absolute_path(uri) else {
+            return true;
+        };
+        let roots = self.clone();
+        tokio::task::spawn_blocking(move || roots.protects_path(&path))
+            .await
+            .unwrap_or(true)
+    }
+
+    fn protects_path(&self, path: &Path) -> bool {
+        let Ok(resolved) = canonicalize_existing_prefix(path, &canonicalize_on_disk) else {
+            return true;
+        };
+        [path, resolved.as_path()].into_iter().any(|candidate| {
+            self.canonical
+                .iter()
+                .chain(self.aliases.iter())
+                .any(|root| {
+                    is_within(root, candidate, CaseRule::LEXICAL)
+                        || strip_root(candidate, root, CaseRule::LEXICAL).is_some_and(|below| {
+                            below
+                                .components()
+                                .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+                        })
+                })
+        })
     }
 
     /// Whether the absolute, lexically normalized `path` lies under a
@@ -1228,6 +1275,21 @@ mod tests {
         let message = config_err.to_string();
         assert!(message.contains("workspace root 'missing'"));
         assert!(message.contains(&base.display().to_string()));
+    }
+
+    #[test]
+    fn test_from_configured_rejects_a_root_naming_a_file() {
+        let (_dir, base) = canonical_tempdir();
+        std::fs::write(base.join("Cargo.toml"), "").unwrap();
+
+        for root in [base.join("Cargo.toml"), PathBuf::from("Cargo.toml")] {
+            let err = resolve_in(std::slice::from_ref(&root), &base).unwrap_err();
+
+            assert!(
+                err.to_string().contains("is not a directory"),
+                "{root:?}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,10 +13,11 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Json;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CustomRequest, CustomResult, ErrorCode,
-    Implementation, InitializeRequestParams, InitializeResult, ListResourcesResult,
+    CacheScope, CallToolRequestParams, CallToolResponse, CustomRequest, CustomResult,
+    DiscoverResult, ErrorCode, Implementation, InitializeRequestParams, InitializeResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ProtocolVersion,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ResourceUpdatedNotificationParam, ServerCapabilities,
+    ResourceContents, ResourceTemplate, ResourceUpdatedNotificationParam, ServerCapabilities,
     ServerConfig as RmcpServerConfig, SubscribeRequestParams, SubscriptionFilter, ToolAnnotations,
     UnsubscribeRequestParams,
 };
@@ -44,22 +46,23 @@ use super::tools::{
     TypeHierarchyWalkParams, WorkspaceSymbolParams,
 };
 use crate::bridge::resources::{
-    DiagnosticsResourceUri, MAX_SUBSCRIPTIONS, ResolvedResource, make_uri, parse_uri,
+    DIAGNOSTICS_URI_TEMPLATE, DIAGNOSTICS_URI_TEMPLATE_DESCRIPTION, DiagnosticsResourceUri,
+    MAX_SUBSCRIPTIONS, PREFIX as RESOURCE_URI_PREFIX, ResolvedResource, make_uri, parse_uri,
 };
 use crate::bridge::{
     AddressableTool, Addressed, BoundedRange, CallHierarchyPrepareResult, CheckedHierarchyItem,
     ClientPath, CodeActionsResult, CompletionsResult, DiagnosticInfo, DiagnosticsAvailability,
     DiagnosticsOrigin, DiagnosticsResult, DocumentDiagnosticsResult, DocumentHighlightsResult,
     DocumentOpenState, DocumentSymbolsResult, DocumentVersion, FoldingRangesResult,
-    FormatDocumentResult, HierarchyItem, HoverResult, IncomingCallsResult, Indexed,
-    InlayHintsResult, KindFilter, KindFilterField, KindFilterInput, LocationsResult,
+    FormatDocumentResult, HierarchyItem, HoverResult, IncomingCallsResult, IndentationRequest,
+    Indexed, InlayHintsResult, KindFilter, KindFilterField, KindFilterInput, LocationsResult,
     NotificationCache, OutgoingCallsResult, Position, PositionEncoding, PositionRange,
     PrepareRenameResult, ReferencesResult, RenameResult, RestartServerResult, RouteSignals,
     SelectionRangesResult, ServerLogsResult, ServerMessagesResult, SignatureHelpResult,
     SymbolTarget, Translator, TypeHierarchyResult, WorkspaceQuery, WorkspaceRoots,
     WorkspaceSymbolResult,
 };
-use crate::config::{McpConfig, ProjectConfigStatus, ToolPrefix};
+use crate::config::{McpConfig, ProjectConfigStatus, ServerId, ToolPrefix};
 use crate::redaction::{Redactions, ServerText};
 use crate::util::{MAX_ECHOED_NAME_BYTES, escape_bounded};
 
@@ -67,8 +70,14 @@ use crate::util::{MAX_ECHOED_NAME_BYTES, escape_bounded};
 const DEFAULT_SERVER_TITLE: &str = "MCPLS - MCP to LSP Bridge";
 
 /// Built-in `serverInfo.description`, used when `[mcp].description` is not
-/// configured. Sourced from the crate's own `Cargo.toml` `description` field.
-const DEFAULT_SERVER_DESCRIPTION: &str = env!("CARGO_PKG_DESCRIPTION");
+/// configured. Equals the `description` of the registry manifest `server.json`.
+const DEFAULT_SERVER_DESCRIPTION: &str =
+    "Universal MCP to LSP bridge exposing language server code intelligence as MCP tools";
+
+/// How long a client may treat `tools/list` and `server/discover` as fresh:
+/// both are fixed for the life of the process, and the bound limits how long a
+/// client that outlives an upgrade stays stale.
+const TOOLS_LIST_TTL_MS: u64 = 60 * 60 * 1000;
 
 /// Built-in `RmcpServerConfig.instructions` capability blurb, used when
 /// `[mcp].instructions` is not configured. A configured value replaces this
@@ -364,61 +373,49 @@ fn to_structured_tool_result<T: Serialize + JsonSchema + ServerText>(
 /// document count itself is unbounded anyway -- so this is an independent
 /// page-size ceiling, large enough to rarely trigger for typical workspaces
 /// but small enough to stay well under stdio transport buffer limits.
-const RESOURCE_PAGE_SIZE: usize = 100;
+const RESOURCE_PAGE_SIZE: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 
-/// Slice `paths` into the page starting at the position `cursor` resumes
-/// from, returning the page and the cursor for the next page (`None` once
-/// the last page is reached).
+/// Longest accepted `resources/list` cursor: well above the percent-encoded
+/// URI of the longest path a filesystem takes.
+const MAX_CURSOR_BYTES: usize = 64 * 1024;
+
+/// The page of `uris` that follows `cursor`, and the cursor of the next page
+/// (`None` once the last page is reached).
 ///
-/// `paths` must already be sorted: the caller's source
-/// (`open_document_paths()`) is backed by a `HashMap` with no ordering
-/// guarantee, and a stable order is required for a cursor to resume at a
-/// reproducible position across calls. The cursor is an index into that
-/// order, not a document identity: if a document closes at an index below
-/// the cursor between two calls, every later entry shifts down one and the
-/// next page silently skips the entry that moved into the cursor's old
-/// slot. Low-impact for this use case (a stdio single-session server), but
-/// callers pairing pagination with concurrent document open/close should be
-/// aware a page can miss an entry rather than duplicate one.
+/// `uris` must be sorted. The cursor is the last URI the previous page
+/// emitted, so documents that open or close between two calls never shift the
+/// others: every URI present for the whole walk is listed exactly once.
 ///
 /// # Errors
 ///
-/// Returns an error only if `cursor` fails to parse as a `usize`. Any
-/// parseable value is accepted as a page-start index, including one that
-/// isn't page-aligned (not a value this function itself ever returns via
-/// `next_cursor`) or is out of range (e.g. documents were closed between
-/// calls) -- an out-of-range cursor is not an error, it yields an empty
-/// final page.
-fn paginate_resource_paths<'a>(
-    paths: &'a [PathBuf],
+/// Invalid params for a cursor that is longer than [`MAX_CURSOR_BYTES`] or
+/// lacks the diagnostics URI scheme. It is only a sort key, so it is not parsed:
+/// a listed URI need not be readable (a UNC path has an authority) and one that
+/// is no longer listed is a valid cursor.
+fn paginate_resource_uris<'a>(
+    uris: &'a [String],
     cursor: Option<&str>,
-    page_size: usize,
-) -> Result<(&'a [PathBuf], Option<String>), McpError> {
-    debug_assert!(
-        page_size > 0,
-        "page_size must be non-zero, or next_cursor never advances"
-    );
-
+    page_size: NonZeroUsize,
+) -> Result<(&'a [String], Option<String>), McpError> {
     let start = match cursor {
-        Some(c) => c.parse::<usize>().map_err(|_| {
-            McpError::invalid_params(
-                format!(
-                    "invalid pagination cursor: {}",
-                    escape_bounded(c, MAX_ECHOED_NAME_BYTES)
-                ),
-                None,
-            )
-        })?,
+        Some(cursor) => {
+            if cursor.len() > MAX_CURSOR_BYTES || !cursor.starts_with(RESOURCE_URI_PREFIX) {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "invalid pagination cursor: {}",
+                        escape_bounded(cursor, MAX_ECHOED_NAME_BYTES)
+                    ),
+                    None,
+                ));
+            }
+            uris.partition_point(|uri| uri.as_str() <= cursor)
+        }
         None => 0,
     };
 
-    let rest = paths.get(start..).unwrap_or_default();
-    let page = rest.get(..rest.len().min(page_size)).unwrap_or_default();
-    // `start` is client-controlled (parsed straight from the cursor), so the
-    // addition must not panic (debug) or silently wrap (release) for a
-    // cursor near `usize::MAX`.
-    let next_start = start.saturating_add(page_size);
-    let next_cursor = (next_start < paths.len()).then(|| next_start.to_string());
+    let rest = uris.get(start..).unwrap_or_default();
+    let (page, more) = rest.split_at(rest.len().min(page_size.get()));
+    let next_cursor = page.last().filter(|_| !more.is_empty()).cloned();
 
     Ok((page, next_cursor))
 }
@@ -875,7 +872,7 @@ impl McplsServer {
     // read-only: returns a proposed WorkspaceEdit, does not apply it -- mcpls
     // has no write-back path today; revisit if that changes.
     #[tool(
-        description = concat!("Rename symbol across workspace. Returns text edits for all files where symbol is used. A non-empty `dropped` field means some edits were withheld (e.g. out-of-workspace files, or `exceeds_item_cap` when a file's edits exceed the fixed maximum) -- the rename is then incomplete even though `changes` is non-empty. ", name_addressing_note!(), " An ambiguous name never produces an edit. ", positions_note_request!(), " ", out_of_workspace_note!()),
+        description = concat!("Rename symbol across workspace. Returns text edits and file operations (create, rename, delete); apply `changes` in order. A non-empty `dropped` field means some were withheld (e.g. out-of-workspace files, or `exceeds_item_cap`): the rename is incomplete, and remaining edits may depend on a withheld file operation, so do not apply blindly. ", name_addressing_note!(), " An ambiguous name never produces an edit. ", positions_note_request!(), " ", out_of_workspace_note!()),
         title = "Rename Symbol"
     )]
     async fn rename_symbol(
@@ -952,7 +949,13 @@ impl McplsServer {
         self.structured_result(
             self.context
                 .translator
-                .handle_format_document(file_path, tab_size, insert_spaces)
+                .handle_format_document(
+                    file_path,
+                    IndentationRequest {
+                        tab_size,
+                        insert_spaces,
+                    },
+                )
                 .await,
         )
     }
@@ -1222,8 +1225,10 @@ impl McplsServer {
                 .handle_format_range(
                     file_path,
                     parse_bounded_range(&range)?,
-                    tab_size,
-                    insert_spaces,
+                    IndentationRequest {
+                        tab_size,
+                        insert_spaces,
+                    },
                 )
                 .await,
         )
@@ -1272,32 +1277,41 @@ impl McplsServer {
 
     /// Get recent LSP server log messages.
     #[tool(
-        description = "Recent server log messages. Filter by level (error, warning, info, log, debug) for debugging.",
+        description = "Recent server log messages, each naming its `server`. Filter by level (error, warning, info, log, debug) or server id for debugging.",
         title = "Server Logs"
     )]
     async fn get_server_logs(
         &self,
-        Parameters(ServerLogsParams { limit, min_level }): Parameters<ServerLogsParams>,
+        Parameters(ServerLogsParams {
+            limit,
+            min_level,
+            server,
+        }): Parameters<ServerLogsParams>,
     ) -> Result<Json<ServerLogsResult>, McpError> {
+        let server = self.parse_server_filter(server.as_deref())?;
         // Logs were redacted at ingestion (`ServerText` for `ServerLogsResult` is a no-op).
         let cache = self.context.notification_cache.lock().await;
         Ok(Json(Translator::handle_server_logs(
-            &cache, limit, min_level,
+            &cache,
+            limit,
+            min_level,
+            server.as_ref(),
         )))
     }
 
     /// Get recent LSP server messages.
     #[tool(
-        description = "Recent server messages (showMessage notifications). User-facing prompts and status updates.",
+        description = "Recent server messages (showMessage notifications), each naming its `server`. User-facing prompts and status updates.",
         title = "Server Messages"
     )]
     async fn get_server_messages(
         &self,
-        Parameters(ServerMessagesParams { limit }): Parameters<ServerMessagesParams>,
+        Parameters(ServerMessagesParams { limit, server }): Parameters<ServerMessagesParams>,
     ) -> Result<Json<ServerMessagesResult>, McpError> {
+        let server = self.parse_server_filter(server.as_deref())?;
         self.structured_result({
             let cache = self.context.notification_cache.lock().await;
-            Translator::handle_server_messages(&cache, limit)
+            Translator::handle_server_messages(&cache, limit, server.as_ref())
         })
     }
 
@@ -1455,6 +1469,28 @@ impl McplsServer {
 }
 
 impl McplsServer {
+    /// The `server` filter of the log and message tools.
+    fn parse_server_filter(&self, requested: Option<&str>) -> Result<Option<ServerId>, McpError> {
+        let Some(requested) = requested else {
+            return Ok(None);
+        };
+        self.context
+            .translator
+            .configured_server(requested)
+            .map(Some)
+            .map_err(|configured| {
+                let configured: Vec<&str> = configured.iter().map(ServerId::as_str).collect();
+                McpError::invalid_params(
+                    format!(
+                        "unknown LSP server `{}`; configured servers: {}",
+                        escape_bounded(requested, MAX_ECHOED_NAME_BYTES),
+                        configured.join(", ")
+                    ),
+                    None,
+                )
+            })
+    }
+
     /// [`DiagnosticsResourceUri::resolve`] on the blocking pool, so a slow
     /// filesystem cannot stall a runtime worker.
     async fn resolve_resource(&self, raw: &str) -> crate::error::Result<ResolvedResource> {
@@ -1770,6 +1806,49 @@ impl ServerHandler for McplsServer {
         Err(custom_request::answer(&request, kind))
     }
 
+    /// The tool list the generated handler would answer, with a freshness hint
+    /// on the protocol versions that have one.
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let result = ListToolsResult::with_all_items(self.tool_router.list_all());
+        let has_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28);
+        Ok(if has_cache_hints {
+            result
+                .with_ttl_ms(TOOLS_LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public)
+        } else {
+            result
+        })
+    }
+
+    async fn discover(
+        &self,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        )
+        .with_ttl_ms(TOOLS_LIST_TTL_MS))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult::with_all_items(vec![
+            ResourceTemplate::new(DIAGNOSTICS_URI_TEMPLATE, "diagnostics")
+                .with_description(DIAGNOSTICS_URI_TEMPLATE_DESCRIPTION)
+                .with_mime_type("application/json"),
+        ]))
+    }
+
     async fn list_resources(
         &self,
         request: Option<rmcp::model::PaginatedRequestParams>,
@@ -1777,19 +1856,14 @@ impl ServerHandler for McplsServer {
     ) -> Result<ListResourcesResult, McpError> {
         contain_panic(
             async {
-                let mut open_paths = self.context.translator.open_document_paths();
-                // `open_document_paths()` is backed by a `HashMap`; sort so pagination
-                // cursors resume at a stable, deterministic position across calls.
-                open_paths.sort();
-
-                let cursor = request.and_then(|r| r.cursor);
-                let (page, next_cursor) =
-                    paginate_resource_paths(&open_paths, cursor.as_deref(), RESOURCE_PAGE_SIZE)?;
-
-                let resources: Vec<_> = page
-                    .iter()
+                // Sorted by URI, which is what the cursor resumes by.
+                let mut entries: Vec<(String, PathBuf)> = self
+                    .context
+                    .translator
+                    .open_document_paths()
+                    .into_iter()
                     .filter_map(|path| {
-                        let uri = make_uri(path)
+                        let uri = make_uri(&path)
                             .inspect_err(|e| {
                                 tracing::warn!(
                                     path = %path.display(),
@@ -1798,16 +1872,29 @@ impl ServerHandler for McplsServer {
                                 );
                             })
                             .ok()?;
+                        Some((uri, path))
+                    })
+                    .collect();
+                entries.sort_unstable();
+                let (uris, paths): (Vec<String>, Vec<PathBuf>) = entries.into_iter().unzip();
+
+                let cursor = request.and_then(|r| r.cursor);
+                let (page, next_cursor) =
+                    paginate_resource_uris(&uris, cursor.as_deref(), RESOURCE_PAGE_SIZE)?;
+                let first = uris.subslice_range(page).map_or(0, |range| range.start);
+
+                let resources: Vec<_> = page
+                    .iter()
+                    .zip(paths.iter().skip(first))
+                    .map(|(uri, path)| {
                         let name = path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("unknown")
                             .to_string();
-                        Some(
-                            Resource::new(uri, name)
-                                .with_mime_type("application/json")
-                                .with_description("LSP diagnostics for this file"),
-                        )
+                        Resource::new(uri.clone(), name)
+                            .with_mime_type("application/json")
+                            .with_description("LSP diagnostics for this file")
                     })
                     .collect();
 
@@ -2608,8 +2695,8 @@ mod tests {
                     .format_range(Parameters(FormatRangeParams {
                         file_path: PathBuf::from("/ws/a.rs"),
                         range: range((line, character), (line, character)),
-                        tab_size: crate::bridge::TabSize::default(),
-                        insert_spaces: true,
+                        tab_size: None,
+                        insert_spaces: None,
                     }))
                     .await
                     .map(|_| ()),
@@ -3021,8 +3108,8 @@ mod tests {
             .format_range(Parameters(FormatRangeParams {
                 file_path: PathBuf::from("/ws/a.rs"),
                 range: range((1, 1), (10_002, 1)),
-                tab_size: crate::bridge::TabSize::default(),
-                insert_spaces: true,
+                tab_size: None,
+                insert_spaces: None,
             }))
             .await;
         assert_eq!(
@@ -3171,6 +3258,16 @@ mod tests {
         let instructions = info.instructions.unwrap();
         assert!(instructions.starts_with(DEFAULT_INSTRUCTIONS));
         assert!(instructions.contains("get_tool_support"));
+    }
+
+    /// #990: the registry manifest and `serverInfo` describe the same server.
+    #[test]
+    fn test_default_description_equals_server_json() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(manifest).unwrap()).unwrap();
+
+        assert_eq!(manifest["description"], DEFAULT_SERVER_DESCRIPTION);
     }
 
     #[tokio::test]
@@ -3997,8 +4094,8 @@ mod tests {
         let (server, _temp_dir, test_file) = create_test_server_with_real_file();
         let params = Parameters(FormatDocumentParams {
             file_path: PathBuf::from(test_file.to_str().unwrap()),
-            tab_size: crate::bridge::TabSize::default(),
-            insert_spaces: true,
+            tab_size: None,
+            insert_spaces: None,
         });
 
         let result = server.format_document(params).await;
@@ -5026,6 +5123,7 @@ sleep 0.3
         let params = Parameters(ServerLogsParams {
             limit: 50,
             min_level: None,
+            server: None,
         });
 
         let result = server.get_server_logs(params).await;
@@ -5042,6 +5140,7 @@ sleep 0.3
         let params = Parameters(ServerLogsParams {
             limit: 10,
             min_level: Some(LogLevel::Error),
+            server: None,
         });
 
         let result = server.get_server_logs(params).await;
@@ -5059,6 +5158,7 @@ sleep 0.3
         let params = Parameters(ServerLogsParams {
             limit: 100,
             min_level: Some(LogLevel::Warning),
+            server: None,
         });
 
         let result = server.get_server_logs(params).await;
@@ -5071,6 +5171,7 @@ sleep 0.3
         let params = Parameters(ServerLogsParams {
             limit: 50,
             min_level: Some(LogLevel::Info),
+            server: None,
         });
 
         let result = server.get_server_logs(params).await;
@@ -5083,6 +5184,7 @@ sleep 0.3
         let params = Parameters(ServerLogsParams {
             limit: 20,
             min_level: Some(LogLevel::Debug),
+            server: None,
         });
 
         let result = server.get_server_logs(params).await;
@@ -5111,6 +5213,7 @@ sleep 0.3
         let params = Parameters(ServerLogsParams {
             limit: 0,
             min_level: None,
+            server: None,
         });
 
         let result = server.get_server_logs(params).await;
@@ -5125,7 +5228,10 @@ sleep 0.3
     #[tokio::test]
     async fn test_server_messages_tool_with_default_params() {
         let server = create_test_server();
-        let params = Parameters(ServerMessagesParams { limit: 20 });
+        let params = Parameters(ServerMessagesParams {
+            limit: 20,
+            server: None,
+        });
 
         let result = server.get_server_messages(params).await;
         assert!(result.is_ok());
@@ -5138,7 +5244,10 @@ sleep 0.3
     #[tokio::test]
     async fn test_server_messages_tool_with_custom_limit() {
         let server = create_test_server();
-        let params = Parameters(ServerMessagesParams { limit: 5 });
+        let params = Parameters(ServerMessagesParams {
+            limit: 5,
+            server: None,
+        });
 
         let result = server.get_server_messages(params).await;
         assert!(result.is_ok());
@@ -5152,7 +5261,10 @@ sleep 0.3
     #[tokio::test]
     async fn test_server_messages_tool_with_zero_limit() {
         let server = create_test_server();
-        let params = Parameters(ServerMessagesParams { limit: 0 });
+        let params = Parameters(ServerMessagesParams {
+            limit: 0,
+            server: None,
+        });
 
         let result = server.get_server_messages(params).await;
         assert!(result.is_ok());
@@ -5166,7 +5278,10 @@ sleep 0.3
     #[tokio::test]
     async fn test_server_messages_tool_with_large_limit() {
         let server = create_test_server();
-        let params = Parameters(ServerMessagesParams { limit: 1000 });
+        let params = Parameters(ServerMessagesParams {
+            limit: 1000,
+            server: None,
+        });
 
         let result = server.get_server_messages(params).await;
         assert!(result.is_ok());
@@ -5377,66 +5492,108 @@ sleep 0.3
     }
 
     // ------------------------------------------------------------------
-    // `paginate_resource_paths` (pagination logic behind `list_resources`)
+    // `paginate_resource_uris` (pagination logic behind `list_resources`)
     // ------------------------------------------------------------------
 
-    fn paths(n: usize) -> Vec<PathBuf> {
+    fn uris(n: usize) -> Vec<String> {
         (0..n)
-            .map(|i| PathBuf::from(format!("/f{i:04}.rs")))
+            .map(|i| format!("lsp-diagnostics:///f{i:04}.rs"))
             .collect()
+    }
+
+    fn page_of_100<'a>(uris: &'a [String], cursor: Option<&str>) -> (&'a [String], Option<String>) {
+        paginate_resource_uris(uris, cursor, RESOURCE_PAGE_SIZE).unwrap()
     }
 
     #[test]
     fn test_paginate_first_page_under_page_size_has_no_next_cursor() {
-        let p = paths(5);
-        let (page, next_cursor) = paginate_resource_paths(&p, None, 100).unwrap();
+        let all = uris(5);
+        let (page, next_cursor) = page_of_100(&all, None);
         assert_eq!(page.len(), 5);
         assert!(next_cursor.is_none());
     }
 
     #[test]
     fn test_paginate_splits_across_pages_when_over_page_size() {
-        let p = paths(250);
+        let all = uris(250);
 
-        let (page1, cursor1) = paginate_resource_paths(&p, None, 100).unwrap();
-        assert_eq!(page1.len(), 100);
-        assert_eq!(page1.first(), p.first());
-        assert_eq!(cursor1.as_deref(), Some("100"));
+        let (page1, cursor1) = page_of_100(&all, None);
+        assert_eq!(page1, &all[..100]);
+        assert_eq!(cursor1.as_ref(), Some(&all[99]));
 
-        let (page2, cursor2) = paginate_resource_paths(&p, cursor1.as_deref(), 100).unwrap();
-        assert_eq!(page2.len(), 100);
-        assert_eq!(page2.first(), Some(&p[100]));
-        assert_eq!(cursor2.as_deref(), Some("200"));
+        let (page2, cursor2) = page_of_100(&all, cursor1.as_deref());
+        assert_eq!(page2, &all[100..200]);
 
-        let (page3, cursor3) = paginate_resource_paths(&p, cursor2.as_deref(), 100).unwrap();
-        assert_eq!(page3.len(), 50);
-        assert_eq!(page3.first(), Some(&p[200]));
+        let (page3, cursor3) = page_of_100(&all, cursor2.as_deref());
+        assert_eq!(page3, &all[200..]);
         assert!(cursor3.is_none());
     }
 
     #[test]
-    fn test_paginate_rejects_malformed_cursor() {
-        let p = paths(5);
-        let result = paginate_resource_paths(&p, Some("not-a-number"), 100);
-        assert!(result.is_err());
+    fn test_paginate_open_below_the_cursor_does_not_duplicate() {
+        let mut all = uris(101);
+        let (_, cursor) = page_of_100(&all, None);
+        all.insert(0, "lsp-diagnostics:///a.rs".to_owned());
+
+        let (page, _) = page_of_100(&all, cursor.as_deref());
+
+        assert_eq!(page, ["lsp-diagnostics:///f0100.rs"]);
     }
 
     #[test]
-    fn test_paginate_out_of_range_cursor_yields_empty_page_not_error() {
-        let p = paths(5);
-        let (page, next_cursor) = paginate_resource_paths(&p, Some("9999"), 100).unwrap();
-        assert_eq!(page.len(), 0);
+    fn test_paginate_close_below_or_at_the_cursor_does_not_skip() {
+        let mut all = uris(101);
+        let (_, cursor) = page_of_100(&all, None);
+        all.remove(99);
+        all.remove(0);
+
+        let (page, _) = page_of_100(&all, cursor.as_deref());
+
+        assert_eq!(page, ["lsp-diagnostics:///f0100.rs"]);
+    }
+
+    /// A UNC workspace yields URIs with an authority, which `parse_uri`
+    /// refuses; the cursor is only a sort key.
+    #[test]
+    fn test_paginate_resumes_after_a_uri_with_an_authority() {
+        let all: Vec<String> = (0..101)
+            .map(|i| format!("lsp-diagnostics://host/share/f{i:04}.rs"))
+            .collect();
+        let (_, cursor) = page_of_100(&all, None);
+
+        let (page, next_cursor) = page_of_100(&all, cursor.as_deref());
+
+        assert_eq!(page, &all[100..]);
         assert!(next_cursor.is_none());
     }
 
-    /// Regression for a client-controlled cursor near `usize::MAX`: `start + page_size`
-    /// must not panic (debug) or silently wrap to a bogus cursor (release).
     #[test]
-    fn test_paginate_cursor_near_usize_max_does_not_overflow() {
-        let p = paths(5);
-        let cursor = usize::MAX.to_string();
-        let (page, next_cursor) = paginate_resource_paths(&p, Some(&cursor), 100).unwrap();
-        assert_eq!(page.len(), 0);
+    fn test_paginate_cursor_length_bound_is_inclusive() {
+        let all = uris(1);
+        let prefix = "lsp-diagnostics:///";
+        let longest = format!("{prefix}{}", "a".repeat(MAX_CURSOR_BYTES - prefix.len()));
+        let too_long = format!("{longest}a");
+
+        assert!(paginate_resource_uris(&all, Some(&longest), RESOURCE_PAGE_SIZE).is_ok());
+        assert!(paginate_resource_uris(&all, Some(&too_long), RESOURCE_PAGE_SIZE).is_err());
+    }
+
+    #[test]
+    fn test_paginate_rejects_a_malformed_or_over_long_cursor() {
+        let all = uris(5);
+        let long = format!("lsp-diagnostics:///{}", "a".repeat(MAX_CURSOR_BYTES));
+        for cursor in ["not-a-uri", "100", long.as_str()] {
+            let error = paginate_resource_uris(&all, Some(cursor), RESOURCE_PAGE_SIZE).unwrap_err();
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+            assert!(error.message.len() < 2 * MAX_ECHOED_NAME_BYTES);
+        }
+    }
+
+    #[test]
+    fn test_paginate_cursor_past_the_end_yields_empty_page_not_error() {
+        let all = uris(5);
+        let (page, next_cursor) = page_of_100(&all, Some("lsp-diagnostics:///z.rs"));
+        assert_eq!(page, <&[String]>::default());
         assert!(next_cursor.is_none());
     }
 
@@ -5878,6 +6035,112 @@ sleep 0.3
         .unwrap_or_else(|_| panic!("no response to {method}"));
         serving.abort();
         response
+    }
+
+    /// Sends one 2026-07-28 request, which needs no handshake, and returns its
+    /// response.
+    async fn modern_request_over_the_wire(server: McplsServer, method: &str) -> serde_json::Value {
+        use rmcp::ServiceExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            if let Ok(running) = server.serve(tokio::io::split(server_io)).await {
+                running.waiting().await.ok();
+            }
+        });
+        let (client_read, mut client_write) = tokio::io::split(client_io);
+        let mut line = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method,
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }},
+        })
+        .to_string();
+        line.push('\n');
+        client_write.write_all(line.as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(client_read).lines();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap_or_else(|_| panic!("no response to {method}"))
+            .unwrap()
+            .unwrap();
+        serving.abort();
+        serde_json::from_str(&response).unwrap()
+    }
+
+    /// #992: neither capability is advertised, so both methods are unknown.
+    #[tokio::test]
+    async fn test_prompts_and_completion_are_method_not_found() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        for (method, params) in [
+            ("prompts/list", serde_json::json!({})),
+            (
+                "completion/complete",
+                serde_json::json!({
+                    "ref": {"type": "ref/prompt", "name": "p"},
+                    "argument": {"name": "a", "value": ""},
+                }),
+            ),
+        ] {
+            let (response, _) =
+                request_over_the_wire(server_over(workspace.path()), method, params).await;
+
+            assert_eq!(response["error"]["code"], -32601, "{method}: {response}");
+        }
+    }
+
+    /// #993: only the lists that cannot change carry a lifetime, and only on
+    /// the versions that define one.
+    #[tokio::test]
+    async fn test_cache_hints_across_protocol_versions() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let modern = |method| modern_request_over_the_wire(server_over(workspace.path()), method);
+
+        for method in ["tools/list", "server/discover"] {
+            let response = modern(method).await;
+            assert_eq!(
+                response["result"]["ttlMs"], TOOLS_LIST_TTL_MS,
+                "{method}: {response}"
+            );
+        }
+        for method in ["resources/list", "resources/templates/list"] {
+            let response = modern(method).await;
+            assert_eq!(response["result"]["ttlMs"], 0, "{method}: {response}");
+        }
+        let (legacy, _) = request_over_the_wire(
+            server_over(workspace.path()),
+            "tools/list",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(legacy["result"]["ttlMs"].is_null(), "{legacy}");
+        assert!(
+            legacy["result"]["tools"]
+                .as_array()
+                .is_some_and(|t| !t.is_empty())
+        );
+    }
+
+    /// #988
+    #[tokio::test]
+    async fn test_resource_templates_list_names_the_diagnostics_template() {
+        let workspace = tempfile::TempDir::new().unwrap();
+
+        let (response, _) = request_over_the_wire(
+            server_over(workspace.path()),
+            "resources/templates/list",
+            serde_json::json!({}),
+        )
+        .await;
+
+        let template = &response["result"]["resourceTemplates"][0];
+        assert_eq!(
+            template["uriTemplate"], DIAGNOSTICS_URI_TEMPLATE,
+            "{response}"
+        );
+        assert_eq!(template["mimeType"], "application/json");
     }
 
     /// Sends one `initialize` per entry of `versions` over a fresh in-memory
@@ -7096,8 +7359,8 @@ sleep 0.3
             McpTool::FormatDocument => server
                 .format_document(Parameters(FormatDocumentParams {
                     file_path: PathBuf::from(file_path.clone()),
-                    tab_size: crate::bridge::TabSize::default(),
-                    insert_spaces: true,
+                    tab_size: None,
+                    insert_spaces: None,
                 }))
                 .await
                 .map(|_| ()),
@@ -7164,8 +7427,8 @@ sleep 0.3
                 .format_range(Parameters(FormatRangeParams {
                     file_path: PathBuf::from(file_path.clone()),
                     range: range(),
-                    tab_size: crate::bridge::TabSize::default(),
-                    insert_spaces: true,
+                    tab_size: None,
+                    insert_spaces: None,
                 }))
                 .await
                 .map(|_| ()),
@@ -7179,11 +7442,15 @@ sleep 0.3
                 .get_server_logs(Parameters(ServerLogsParams {
                     limit: 1,
                     min_level: None,
+                    server: None,
                 }))
                 .await
                 .map(|_| ()),
             McpTool::GetServerMessages => server
-                .get_server_messages(Parameters(ServerMessagesParams { limit: 1 }))
+                .get_server_messages(Parameters(ServerMessagesParams {
+                    limit: 1,
+                    server: None,
+                }))
                 .await
                 .map(|_| ()),
             McpTool::GetSignatureHelp => server

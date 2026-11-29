@@ -46,3 +46,32 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  # Not a required check: a newer compatible release can break the build
+  # without any change here (#954).
+  fresh-lockfile:
+    name: Fresh Lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+      - name: Resolve dependencies afresh
+        run: |
+          cargo update
+          cargo update --manifest-path fuzz/Cargo.toml
+      - name: Build and test
+        run: cargo nextest run --workspace --all-features
+      - name: Check fuzz crate
+        run: cargo check --manifest-path fuzz/Cargo.toml --all-targets

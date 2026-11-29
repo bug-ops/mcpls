@@ -59,17 +59,19 @@ While the file's server is still starting it returns the retryable `ServerInitia
 
 Returns the text edits that format a whole file.
 
-Arguments: `file_path`, `tab_size` (1 to 32, default 4) and `insert_spaces` (default `true`).
+Arguments: `file_path`, and optional `tab_size` (1 to 32) and `insert_spaces`.
 
 ```json
-{ "file_path": "/work/app/src/main.rs", "tab_size": 4, "insert_spaces": true }
+{ "file_path": "/work/app/src/main.rs" }
 ```
+
+An omitted option is inferred from the file, each one on its own: mostly tab-indented lines mean tabs, otherwise the most common indent step of 2, 3, 4 or 8 spaces gives the width. Only the first 500 lines, up to 64 KiB, are read. When nothing can be inferred the defaults are 4 and `true`. An option you pass is always used as given.
 
 The edits are returned, not applied.
 
 ## format_range
 
-Returns the edits that format only a range. Arguments: `file_path`, the four range fields, `tab_size` and `insert_spaces`. A line past the end of the file is rejected.
+Returns the edits that format only a range. Arguments: `file_path`, the four range fields, and optional `tab_size` and `insert_spaces`, inferred as for `format_document`. A line past the end of the file is rejected.
 
 ```json
 {

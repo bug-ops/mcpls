@@ -113,7 +113,7 @@ reserved), the leader and the helpers, so `Drop` never leaves the group behind. 
 watchdog for at most `LIFELINE_SWEEP_BUDGET` and falls back the same way if it overruns.
 
 **Windows: Job Object.** Each server is spawned via `process-wrap` (`JobObject` + `KillOnDrop`
-wrappers). It creates the process suspended, assigns it to a job with
+wrappers, `process-wrap` 11). It creates the process suspended, assigns it to a job with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resumes it. mcpls owns the job handle. The kernel
 closes it on any mcpls exit and terminates every process in the job. Dropping the server handle
 (shutdown, respawn) also kills that server's whole tree. The job is created **without**
@@ -150,7 +150,7 @@ sweep; the leader is reaped by Rust and its pid reused before `forget-leader` is
 | ID | Requirement | Priority |
 |----|-------------|----------|
 | FR-001 | WHEN the mcpls process exits by any means on Unix THE SYSTEM SHALL SIGKILL every LSP server process and every descendant, including descendants that left the server's process group through `setsid`/`setpgid` while their ancestry was still attributable | must |
-| FR-002 | WHEN mcpls exits by any means on Windows THE SYSTEM SHALL terminate every process in each LSP server's job object | must |
+| FR-002 | WHEN mcpls exits by any means on Windows THE SYSTEM SHALL terminate every process in each LSP server's job object. The health check (`try_wait`) SHALL observe the leader process only, so a server that crashed is not hidden by grandchildren still alive in the job (`process-wrap` 11 reports a job as exited only when it is empty, #960) | must |
 | FR-003 | WHEN an individual LSP server is shut down, restarted (`restart_server`) or respawned THE SYSTEM SHALL terminate that server's whole process tree (Windows: its job; Unix: its lifeline sweep) | must |
 | FR-004 | WHEN the anchor cannot be started THE SYSTEM SHALL log one warning and spawn the server unbound in a fresh separate process group (`process_group(0)`, so Ctrl-C does not reach it; killed on drop), never failing the spawn because of the binding. WHEN only the watchdog cannot be started THE SYSTEM SHALL keep the server in the anchor's group, log one warning, and kill that group (and the leader) from Rust when the server is dropped; `processId` then carries the real pid | must |
 | FR-005 | THE SYSTEM SHALL start a fresh anchor and watchdog for every server spawn, so a dead helper of one server never affects another | must |

@@ -32,7 +32,7 @@ Unknown keys are rejected at startup with an error that names the key, so a typo
 roots = ["/Users/you/projects/frontend", "/Users/you/projects/backend"]
 ```
 
-Roots must exist. A relative root resolves against the directory that holds the config file when you named it explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the launch directory when it comes from the user config directory. Keep roots narrow: never list your home directory.
+Roots must exist and be directories; a root that names a file fails the load. A relative root resolves against the directory that holds the config file when you named it explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the launch directory when it comes from the user config directory. Keep roots narrow: never list your home directory.
 
 Tools accept only files under a root. A path outside every root is rejected.
 

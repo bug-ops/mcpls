@@ -83,8 +83,12 @@ mod lease;
 #[cfg(feature = "transport-http")]
 mod liveness;
 #[cfg(feature = "transport-http")]
+mod request_filter;
+#[cfg(feature = "transport-http")]
 mod session_manager;
 mod shutdown;
+#[cfg(feature = "transport-http")]
+mod standalone_slot;
 mod stdio;
 mod stdio_transport;
 #[cfg(test)]

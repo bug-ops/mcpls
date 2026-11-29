@@ -137,3 +137,43 @@ proptest! {
         prop_assert_eq!(Utf16Column::from_mcp(column.to_mcp()), column);
     }
 }
+
+proptest! {
+    #[test]
+    fn test_line_index_matches_full_prefix_walks(
+        chunk in "[a-z\u{e9}\u{4e2d}\u{1F600} ]{1,24}",
+        repeat in 1_usize..200,
+        stride in 1_usize..97,
+        encoding in prop::sample::select(PositionEncoding::ALL.to_vec()),
+    ) {
+        let text = chunk.repeat(repeat);
+        let index = LineIndex::new(text.as_str());
+        for byte in (0..=text.len() + 2).step_by(stride).chain([text.len()]) {
+            prop_assert_eq!(
+                index.units_at(byte, encoding),
+                ServerColumn::at_byte(&text, byte, encoding).map(|column| column.units)
+            );
+        }
+        let past = u32::try_from(text.len()).unwrap() + 2;
+        for units in (0..=past).step_by(stride) {
+            let column = ServerColumn::new(units, encoding);
+            prop_assert_eq!(index.byte_of(column), column.byte_offset_in(&text));
+        }
+    }
+}
+
+#[test]
+fn test_line_index_converts_many_columns_with_a_bounded_walk_each() {
+    let line = "\u{e9}".repeat(512 * 1024);
+    work::take();
+    let index = LineIndex::new(line.as_str());
+    let columns = 4_000_u32;
+    for step in 0..columns {
+        let column = ServerColumn::new(200_000 + step, PositionEncoding::Utf16);
+        let byte = index.byte_of(column).unwrap();
+        assert!(index.utf16_at_byte(byte).is_ok());
+    }
+
+    let bound = line.len() + columns as usize * 2 * (CHECKPOINT_STRIDE + 4);
+    assert!(work::take() <= bound);
+}

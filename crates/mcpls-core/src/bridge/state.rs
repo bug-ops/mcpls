@@ -2,7 +2,7 @@
 //!
 //! Tracks open documents and their versions for LSP synchronization.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -679,6 +679,18 @@ impl Drop for PendingCloseClaim<'_> {
     }
 }
 
+/// What [`DocumentTracker::forget_vanished`] did with a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Forget {
+    /// The entry was removed and a `didClose` recorded for every server that
+    /// had synced it; carries the document's URI.
+    Removed(Uri),
+    /// A handler or a sync holds the path, so the entry stays for a later call.
+    Busy,
+    /// The path is not tracked.
+    Absent,
+}
+
 /// How many times a server's sync history was forgotten, so a sync that began
 /// before a respawn recognizes that its result is stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1070,6 +1082,31 @@ impl DocumentTracker {
             .extend(evicted.synced.into_keys());
     }
 
+    /// Stops tracking a path whose file no longer exists, leaving the owed
+    /// `didClose` for [`Self::try_claim_pending_close`].
+    ///
+    /// A path that is locked or in flight is [`Forget::Busy`], as for LRU
+    /// eviction: a request still running against the document keeps it.
+    pub(super) fn forget_vanished(&self, path: &Path) -> Forget {
+        let mut documents = lock_std(&self.documents);
+        if !documents.contains_key(path) {
+            return Forget::Absent;
+        }
+        if lock_std(&self.path_locks).contains_key(path)
+            || lock_std(&self.in_flight).contains_key(path)
+        {
+            return Forget::Busy;
+        }
+        let Some(state) = documents.remove(path) else {
+            return Forget::Absent;
+        };
+        let uri = state.uri.clone();
+        // Recorded before the unlock, so no reopen can slip between the two.
+        self.record_pending_close(path.to_path_buf(), state);
+        drop(documents);
+        Forget::Removed(uri)
+    }
+
     /// Removes and returns the least-recently-used entry in `documents` that
     /// is unlocked (not in `path_locks`, #495), not held by an
     /// [`InFlightGuard`] (#503), and disk-verified -- see below for why that
@@ -1129,6 +1166,19 @@ impl DocumentTracker {
     #[cfg(test)]
     pub(super) fn close(&self, path: &Path) -> Option<DocumentState> {
         lock_std(&self.documents).remove(path)
+    }
+
+    /// Up to `max` open paths in path order, starting after `after` and
+    /// wrapping to the first path once.
+    ///
+    /// Only the returned paths are cloned, and they are selected without
+    /// sorting the whole set.
+    pub(crate) fn paths_after(&self, after: Option<&Path>, max: usize) -> Vec<PathBuf> {
+        select_after(
+            lock_std(&self.documents).keys().map(PathBuf::as_path),
+            after,
+            max,
+        )
     }
 
     /// Snapshot of the filesystem paths of all currently open documents.
@@ -1907,6 +1957,43 @@ impl DocumentTracker {
     }
 }
 
+/// The selection behind [`DocumentTracker::paths_after`]: a rotation of the
+/// path order that stays fair while paths come and go between calls.
+fn select_after<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    after: Option<&Path>,
+    max: usize,
+) -> Vec<PathBuf> {
+    let mut ahead = BinaryHeap::new();
+    let mut wrapped = BinaryHeap::new();
+    for path in paths {
+        let heap = if after.is_none_or(|after| path > after) {
+            &mut ahead
+        } else {
+            &mut wrapped
+        };
+        keep_smallest(heap, path, max);
+    }
+    let wanted = max.saturating_sub(ahead.len());
+    ahead
+        .into_sorted_vec()
+        .into_iter()
+        .chain(wrapped.into_sorted_vec().into_iter().take(wanted))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Keeps `heap` holding the `max` smallest paths pushed into it.
+fn keep_smallest<'a>(heap: &mut BinaryHeap<&'a Path>, path: &'a Path, max: usize) {
+    if heap.len() < max {
+        heap.push(path);
+    } else if let Some(mut largest) = heap.peek_mut()
+        && path < *largest
+    {
+        *largest = path;
+    }
+}
+
 /// Reads the 0-based `line`'th line from `reader` under the [`DocumentText`]
 /// line model, scanning the buffered chunks directly so skipped lines are never
 /// copied.
@@ -2417,10 +2504,7 @@ fn windows_rooted_path_to_file_url(path: &Path) -> Option<Url> {
 /// `}`, and backtick -- are already encoded by `url` on serialization, so
 /// they need no handling here; see
 /// `test_path_to_uri_percent_encodes_all_rfc3986_other_reserved_chars`.
-///
-/// Shared with [`crate::bridge::resources::make_uri`] so `lsp-diagnostics://`
-/// resource URIs get the same encoding as `file://` document URIs.
-pub(super) fn encode_rfc3986_path_chars(url: &Url) -> String {
+fn encode_rfc3986_path_chars(url: &Url) -> String {
     let prefix = url[..url::Position::BeforePath].to_owned();
     let encoded = url[url::Position::BeforePath..]
         .replace('[', "%5B")
@@ -2486,6 +2570,38 @@ mod tests {
         assert_eq!(detect_language(Path::new("script.py"), &map), "python");
         assert_eq!(detect_language(Path::new("app.ts"), &map), "typescript");
         assert_eq!(detect_language(Path::new("unknown.xyz"), &map), "plaintext");
+    }
+
+    #[test]
+    fn test_select_after_reaches_every_path_while_paths_are_added() {
+        let originals: Vec<PathBuf> = (0..200)
+            .map(|i| PathBuf::from(format!("/w/m{i:03}")))
+            .collect();
+        let mut tracked: HashSet<PathBuf> = originals.iter().cloned().collect();
+        let mut last: Option<PathBuf> = None;
+        let mut seen = HashSet::new();
+
+        for call in 0..5 {
+            let batch = select_after(tracked.iter().map(PathBuf::as_path), last.as_deref(), 64);
+            assert_eq!(batch.len(), 64);
+            last = batch.last().cloned();
+            seen.extend(batch);
+            tracked.insert(PathBuf::from(format!("/w/a-inserted{call}")));
+            tracked.insert(PathBuf::from(format!("/w/z-inserted{call}")));
+        }
+
+        assert!(originals.iter().all(|path| seen.contains(path)));
+    }
+
+    #[test]
+    fn test_select_after_wraps_and_takes_a_small_set_once_each() {
+        let tracked = [Path::new("/w/b"), Path::new("/w/a"), Path::new("/w/c")];
+
+        let batch = select_after(tracked.into_iter(), Some(Path::new("/w/b")), 64);
+
+        assert_eq!(batch, ["/w/c", "/w/a", "/w/b"].map(PathBuf::from).to_vec());
+        let none = select_after(std::iter::empty(), Some(Path::new("/w/a")), 64);
+        assert_eq!(none, Vec::<PathBuf>::new());
     }
 
     #[tokio::test]

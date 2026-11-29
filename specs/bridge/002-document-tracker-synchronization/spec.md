@@ -142,6 +142,9 @@ THEN server B receives didOpen (not didChange), independent of server A's sync h
 | FR-010 | WHEN `DocumentTracker::open` is called for an already-tracked path THE SYSTEM SHALL unconditionally replace the entry, resetting version to 1 and clearing all servers' sync history for that path | must |
 | FR-011 | WHEN LRU eviction removes a document THE SYSTEM SHALL owe a `didClose` per (path, server) that had it open; a server re-opening the path settles its own debt first (`didClose` then `didOpen`), and the others stay pending until claimed without ever waiting on a busy path lock | must |
 | FR-012 | THE SYSTEM SHALL bring a document to a server through `DocumentTracker::ensure_open(OpenRequest)`, where the request carries the validated `WorkspacePath`, the roots, the server, its client and an `Access`: `Use` (a tool call or a subscribed file's sweep) moves the document to the most recently used position, `Probe` (a background resync of a file nobody asked for) leaves the LRU order alone and never opens an untracked path. The file is opened through `WorkspaceRoots::open_contained` and verified against the roots ([[bridge/010-workspace-containment-single-predicate/spec\|bridge/010]] FR-013); there is no separate `is_open` query, callers read `open_state` (#783, #802) | must |
+| FR-013 | WHEN a tracked file was deleted or moved THE SYSTEM SHALL drop it: discard its cached diagnostics and send `didClose` to every server that has it open, before the next cross-file request (references, rename, call and type hierarchy, workspace symbol search) is sent, after a `NotFound` from `ensure_open`, and on every disk-sweep tick (also with no subscription). Only `NotFound` removes an entry; a document locked or in flight is skipped and rechecked later (#1000) | must |
+| FR-014 | THE check of FR-013 SHALL stat at most 1024 tracked paths per call, in one blocking-pool task. With at most 1024 tracked documents every one is checked before each such request; above that (`max_documents` 0 or over 1024) a cursor over the sorted paths covers them in turn, so a vanished file can reach a result for a few calls (#1000) | must |
+| FR-015 | Dropped paths SHALL be queued (deduplicated, at most 256, the oldest dropped with a debug line) for the disk sweep to announce to resource subscribers ([[mcp/002-mcp-resources-diagnostics/spec\|mcp/002]] FR-020), so the announcement can arrive up to one sweep interval late (#1000) | must |
 
 ## 4. Non-Functional Requirements
 
@@ -165,6 +168,7 @@ THEN server B receives didOpen (not didChange), independent of server A's sync h
 | Scenario | Expected Behavior |
 |----------|--------------------|
 | File's `(mtime, size)` unchanged and mtime is settled | Trust cache, no re-read (FR-002) |
+| Tracked file renamed or deleted, then `get_references` | `didClose` reaches the server before the request, so the server stops answering for the old path (FR-013) |
 | File's `(mtime, size)` unchanged but mtime is *not yet* settled (rewritten within the granularity window) | Re-read and content-compare, debounced within `DISK_CHECK_DEBOUNCE` (250ms) for repeated calls against the same unsettled snapshot |
 | File's `(mtime, size)` changed on every stat (rapid external rewrites) | Never debounced — each such call already disagrees with the cached snapshot, so it always takes the immediate re-read path |
 | Filesystem does not report mtime at all | Entry is never treated as settled; forces a content re-read outside the debounce window every time |

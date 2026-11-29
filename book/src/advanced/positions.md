@@ -44,7 +44,7 @@ When a column cannot be converted exactly, the result is still returned and is m
 | `"request"` | The position you sent reached the server unconverted, so the result may describe a different symbol | Do not trust the result |
 | `"response"` | Only returned `character` offsets may be inexact; the result describes the symbol you asked about | Keep the result, treat columns as approximate |
 
-Causes include an exhausted disk-read budget, an unresolvable path reported by the server, an oversized file, invalid UTF-8, a line past the end of the file, and a column inside a multi-unit character. Column 1 and columns past the end of a line never trigger the flag; the latter clamp to the end of the line.
+Causes include an exhausted disk-read budget, a response that would need to re-index more than 64 MiB of long lines of open documents (the remaining columns pass through unconverted), an unresolvable path reported by the server, an oversized file, invalid UTF-8, a line past the end of the file, and a column inside a multi-unit character. Column 1 and columns past the end of a line never trigger the flag; the latter clamp to the end of the line.
 
 ## What's Next
 

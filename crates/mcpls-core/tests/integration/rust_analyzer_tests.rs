@@ -15,8 +15,8 @@ use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use mcpls_core::bridge::{
-    ClientPath, IndexingState, KindFilterField, KindFilterInput, NotificationCache, Position,
-    SymbolKindFilter, TabSize, Translator, WorkspaceQuery, WorkspaceRoots,
+    ClientPath, IndentationRequest, IndexingState, KindFilterField, KindFilterInput,
+    NotificationCache, Position, SymbolKindFilter, Translator, WorkspaceQuery, WorkspaceRoots,
     apply_lifecycle_notification,
 };
 use mcpls_core::config::{
@@ -844,8 +844,7 @@ async fn test_format_document() {
         Duration::from_secs(10),
         translator.lock().await.handle_format_document(
             client_path(lib_file.to_string_lossy().into_owned()),
-            TabSize::default(), // tab_size
-            true,               // insert_spaces
+            IndentationRequest::default(),
         ),
     )
     .await;

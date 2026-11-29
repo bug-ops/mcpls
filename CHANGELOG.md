@@ -7,8 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Server-proposed edits on a workspace root or its ancestors, or inside `.git`, are refused (#971, #1027).
+- Name-addressed calls and non-UTF-16 position conversion no longer cost quadratic CPU on long lines (#974, #994, #1027).
+- The HTTP transport rejects a repeated `Host` or `Origin` (400), a disallowed absolute-form authority (403) and `DELETE` of an unknown session (404) (#1010, #1027).
+- Unix lifeline helpers use the server's `PATH` after the system directories, so untrusted mode's sanitized `PATH` covers them (#1001, #1027).
+
+### Added
+
+- `get_server_logs` and `get_server_messages` name the sending server, accept `server` and buffer per server (#1011, #1027).
+- `get_tool_support` reports `not_started` routes with the server and the reason (#1002, #1027).
+- `workspace_symbol_search` reports `kind_filtered_out` (#970, #1027).
+- A diagnostics resource template and a one-hour `ttlMs` on `tools/list` and `server/discover` (#988, #993, #1027).
+- `NotificationCache::forget_file` (#1000, #1027).
+- A weekly CI job builds and tests against a freshly resolved lockfile (#1014, #1027).
+
+### Changed
+
+- **Breaking:** `rename_symbol` and code actions return create, rename and delete file operations; `changes` is `Vec<WorkspaceChange>`, `unsupported_file_operation` is removed and `shadowed_by_changes` is renamed `shadowed` (#971, #1027).
+- **Breaking:** the HTTP transport keeps one standalone GET stream per session; a newer one ends the previous one (#1008, #1027).
+- **Breaking:** formatting without options keeps the file's indentation; `tab_size` and `insert_spaces` are `Option` and the format handlers take `IndentationRequest` (#1007, #1027).
+- **Breaking:** `LogEntry` and `ServerMessage` gain `server` and use `jiff::Timestamp`; the log and message accessors take a server filter (#944, #1011, #1027).
+- **Breaking:** a workspace root that names a regular file is rejected at load (#1003, #1027).
+- **Breaking:** `Utf16Column::at_byte` is removed from the public API (#994, #1027).
+- `get_completions` and `get_signature_help` bound documentation and report `truncated` (#998, #1027).
+- **Breaking:** Resource URIs are spelled as the template expands (reserved characters percent-encoded); clients comparing URIs as strings must use that form (#988, #1027).
+- **Breaking:** `get_server_logs` and `get_server_messages` return the newest `limit` entries, oldest first (#1011, #1027).
+- Since the rmcp 3.11 update, `prompts/list` and `completion/complete` answer `-32601` (#992, #1027).
+- Dependencies: `rmcp` 3.12, `rstest` 0.29, `process-wrap` 11; `chrono` and the RUSTSEC-2026-0543 ignore are removed (#944, #959, #960, #961, #1027).
+
 ### Fixed
 
+- `mcpls-core` builds against `rmcp` 3.12 (#954, #1027).
+- Call hierarchy works with `typescript-language-server`, and a client capability is declared for every request mcpls sends (#969, #970, #1027).
+- Rename, references and hierarchy requests are re-sent when the server started loading meanwhile; rename fails retryably if it is still loading (#972, #1027).
+- `get_code_actions` sends the overlapping diagnostics, restoring TypeScript and clangd quick fixes (#1005, #1027).
+- `prepare_rename` reports TypeScript rejections as `not_renameable` (#1009, #1027).
+- Deleted or moved files are closed in language servers and their resource subscribers are notified (#1000, #1027).
+- Enclosing-symbol resolution is bounded, and symbol names and `name_path` in results are bounded (#978, #983, #1027).
+- `resources/list` pagination no longer duplicates or skips entries (#955, #1027).
+- A directory passed as `file_path` is reported as not a regular file (#1012, #1027).
+- The name-addressing error no longer says a local or parameter is not defined (#1013, #1027).
+- `serverInfo.description` describes the server (#990, #1027).
+- Text logs carry no ANSI colours when stderr is not a terminal or `NO_COLOR` is set (#999, #1027).
 - `cargo deny` passes again: `deny.toml` ignores RUSTSEC-2026-0543 (`chrono`) and `url` is updated to 2.5.9 (#942, #945).
 - The `mcpls-bench` forced-kill process-tree test no longer races the `setsid` escapee on Linux (#943, #945).
 

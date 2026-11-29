@@ -15,7 +15,6 @@ repository = "https://github.com/bug-ops/mcpls"
 anyhow = "1.0"
 assert_cmd = "2.2"
 axum = "0.8"
-chrono = "0.4.45"
 clap = "4.6"
 dirs = "7.0"
 dunce = "1.0.5"
@@ -24,15 +23,16 @@ http-body = "1.1"
 hyper = "1.12"
 hyper-util = "0.1"
 ignore = "0.4"
+jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
 libc = "0.2"
 lsp-types = { package = "gen-lsp-types", version = "=0.11.0" }
 mcpls-core = { path = "crates/mcpls-core", version = "0.10.0" }
 nix = { version = "0.32", default-features = false, features = ["user"] }
 predicates = "3.1"
-process-wrap = { version = "10.0", default-features = false }
+process-wrap = { version = "11.0", default-features = false }
 proptest = "1.12"
-rmcp = "3.10"
-rstest = "0.28"
+rmcp = { version = "3.12", default-features = false }
+rstest = "0.29"
 rustix = { version = "1.1", features = ["process"] }
 schemars = "1.2"
 serde = "1.0"

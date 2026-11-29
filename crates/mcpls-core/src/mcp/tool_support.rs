@@ -5,11 +5,15 @@
 //! report is derived from the same routing vocabulary the bridge enforces with.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Serialize, Serializer};
 
-use crate::bridge::{Capability, MemberStatus, MemberSupport, RouteSupport, ToolSupportSnapshot};
+use crate::bridge::{
+    Capability, MemberStatus, MemberSupport, NotStartedReason, RouteSupport, ToolSupportSnapshot,
+};
 use crate::config::{LanguageId, ServerId, ToolKind, ToolPrefix};
 use crate::redaction::{Redactions, ServerText};
 
@@ -236,7 +240,9 @@ impl ToolCoverage {
                     supported = supported.saturating_add(1);
                 }
                 RouteSupport::Initializing => initializing = true,
-                RouteSupport::CapabilityNotAdvertised { .. } | RouteSupport::NoServer => {}
+                RouteSupport::CapabilityNotAdvertised { .. }
+                | RouteSupport::NotStarted { .. }
+                | RouteSupport::NoServer => {}
             }
         }
         if total == 0 {
@@ -288,6 +294,15 @@ enum RouteStatus {
         /// The server.
         server: ServerId,
     },
+    /// The server never started, so calls fail.
+    NotStarted {
+        /// The server.
+        server: ServerId,
+        /// Why it is not running.
+        reason: NotStartedReason,
+        /// The call's error, or a pointer to it.
+        message: String,
+    },
     /// No server is routed for this tool.
     NoServer,
 }
@@ -308,6 +323,15 @@ impl From<&RouteSupport> for RouteStatus {
                 }
             }
             RouteSupport::Initializing => Self::Initializing { server: None },
+            RouteSupport::NotStarted {
+                server,
+                reason,
+                message,
+            } => Self::NotStarted {
+                server: server.clone(),
+                reason: *reason,
+                message: message.clone(),
+            },
             RouteSupport::NoServer => Self::NoServer,
         }
     }
@@ -435,7 +459,7 @@ impl ToolSupportReport {
         languages: &[LanguageId],
         prefix: Option<&ToolPrefix>,
     ) -> Self {
-        let tools = McpTool::ALL
+        let mut tools: Vec<ToolEntry> = McpTool::ALL
             .iter()
             .map(|tool| {
                 let spec = tool.spec();
@@ -485,6 +509,7 @@ impl ToolSupportReport {
                 }
             })
             .collect();
+        state_each_failure_once(&mut tools);
         Self {
             languages: languages.to_vec(),
             tools,
@@ -492,20 +517,80 @@ impl ToolSupportReport {
     }
 }
 
-// Languages and tool names come from configuration, not from a server.
+/// Keeps each start failure message only on the first tool that reports it;
+/// later routes name that tool instead, since one unstarted server otherwise
+/// repeats its whole message for every tool.
+fn state_each_failure_once(tools: &mut [ToolEntry]) {
+    let mut stated: HashMap<String, String> = HashMap::new();
+    for tool in tools {
+        let Some(routes) = &mut tool.routes else {
+            continue;
+        };
+        for message in routes.failure_messages() {
+            // Equal messages mean equal routes, which one tool has already grouped.
+            match stated.entry(message.clone()) {
+                Entry::Occupied(first) => {
+                    *message = format!("same message as under `{}`", first.get());
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(tool.name.clone());
+                }
+            }
+        }
+    }
+}
+
+// Languages and tool names come from configuration; only the start failure
+// messages can carry a server's own text.
 impl ServerText for ToolSupportReport {
-    fn redact_server_text(&mut self, _redactions: &Redactions) {
+    fn redact_server_text(&mut self, redactions: &Redactions) {
         let Self {
             languages: _,
-            tools: _,
+            tools,
         } = self;
+        for tool in tools {
+            let ToolEntry {
+                name: _,
+                coverage: _,
+                routes,
+            } = tool;
+            routes.redact_server_text(redactions);
+        }
+    }
+}
+
+impl ToolRoutes {
+    /// The start failure messages, the only server-derived text in a report;
+    /// fan-out members carry none.
+    fn failure_messages(&mut self) -> Vec<&mut String> {
+        match self {
+            Self::Document(groups) => groups
+                .iter_mut()
+                .filter_map(|group| match &mut group.support {
+                    RouteStatus::NotStarted { message, .. } => Some(message),
+                    _ => None,
+                })
+                .collect(),
+            Self::Workspace(RouteSupport::NotStarted { message, .. }) => vec![message],
+            Self::Workspace(_) | Self::FanOut(_) => Vec::new(),
+        }
+    }
+}
+
+impl ServerText for ToolRoutes {
+    fn redact_server_text(&mut self, redactions: &Redactions) {
+        for message in self.failure_messages() {
+            redactions.redact_in_place(message);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ServerId;
+    use crate::bridge::Translator;
+    use crate::config::{ServerCommand, ServerId, ToolRouter};
+    use crate::error::{Error, ServerSpawnFailure, StartupFailure, UntrustedRefusal};
 
     fn supported() -> RouteSupport {
         RouteSupport::Supported {
@@ -561,6 +646,43 @@ mod tests {
         })
         .collect();
         assert_eq!(names, ["all", "some", "none", "unknown", "always"]);
+    }
+
+    #[test]
+    fn test_unstarted_servers_state_their_failure_once() {
+        let languages: Vec<LanguageId> = ["rust", "python", "typescript", "go"]
+            .into_iter()
+            .map(LanguageId::from_static)
+            .collect();
+        let ids = ["rust", "pyright", "tsserver", "gopls"].map(ServerId::from_static);
+        let translator = Translator::new().with_router(ToolRouter::catch_all(
+            ids.iter().cloned().zip(languages.iter().cloned()),
+        ));
+        let failures: Vec<ServerSpawnFailure> = ids
+            .iter()
+            .zip(&languages)
+            .map(|(id, language)| ServerSpawnFailure {
+                server_id: id.clone(),
+                language_id: language.clone(),
+                command: ServerCommand::from_static("server"),
+                reason: StartupFailure::RefusedUntrustedWorkspace(UntrustedRefusal::NotAllowed {
+                    builtin: None,
+                }),
+            })
+            .collect();
+        translator.record_startup_failures(&failures);
+        translator.rebind_router_to_settled();
+
+        let report =
+            ToolSupportReport::build(&translator.tool_support_snapshot(), &languages, None);
+        let json = serde_json::to_string(&report).unwrap();
+
+        for failure in &failures {
+            let full = Error::ServerFailedToStart(Box::new(failure.clone())).to_string();
+            assert_eq!(json.matches(&full).count(), 1, "{full}");
+        }
+        assert!(json.contains("same message as under `get_hover`"), "{json}");
+        assert!(json.len() < 16 * 1024, "{} bytes", json.len());
     }
 
     #[test]

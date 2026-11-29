@@ -16,8 +16,9 @@ use super::Translator;
 use super::dto::{Position, Position2D};
 use super::encoding_ctx::EncodingCtx;
 use super::routing::Capability;
+use super::source::MAX_SCANNED_BYTES_PER_CALL;
 use crate::bridge::ClientPath;
-use crate::bridge::encoding::{LspLine, Utf16Column};
+use crate::bridge::encoding::{LineIndex, LspLine, PositionEncoding, ServerColumn, Utf16Column};
 use crate::bridge::state::uri_to_path;
 use crate::config::text_newtype::impl_text_newtype;
 use crate::config::{BoundedText, InvalidBoundedText};
@@ -361,21 +362,25 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
-/// Byte offsets of the whole-word occurrences of `word` in `text`.
-fn whole_word_occurrences(text: &str, word: &str) -> Vec<usize> {
-    if word.is_empty() {
-        return Vec::new();
-    }
-    text.match_indices(word)
-        .filter(|(start, _)| {
-            let before = text.get(..*start).and_then(|head| head.chars().next_back());
-            let after = text
-                .get(start.saturating_add(word.len())..)
-                .and_then(|tail| tail.chars().next());
-            !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
-        })
+/// Whether the `len` bytes at `start` of `text` have no word character next
+/// to them.
+fn stands_alone(text: &str, start: usize, len: usize) -> bool {
+    let before = text.get(..start).and_then(|head| head.chars().next_back());
+    let after = text
+        .get(start.saturating_add(len)..)
+        .and_then(|tail| tail.chars().next());
+    !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+}
+
+/// Byte offsets of the whole-word occurrences of `word` in `text`, found as
+/// they are asked for.
+fn whole_word_occurrences<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    (!word.is_empty())
+        .then(|| text.match_indices(word))
+        .into_iter()
+        .flatten()
         .map(|(start, _)| start)
-        .collect()
+        .filter(move |&start| stands_alone(text, start, word.len()))
 }
 
 /// The result of matching a query against a document's symbols.
@@ -426,12 +431,86 @@ enum IdentifierPosition {
     Unverified(Position2D),
 }
 
-/// Whether the document text spells `word` at the MCP `position`.
-fn spells_at(line_text: &str, position: Position2D, word: &str) -> bool {
-    let Ok(byte) = position.lsp_character().byte_offset_in(line_text) else {
-        return false;
-    };
-    whole_word_occurrences(line_text, word).contains(&byte)
+/// The byte offset where the document text spells `word` at the MCP
+/// `position`, if it does.
+fn spells_at(line_text: &str, position: Position2D, word: &str) -> Option<usize> {
+    let byte = position.lsp_character().byte_offset_in(line_text).ok()?;
+    let spelled = !word.is_empty()
+        && line_text
+            .get(byte..)
+            .is_some_and(|rest| rest.starts_with(word))
+        && stands_alone(line_text, byte, word.len());
+    spelled.then_some(byte)
+}
+
+/// Bytes of document text one call may still search for identifiers, shared by
+/// all its candidates. A candidate is searched while any are left.
+#[derive(Debug)]
+struct ScanBudget {
+    remaining: usize,
+    /// Longest window searched at all.
+    window_cap: usize,
+}
+
+impl ScanBudget {
+    const fn new() -> Self {
+        Self {
+            remaining: MAX_SCANNED_BYTES_PER_CALL,
+            window_cap: MAX_SCANNED_BYTES_PER_CALL,
+        }
+    }
+
+    const fn is_spent(&self) -> bool {
+        self.remaining == 0
+    }
+
+    const fn charge(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_sub(bytes);
+    }
+}
+
+/// The in-range whole-word occurrence of `word` in `window`, whose first line
+/// is `first`, when there is exactly one.
+fn only_occurrence(
+    window: &str,
+    first: LspLine,
+    word: &str,
+    start: Position2D,
+    end: Position2D,
+) -> Option<Position2D> {
+    let mut found = None;
+    for (line, text) in (first.get()..).map(LspLine::new).zip(window.split('\n')) {
+        let index = LineIndex::new(text);
+        let boundary = |column: Utf16Column| {
+            index
+                .byte_of(ServerColumn::new(column.get(), PositionEncoding::Utf16))
+                .unwrap_or(usize::MAX)
+        };
+        // Bytes outside `start..end` are rejected before any column conversion.
+        let from = if line == start.lsp_line() {
+            boundary(start.lsp_character())
+        } else {
+            0
+        };
+        let to = if line == end.lsp_line() {
+            boundary(end.lsp_character())
+        } else {
+            usize::MAX
+        };
+        for byte in whole_word_occurrences(text, word)
+            .skip_while(|&byte| byte < from)
+            .take_while(|&byte| byte < to)
+        {
+            let Ok(column) = index.utf16_at_byte(byte) else {
+                continue;
+            };
+            let at = Position2D::from_lsp(line, column);
+            if at >= start && at < end && found.replace(at).is_some() {
+                return None;
+            }
+        }
+    }
+    found
 }
 
 async fn locate_identifier(
@@ -439,9 +518,10 @@ async fn locate_identifier(
     ctx: &EncodingCtx,
     uri: &lsp_types::Uri,
     entry: &SymbolEntry,
+    budget: &mut ScanBudget,
 ) -> IdentifierPosition {
     let simple = name_parts(&entry.name).simple;
-    let Some(path) = uri_to_path(uri) else {
+    let Some(path) = uri_to_path(uri).filter(|_| !budget.is_spent()) else {
         return IdentifierPosition::Unverified(ctx.to_mcp(uri, entry.range.start).await);
     };
     let tracker = translator.document_tracker();
@@ -450,8 +530,9 @@ async fn locate_identifier(
         let position = ctx.to_mcp(uri, selection.start).await;
         let spelled = tracker
             .line_text(&path, position.lsp_line())
-            .is_some_and(|text| spells_at(&text, position, &simple));
-        if spelled {
+            .and_then(|text| spells_at(&text, position, &simple));
+        if let Some(byte) = spelled {
+            budget.charge(byte);
             return IdentifierPosition::Verified(position, PositionSource::SelectionRange);
         }
     }
@@ -468,25 +549,14 @@ async fn locate_identifier(
     let text = tracker
         .line_window(&path, first_line, window)
         .unwrap_or_default();
-    let mut found = Vec::new();
-    for (line, text) in (first_line.get()..).map(LspLine::new).zip(text.split('\n')) {
-        for byte in whole_word_occurrences(text, &simple) {
-            let Ok(column) = Utf16Column::at_byte(text, byte) else {
-                continue;
-            };
-            let at = Position2D::from_lsp(line, column);
-            if at >= start && at < end {
-                found.push(at);
-            }
-        }
-        if found.len() > 1 {
-            break;
-        }
+    budget.charge(text.len());
+    if text.len() > budget.window_cap {
+        return IdentifierPosition::Unverified(start);
     }
-    match <[Position2D; 1]>::try_from(found) {
-        Ok([position]) => IdentifierPosition::Verified(position, PositionSource::Inferred),
-        Err(_) => IdentifierPosition::Unverified(start),
-    }
+    only_occurrence(&text, first_line, &simple, start, end)
+        .map_or(IdentifierPosition::Unverified(start), |position| {
+            IdentifierPosition::Verified(position, PositionSource::Inferred)
+        })
 }
 
 fn candidate(entry: &SymbolEntry, position: Position2D) -> SymbolCandidate {
@@ -571,7 +641,9 @@ impl Translator {
         match selection.matched.as_slice() {
             [] => Err(self.missing_symbol_error(&query, &selection, &uri)),
             [entry] => {
-                let located = locate_identifier(self, &fetched.ctx, &uri, entry).await;
+                let located =
+                    locate_identifier(self, &fetched.ctx, &uri, entry, &mut ScanBudget::new())
+                        .await;
                 match located {
                     IdentifierPosition::Verified(position, source) => Ok(ResolvedTarget {
                         position: Position::from_server_output(position),
@@ -593,8 +665,10 @@ impl Translator {
             }
             many => {
                 let mut candidates = Vec::with_capacity(many.len().min(MAX_CANDIDATES));
+                let mut budget = ScanBudget::new();
                 for entry in many.iter().take(MAX_CANDIDATES) {
-                    let located = locate_identifier(self, &fetched.ctx, &uri, entry).await;
+                    let located =
+                        locate_identifier(self, &fetched.ctx, &uri, entry, &mut budget).await;
                     candidates.push(candidate(entry, *identifier_position(&located)));
                 }
                 Err(resolution_error(SymbolResolutionData::Ambiguous {
@@ -635,7 +709,7 @@ impl Translator {
             .line_window(&path, LspLine::new(0), MAX_SCAN_LINES)
             .is_some_and(|text| {
                 text.split('\n')
-                    .any(|line| !whole_word_occurrences(line, word).is_empty())
+                    .any(|line| whole_word_occurrences(line, word).next().is_some())
             })
     }
 
@@ -781,12 +855,12 @@ mod tests {
     #[test]
     fn whole_word_search_is_unicode_aware() {
         assert_eq!(
-            whole_word_occurrences("foo foo_bar xfoo foo", "foo"),
+            whole_word_occurrences("foo foo_bar xfoo foo", "foo").collect::<Vec<_>>(),
             [0, 17]
         );
-        assert_eq!(whole_word_occurrences("éfoo", "foo").len(), 0);
-        assert_eq!(whole_word_occurrences("foo日本", "foo").len(), 0);
-        assert_eq!(whole_word_occurrences("(foo)", "foo"), [1]);
+        assert_eq!(whole_word_occurrences("éfoo", "foo").count(), 0);
+        assert_eq!(whole_word_occurrences("foo日本", "foo").count(), 0);
+        assert!(whole_word_occurrences("(foo)", "foo").eq([1]));
     }
 
     #[test]
@@ -925,9 +999,82 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(spells_at(line, Position2D::at(1, col + 1), "foo"));
-        assert!(!spells_at(line, Position2D::at(1, col), "foo"));
-        assert!(!spells_at(line, Position2D::at(1, 999), "foo"));
+        assert!(spells_at(line, Position2D::at(1, col + 1), "foo").is_some());
+        assert!(spells_at(line, Position2D::at(1, col), "foo").is_none());
+        assert!(spells_at(line, Position2D::at(1, 999), "foo").is_none());
+    }
+
+    fn scanned_for_a_line_of(words: usize) -> usize {
+        let line = "a ".repeat(words);
+        let end = u32::try_from(line.len()).unwrap();
+        crate::bridge::encoding::work::take();
+        let found = only_occurrence(
+            &line,
+            LspLine::new(0),
+            "a",
+            Position2D::at(1, 1),
+            Position2D::at(1, end + 1),
+        );
+        assert_eq!(found, None);
+        crate::bridge::encoding::work::take()
+    }
+
+    #[test]
+    fn identifier_search_walks_a_long_line_linearly() {
+        let single = scanned_for_a_line_of(100_000);
+        let double = scanned_for_a_line_of(200_000);
+        assert!(double <= single * 2 + 4096, "{single} -> {double}");
+    }
+
+    #[tokio::test]
+    async fn identifier_search_stops_at_the_scan_budget() {
+        let translator = Translator::new();
+        let path = crate::bridge::translator::testing::tracked_path("budget.rs");
+        translator
+            .document_tracker()
+            .open(path.clone(), "pub fn a() {}\n".to_owned())
+            .unwrap();
+        let uri = crate::bridge::path_to_uri(&path).unwrap();
+        let ctx = crate::bridge::translator::testing::test_ctx_with(PositionEncoding::Utf16);
+        let entry = SymbolEntry {
+            selection_range: None,
+            range: lsp_types::Range {
+                start: lsp_types::Position::new(0, 0),
+                end: lsp_types::Position::new(0, 13),
+            },
+            ..entry("a", SymbolKind::Function, None)
+        };
+        let verified = async |mut budget: ScanBudget| {
+            let located = locate_identifier(&translator, &ctx, &uri, &entry, &mut budget).await;
+            (
+                matches!(located, IdentifierPosition::Verified(..)),
+                budget.remaining,
+            )
+        };
+
+        assert!(verified(ScanBudget::new()).await.0);
+        let spent = ScanBudget {
+            remaining: 0,
+            ..ScanBudget::new()
+        };
+        assert_eq!(verified(spent).await, (false, 0));
+        let too_small = ScanBudget {
+            window_cap: 4,
+            remaining: 100,
+        };
+        assert!(!verified(too_small).await.0);
+    }
+
+    #[test]
+    fn identifier_search_ignores_occurrences_outside_the_range() {
+        let found = only_occurrence(
+            "a a a",
+            LspLine::new(0),
+            "a",
+            Position2D::at(1, 3),
+            Position2D::at(1, 4),
+        );
+        assert_eq!(found, Some(Position2D::at(1, 3)));
     }
 }
 
@@ -1169,6 +1316,63 @@ mod resolver_tests {
                 .collect::<Vec<_>>(),
             [(Some("impl Foo"), 2, 8), (Some("impl Bar"), 5, 8)]
         );
+    }
+
+    /// Names are bounded only in results, so a `container` still matches a
+    /// header whose `for Foo` lies past that bound.
+    #[tokio::test]
+    async fn test_a_container_filter_reads_an_impl_header_longer_than_the_name_bound() {
+        let header = format!("impl<T> Tr<{}> for Foo<T>", "A, ".repeat(100));
+        assert!(header.len() > MAX_SYMBOL_NAME_BYTES);
+        let resolved = resolve(
+            "impl Foo {\n    fn new() {}\n}\n",
+            |_| {
+                json!([hierarchical(
+                    &header,
+                    5,
+                    range(0, 0, 2, 1),
+                    range(0, 5, 0, 8),
+                    json!([hierarchical(
+                        "new",
+                        6,
+                        range(1, 4, 1, 15),
+                        range(1, 7, 1, 10),
+                        json!([])
+                    )])
+                )])
+            },
+            query_target("new", None, Some("Foo")),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.position, pos(2, 8));
+    }
+
+    /// All candidates of one call draw on one scan budget: once it is spent, a
+    /// candidate keeps its unverified start position.
+    #[tokio::test]
+    async fn test_ambiguous_candidates_share_the_scan_budget() {
+        let source = format!("  a   a   a {}\n", " ".repeat(9_000_000));
+        let result = resolve(
+            &source,
+            |uri| {
+                let symbol = |start: u32| {
+                    json!({"name": "a", "kind": 13, "location": {
+                        "uri": uri.as_str(), "range": range(0, start, 0, start + 4)
+                    }})
+                };
+                json!([symbol(0), symbol(4), symbol(8)])
+            },
+            query_target("a", None, None),
+        )
+        .await;
+
+        let SymbolResolutionData::Ambiguous { candidates, .. } = resolution(result) else {
+            panic!("three symbols named `a` are ambiguous");
+        };
+        let columns: Vec<u32> = candidates.iter().map(|c| c.character).collect();
+        assert_eq!(columns, [3, 7, 9]);
     }
 
     #[tokio::test]

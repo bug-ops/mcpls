@@ -19,7 +19,7 @@ mcpls takes no subcommands. With no options it serves MCP over stdio using the d
 | `--workspace-trust <MODE>` | none | `trusted` | `trusted` or `untrusted`; command line only |
 | `--allow-server <ID>` | none | none | Server to start in untrusted mode; repeatable; command line only |
 | `-l`, `--log-level <LEVEL>` | `MCPLS_LOG` | `info` | A level or comma-separated `target=level` directives |
-| `--log-json` | `MCPLS_LOG_JSON` | off | Output logs as JSON lines |
+| `--log-json` | `MCPLS_LOG_JSON` | off | Output logs as JSON lines. Without it, text logs are coloured only when standard error is a terminal and `NO_COLOR` is unset or empty |
 | `--listen <ADDR>` (HTTP) | `MCPLS_LISTEN` | none | Serve Streamable HTTP on this address instead of stdio |
 | `--http-path <PATH>` (HTTP) | `MCPLS_HTTP_PATH` | `/mcp` | URL path the service is mounted at |
 | `--http-stream-liveness <MODE>` (HTTP) | `MCPLS_HTTP_STREAM_LIVENESS` | `probe` | `probe` or `off` |

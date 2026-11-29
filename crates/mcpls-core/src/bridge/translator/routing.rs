@@ -1,12 +1,14 @@
 //! Client/server routing, document-open preparation, and capability gating
 //! shared by every LSP-round-trip tool-call handler.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::Translator;
 use super::positioned::DisclosedDocument;
 use crate::bridge::resources::{DiagnosticsResourceUri, parse_uri};
+use crate::bridge::state::Forget;
 use crate::bridge::{
     Access, ClientPath, InFlightGuard, LinePresence, OpenRequest, Position, WorkspacePath,
 };
@@ -14,12 +16,46 @@ use crate::config::{
     FileKey, LanguageId, NoServerReason, ServerId, ToolKind, ToolRouter, base_language_id,
 };
 use crate::error::{EchoedUri, Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure};
-use crate::lsp::LspClient;
+use crate::lsp::{LspClient, ProgressMark};
 use crate::spelling::spelled_enum;
 use crate::util::lock_std;
 
 /// Total time `Translator::flush_pending_closes` may spend per call.
 const FLUSH_PENDING_CLOSES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Most tracked paths one [`Translator::prune_vanished_documents`] call stats.
+/// Up to this many tracked documents, every call checks all of them.
+const MAX_VANISH_STATS_PER_CALL: usize = 1024;
+
+/// Most vanished paths awaiting their `resources/updated` announcement.
+const MAX_VANISHED_QUEUE: usize = 256;
+
+/// Appends `paths` to the announcement queue, without duplicates and dropping
+/// the oldest past [`MAX_VANISHED_QUEUE`].
+fn queue_vanished(queue: &mut VecDeque<PathBuf>, paths: &[PathBuf]) {
+    for path in paths {
+        if !queue.contains(path) {
+            queue.push_back(path.clone());
+        }
+    }
+    let excess = queue.len().saturating_sub(MAX_VANISHED_QUEUE);
+    if excess > 0 {
+        tracing::debug!(excess, "dropping the oldest unannounced vanished files");
+        queue.drain(..excess);
+    }
+}
+
+/// The paths among `candidates` that no longer exist. Blocks on one stat per
+/// path, so it runs on the blocking pool.
+fn missing_paths(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    candidates
+        .into_iter()
+        .filter(|path| {
+            std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .collect()
+}
 
 /// A document opened for a handler's LSP round-trip, together with the
 /// routed server and client.
@@ -36,6 +72,7 @@ pub(super) struct PreparedDocument {
     client: LspClient,
     uri: lsp_types::Uri,
     path: PathBuf,
+    progress_mark: ProgressMark,
     _in_flight: InFlightGuard,
 }
 
@@ -54,6 +91,12 @@ impl PreparedDocument {
 
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The point in the connection's `$/progress` frames before this
+    /// document was synced, so a load its `didOpen` triggers comes after it.
+    pub(super) const fn progress_mark(&self) -> ProgressMark {
+        self.progress_mark
     }
 }
 
@@ -301,6 +344,15 @@ impl Capability {
             }
             [] => None,
         }
+    }
+
+    /// Whether the answer depends on files other than the one addressed, so
+    /// it can be partial while the server is still loading the project.
+    pub(crate) const fn is_cross_file(self) -> bool {
+        matches!(
+            self,
+            Self::References | Self::Rename | Self::CallHierarchy | Self::TypeHierarchy
+        )
     }
 
     /// Whether a request gated on this capability may be dispatched against
@@ -692,6 +744,34 @@ pub(super) fn lookup_workspace_route(
     }
 }
 
+/// The error that explains a routing failure for `path` better than the
+/// routing itself does: it is missing or not a regular file.
+async fn unreadable_path_error(path: &Path) -> Option<Error> {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.is_file() => None,
+        Ok(_) => Some(Error::NotARegularFile(path.to_path_buf())),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Some(Error::FileIo {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Err(_) => None,
+    }
+}
+
+/// The failure of the server `configured` would have used for `tool` in the
+/// first of `candidates` that has one, as the live router no longer routes to
+/// it. Shared by tool calls and `get_tool_support`, so both name one server.
+pub(super) fn configured_failure<T>(
+    configured: &ToolRouter,
+    candidates: &LanguageCandidates,
+    tool: ToolKind,
+    failure_of: impl Fn(&ServerId) -> Option<T>,
+) -> Option<T> {
+    candidates
+        .iter()
+        .find_map(|lang| failure_of(configured.resolve(lang.as_str(), tool)?))
+}
+
 /// Whether `failure` is a refusal by untrusted-workspace mode rather than a
 /// startup error.
 pub(super) const fn is_untrusted_refusal(failure: &ServerSpawnFailure) -> bool {
@@ -812,7 +892,11 @@ impl Translator {
         path: &Path,
         tool: ToolKind,
     ) -> Result<(ServerId, LspClient)> {
-        let (id, client) = self.client_for_file(path, tool)?;
+        let (id, client) = match self.client_for_file(path, tool) {
+            Ok(routed) => routed,
+            // A directory or a missing file has no language to blame.
+            Err(routing) => return Err(unreadable_path_error(path).await.unwrap_or(routing)),
+        };
         self.respawn_if_dead(&id).await?;
         let client = lock_std(&self.servers).client(&id).unwrap_or(client);
         Ok((id, client))
@@ -917,8 +1001,7 @@ impl Translator {
         candidates: &LanguageCandidates,
         tool: ToolKind,
     ) -> Option<ServerSpawnFailure> {
-        candidates.iter().find_map(|lang| {
-            let id = self.configured_router.resolve(lang.as_str(), tool)?;
+        configured_failure(&self.configured_router, candidates, tool, |id| {
             self.startup_failure(id)
         })
     }
@@ -1070,6 +1153,7 @@ impl Translator {
         let in_flight = self
             .document_tracker
             .mark_in_flight(validated_path.as_path());
+        let progress_mark = client.progress().mark();
         // Drained unconditionally, before propagating `ensure_open`'s
         // result: even on its error path (e.g. a `didOpen`/`didChange`
         // notify failure), `DocumentTracker::open` may already have evicted
@@ -1086,15 +1170,97 @@ impl Translator {
                 access,
             ))
             .await;
-        self.flush_pending_closes().await;
-        let uri = result?;
-        Ok(PreparedDocument {
-            server_id,
-            client,
-            uri,
-            path: validated_path.as_path().to_path_buf(),
-            _in_flight: in_flight,
-        })
+        match result {
+            Ok(uri) => {
+                self.flush_pending_closes().await;
+                Ok(PreparedDocument {
+                    server_id,
+                    client,
+                    uri,
+                    path: validated_path.as_path().to_path_buf(),
+                    progress_mark,
+                    _in_flight: in_flight,
+                })
+            }
+            Err(error) => {
+                // Released first, so this call does not count itself as a user.
+                drop(in_flight);
+                if matches!(
+                    &error,
+                    Error::FileIo { source, .. } if source.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    self.forget_vanished_documents(&[validated_path.as_path().to_path_buf()])
+                        .await;
+                }
+                self.flush_pending_closes().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Drops tracked documents whose files were deleted or moved, closing them
+    /// in every server and dropping their cached diagnostics.
+    ///
+    /// For an open document the client owns the content, so a server would keep
+    /// answering for a missing file. Each call stats at most
+    /// [`MAX_VANISH_STATS_PER_CALL`] paths, resuming where the previous one
+    /// stopped, and only a `NotFound` removes an entry. Returns the paths
+    /// dropped, which [`Self::take_vanished`] also yields for announcement.
+    pub(crate) async fn prune_vanished_documents(&self) -> Vec<PathBuf> {
+        let candidates = self.next_vanish_candidates();
+        let gone = match tokio::task::spawn_blocking(move || missing_paths(candidates)).await {
+            Ok(gone) => gone,
+            Err(error) => {
+                tracing::warn!(error = %ErrorChain(&error), "checking for vanished files failed");
+                return Vec::new();
+            }
+        };
+        let dropped = self.forget_vanished_documents(&gone).await;
+        if !dropped.is_empty() {
+            self.flush_pending_closes().await;
+        }
+        dropped
+    }
+
+    /// The tracked paths the next check stats, advancing the cursor.
+    fn next_vanish_candidates(&self) -> Vec<PathBuf> {
+        let mut last = lock_std(&self.vanish_cursor);
+        let candidates = self
+            .document_tracker
+            .paths_after(last.as_deref(), MAX_VANISH_STATS_PER_CALL);
+        if let Some(path) = candidates.last() {
+            *last = Some(path.clone());
+        }
+        candidates
+    }
+
+    /// Forgets each of `paths` that is not in use, with its cached
+    /// diagnostics, returning the ones dropped.
+    async fn forget_vanished_documents(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let (dropped, uris): (Vec<PathBuf>, Vec<lsp_types::Uri>) = paths
+            .iter()
+            .filter_map(|path| match self.document_tracker.forget_vanished(path) {
+                Forget::Removed(uri) => Some((path.clone(), uri)),
+                Forget::Busy | Forget::Absent => None,
+            })
+            .unzip();
+        if let Some(cache) = &self.notification_cache
+            && !uris.is_empty()
+        {
+            let mut cache = cache.lock().await;
+            for uri in &uris {
+                cache.forget_file(uri);
+            }
+        }
+        // Queued after the cache is cleared, so a re-read sees no diagnostics.
+        queue_vanished(&mut lock_std(&self.vanished), &dropped);
+        dropped
+    }
+
+    /// Drains the files dropped as vanished since the last call, for whoever
+    /// can announce them to resource subscribers.
+    pub(crate) fn take_vanished(&self) -> Vec<PathBuf> {
+        lock_std(&self.vanished).drain(..).collect()
     }
 
     /// Rejects a position whose line lies beyond the end of `doc`'s tracked
@@ -1289,6 +1455,9 @@ impl Translator {
         if wait == IndexingWait::Wait {
             self.wait_for_indexing_ready(&server_id).await?;
         }
+        if capability.is_cross_file() {
+            self.prune_vanished_documents().await;
+        }
         self.open_prepared(server_id, client, validated_path, Access::Use)
             .await
     }
@@ -1462,7 +1631,7 @@ impl Translator {
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex as StdMutex};
     use std::{assert_matches, fs};
 
     use tempfile::TempDir;
@@ -2701,6 +2870,14 @@ mod tests {
     /// Translator routing `.aa` files to one fake server, tracking at most one
     /// document so a second open must evict or be refused.
     fn single_document_translator(dir: &TempDir) -> (Translator, crate::test_lsp::FakeServer) {
+        single_server_translator(dir, DocumentLimit::new(1))
+    }
+
+    /// As [`single_document_translator`], tracking up to `max_documents`.
+    fn single_server_translator(
+        dir: &TempDir,
+        max_documents: DocumentLimit,
+    ) -> (Translator, crate::test_lsp::FakeServer) {
         use crate::bridge::state::ResourceLimits;
 
         let mut extensions = HashMap::new();
@@ -2716,7 +2893,7 @@ mod tests {
                 LanguageId::from_static("lang_a"),
             )]))
             .with_resource_limits(ResourceLimits {
-                max_documents: DocumentLimit::new(1),
+                max_documents,
                 max_file_size: SizeLimit::UNLIMITED,
             });
         translator
@@ -3458,6 +3635,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_cross_file_capabilities_are_the_project_wide_ones() {
+        let cross_file: Vec<_> = Capability::ALL
+            .into_iter()
+            .filter(|capability| capability.is_cross_file())
+            .collect();
+
+        assert_eq!(
+            cross_file,
+            [
+                Capability::References,
+                Capability::CallHierarchy,
+                Capability::Rename,
+                Capability::TypeHierarchy,
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_handle_format_document_blocked_when_capability_not_supported() {
         let dir = TempDir::new().unwrap();
@@ -3474,8 +3669,7 @@ mod tests {
         let result = translator
             .handle_format_document(
                 client_path(path.to_string_lossy().into_owned()),
-                crate::bridge::TabSize::default(),
-                true,
+                crate::bridge::IndentationRequest::default(),
             )
             .await;
 
@@ -4016,5 +4210,257 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// Opens `name` in `dir` for `lang_a` and returns its validated path.
+    async fn open_document(translator: &Translator, dir: &TempDir, name: &str) -> WorkspacePath {
+        let path = dir.path().join(name);
+        fs::write(&path, "content").unwrap();
+        let path = translator
+            .validate_path(&client_path(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        drop(
+            translator
+                .prepare_document_for_path(&path, ToolKind::Hover)
+                .await
+                .unwrap(),
+        );
+        path
+    }
+
+    fn diagnostics_cache_for(path: &Path) -> (Arc<Mutex<NotificationCache>>, lsp_types::Uri) {
+        let uri = crate::bridge::state::path_to_uri(path).unwrap();
+        let mut cache = NotificationCache::new();
+        cache.store_diagnostics(&ServerId::from_static("lang_a"), &uri, None, Vec::new());
+        (Arc::new(Mutex::new(cache)), uri)
+    }
+
+    async fn wire_methods(server: &mut crate::test_lsp::FakeServer, count: usize) -> Vec<String> {
+        let mut wire = BufReader::new(&mut server.write_stdout);
+        let mut methods = Vec::new();
+        for _ in 0..count {
+            let message = timeout(Duration::from_secs(5), read_framed_message(&mut wire))
+                .await
+                .unwrap();
+            methods.push(message["method"].as_str().unwrap().to_owned());
+        }
+        methods
+    }
+
+    #[tokio::test]
+    async fn test_prune_closes_a_deleted_document_and_drops_its_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        let (translator, mut server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let kept = open_document(&translator, &dir, "kept.aa").await;
+        let gone = open_document(&translator, &dir, "gone.aa").await;
+        let (cache, uri) = diagnostics_cache_for(gone.as_path());
+        let translator = translator.with_notification_cache(Arc::clone(&cache));
+        fs::remove_file(gone.as_path()).unwrap();
+
+        let dropped = translator.prune_vanished_documents().await;
+        let again = translator.prune_vanished_documents().await;
+
+        assert_eq!(dropped, [gone.as_path().to_path_buf()]);
+        assert_eq!(translator.take_vanished(), dropped);
+        assert!(again.is_empty(), "{again:?}");
+        assert_eq!(
+            translator.open_document_paths(),
+            [kept.as_path().to_path_buf()]
+        );
+        assert!(cache.lock().await.diagnostics(&uri).is_none());
+        assert_eq!(
+            wire_methods(&mut server, 3).await,
+            [
+                "textDocument/didOpen",
+                "textDocument/didOpen",
+                "textDocument/didClose"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prune_skips_a_document_in_flight_and_drops_it_later() {
+        let dir = TempDir::new().unwrap();
+        let (translator, _server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let path = open_document(&translator, &dir, "busy.aa").await;
+        let guard = translator.document_tracker.mark_in_flight(path.as_path());
+        fs::remove_file(path.as_path()).unwrap();
+
+        let busy = translator.prune_vanished_documents().await;
+        assert!(busy.is_empty(), "{busy:?}");
+        drop(guard);
+
+        assert_eq!(translator.prune_vanished_documents().await.len(), 1);
+        assert_eq!(translator.open_document_paths(), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn test_prune_keeps_a_document_whose_stat_fails_for_another_reason() {
+        let dir = TempDir::new().unwrap();
+        let (translator, _server) = single_server_translator(&dir, DocumentLimit::new(10));
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let path = open_document(&translator, &dir, "sub/inner.aa").await;
+        fs::remove_file(path.as_path()).unwrap();
+        fs::remove_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub"), "now a file").unwrap();
+        let expected = std::fs::metadata(path.as_path()).unwrap_err().kind();
+
+        let dropped = translator.prune_vanished_documents().await;
+
+        // Windows reports a path under a file as not found.
+        assert_eq!(dropped.is_empty(), expected != std::io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn test_open_of_a_vanished_tracked_document_closes_it() {
+        let dir = TempDir::new().unwrap();
+        let (translator, mut server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let path = open_document(&translator, &dir, "gone.aa").await;
+        fs::remove_file(path.as_path()).unwrap();
+
+        let result = translator
+            .prepare_document_for_path(&path, ToolKind::Hover)
+            .await;
+
+        assert_matches!(result, Err(Error::FileIo { .. }));
+        assert_eq!(translator.open_document_paths(), Vec::<PathBuf>::new());
+        assert_eq!(
+            wire_methods(&mut server, 2).await,
+            ["textDocument/didOpen", "textDocument/didClose"]
+        );
+    }
+
+    /// Answers every `textDocument/references` with one location in each file
+    /// the server holds open, recording the wire traffic as `(method, uri)`.
+    fn spawn_references_server(
+        mut server: crate::test_lsp::FakeServer,
+    ) -> Arc<StdMutex<Vec<(String, String)>>> {
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&log);
+        tokio::spawn(async move {
+            let mut wire = BufReader::new(&mut server.write_stdout);
+            let mut open = std::collections::BTreeSet::new();
+            loop {
+                let message = crate::test_lsp::next_framed_message(&mut wire).await;
+                let method = message["method"].as_str().unwrap_or_default().to_owned();
+                let uri = message["params"]["textDocument"]["uri"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                match method.as_str() {
+                    "textDocument/didOpen" => {
+                        open.insert(uri.clone());
+                    }
+                    "textDocument/didClose" => {
+                        open.remove(&uri);
+                    }
+                    _ => {}
+                }
+                lock_std(&recorded).push((method.clone(), uri));
+                if method == "textDocument/references" {
+                    let locations: Vec<JsonValue> = open
+                        .iter()
+                        .map(|uri| {
+                            serde_json::json!({"uri": uri, "range": {
+                                "start": {"line": 0, "character": 0},
+                                "end": {"line": 0, "character": 1},
+                            }})
+                        })
+                        .collect();
+                    write_response(
+                        &mut server.read_half_stdin,
+                        &message["id"],
+                        JsonValue::Array(locations),
+                    )
+                    .await;
+                }
+            }
+        });
+        log
+    }
+
+    /// #1000: no sweep runs here, so only the pre-call check can close a file.
+    #[tokio::test]
+    async fn test_deleted_documents_are_closed_before_the_references_request() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(400));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let mut paths = Vec::new();
+        for index in 0..300 {
+            paths.push(open_document(&translator, &dir, &format!("f{index:04}.aa")).await);
+        }
+
+        for step in 1..=10 {
+            let doomed = paths[(step * 89) % paths.len()].as_path();
+            let uri = crate::bridge::state::path_to_uri(doomed).unwrap();
+            fs::remove_file(doomed).unwrap();
+
+            let result = translator
+                .handle_references(
+                    client_path(anchor.as_path().to_string_lossy().into_owned()),
+                    pos(1, 1),
+                    true,
+                    LocationContext::None,
+                )
+                .await
+                .unwrap();
+
+            let log = lock_std(&log);
+            let closed = log
+                .iter()
+                .position(|(method, closed)| {
+                    method == "textDocument/didClose" && closed.as_str() == uri.as_ref()
+                })
+                .expect("the deleted file was closed");
+            let requested = log
+                .iter()
+                .rposition(|(method, _)| method == "textDocument/references")
+                .expect("the request was sent");
+            drop(log);
+            assert!(closed < requested, "closed after the request: {uri:?}");
+            let answer = serde_json::to_string(&result).unwrap();
+            assert!(!answer.contains(uri.as_ref() as &str), "{uri:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prune_beyond_the_bound_reaches_every_document_in_two_calls() {
+        let dir = TempDir::new().unwrap();
+        let (translator, _server) = single_server_translator(&dir, DocumentLimit::new(0));
+        let root = canonical_dir(&dir);
+        let paths: Vec<PathBuf> = (0..1100)
+            .map(|index| root.join(format!("f{index:04}.aa")))
+            .collect();
+        for path in &paths {
+            translator
+                .document_tracker
+                .open(path.clone(), String::new())
+                .unwrap();
+        }
+
+        let first = translator.next_vanish_candidates();
+        let second = translator.next_vanish_candidates();
+
+        assert_eq!(first.len(), MAX_VANISH_STATS_PER_CALL);
+        assert_eq!(second.len(), MAX_VANISH_STATS_PER_CALL);
+        let examined: HashSet<&PathBuf> = first.iter().chain(&second).collect();
+        assert_eq!(examined.len(), paths.len());
+    }
+
+    #[test]
+    fn test_vanished_queue_is_deduplicated_and_drops_the_oldest() {
+        let paths: Vec<PathBuf> = (0..MAX_VANISHED_QUEUE + 10)
+            .map(|i| PathBuf::from(format!("/w/{i}")))
+            .collect();
+        let mut queue = VecDeque::new();
+
+        queue_vanished(&mut queue, &paths);
+        queue_vanished(&mut queue, &paths[MAX_VANISHED_QUEUE..]);
+
+        assert_eq!(queue.len(), MAX_VANISHED_QUEUE);
+        assert_eq!(queue.front(), Some(&paths[10]));
+        assert_eq!(queue.back(), paths.last());
     }
 }

@@ -200,6 +200,17 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-006 | WHEN the readiness-gate mechanism is implemented THE SYSTEM SHALL apply it generically across LSP servers (not hard-coded to rust-analyzer only), using server-agnostic LSP signals where available and degrading gracefully per FR-004 for servers without them | must |
 | FR-007 | WHEN the routed LSP server is already fully indexed at the time of a request THE SYSTEM SHALL answer without incurring the bounded-wait timeout (no added latency in the already-ready case) | must |
 | FR-008 | WHEN `get_document_symbols` or `workspace_symbol_search` is invoked THE SYSTEM SHALL apply whichever readiness treatment is decided at plan time — `[NEEDS CLARIFICATION: should get_document_symbols remain ungated per the zeenix precedent (file-local analysis is valid mid-index), and should workspace_symbol_search be gated like the whole-workspace tools since it is workspace-wide by nature?]` | should |
+| FR-009 | FOR `rename_symbol`, `get_references` and the hierarchy walks (incoming and outgoing calls, supertypes, subtypes), unless the server's indexing policy is disabled or it reports `experimental/serverStatus`, THE SYSTEM SHALL watch work-done progress on the connection that carries the request: a first answer is returned at once only when no work was open when the request was sent, none began since the document was synced to the server, and none is open when the answer is read. Otherwise it SHALL wait until no token is open and send the request once more (at most two sends) (#972) | must |
+| FR-010 | THE gate wait and the wait of FR-009 SHALL share one deadline per call, call start plus the indexing-ready timeout. WHEN it passes during the FR-009 wait, `rename_symbol` SHALL fail with the retryable still-indexing error, and references and hierarchy walks SHALL return the first answer; WHEN it passes in the gate wait, every one of these calls SHALL fail with the still-indexing error (FR-002). `rename_symbol` SHALL also fail so when work is open as the second request is sent or answered. WHEN the second request answers `null` or an empty result and the first answer is non-empty, THE SYSTEM SHALL NOT replace the first answer with it: `rename_symbol` SHALL fail with the retryable still-indexing error, and references and hierarchy walks SHALL return the first answer. References and hierarchy walks return the first answer when the second request fails, and never gain a new error from this logic (#972) | must |
+| FR-011 | A work-done token SHALL count as open for at most 60 s from its `begin` frame (a `report` does not refresh it); a string token longer than 256 B is ignored and at most 64 open tokens are kept (#972) | must |
+
+> [!warning] Limitations of FR-009 to FR-011
+> - A server that sends no work-done progress is not covered; pyright's cold rename can still be partial (#1016).
+> - A load that runs longer than 60 s without a new `begin` stops counting as open (#1018).
+> - References and hierarchy results carry no signal that they may be incomplete (#1019).
+> - rust-analyzer is excluded (it reports `serverStatus`); empty references from it are tracked in #1017.
+> - A server that reports per-request progress can cost a second send (#1023).
+> - A server that holds a token open makes these calls wait up to the indexing-ready timeout; `indexing = "disabled"` for that server turns the wait off.
 
 ## 4. Non-Functional Requirements
 

@@ -148,6 +148,7 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-007 | WHEN no value is supplied for `--trust-project-config`/`MCPLS_TRUST_PROJECT_CONFIG` THE SYSTEM SHALL default to trust disabled, preserving current default behavior | must |
 | FR-008 | WHERE the fix changes argument parsing THE SYSTEM SHALL apply the identical accepted-value set and case-insensitivity to both `log_json` and `trust_project_config` (no divergence between the two flags) | must |
 | FR-009 | WHEN `--log-level` or `MCPLS_LOG` is empty, malformed, or contains a bare comma-separated word that is not a level THE SYSTEM SHALL reject startup at argument parsing with a message naming the offending word (full `target=level` directive syntax stays accepted) | must |
+| FR-010 | THE compact (non-JSON) log format SHALL use ANSI colour only when stderr is a terminal and `NO_COLOR` is unset or empty; the `--log-json` help names `NO_COLOR` (#999) | must |
 
 ## 4. Non-Functional Requirements
 

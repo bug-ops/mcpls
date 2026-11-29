@@ -5,6 +5,7 @@ use super::body::enforce_body_inactivity;
 use super::config::{ConnectionLimit, HeaderReadTimeout, HttpConfig, WriteStallTimeout};
 use super::connection_io::ConnectionIo;
 use super::lease::attach_listen_lease;
+use super::request_filter::{RequestFilter, filter_request};
 use super::session_manager::{CappedSessionManager, enforce_session_cap, supervise_idle_reaper};
 use super::shutdown::ShutdownSignal;
 
@@ -25,10 +26,12 @@ use super::shutdown::ShutdownSignal;
 /// must come from a session established via the `initialize` handshake).
 /// rmcp caches the last 16 GET-stream events per session
 /// (`SessionConfig::DEFAULT_CHANNEL_CAPACITY`) and replays them when a GET
-/// opens, including when a dead primary GET is replaced, so a client may see
-/// duplicates. A second GET opened while the first is still considered alive
-/// is a shadow stream that receives no notifications; once the first ends, a
-/// newly opened GET becomes the primary.
+/// opens, including when a GET is replaced, so a client may see duplicates.
+///
+/// A session holds one standalone stream, latest wins: a new GET, or a resume
+/// of the standalone channel, ends the previous stream (#1008). A client that
+/// opens several GETs, or reconnects each time its stream ends while another
+/// client shares the session, keeps displacing the other.
 ///
 /// # Stream liveness
 ///
@@ -98,9 +101,16 @@ use super::shutdown::ShutdownSignal;
 /// [`SubscriptionRegistry`](crate::mcp::SubscriptionRegistry)'s docs.
 ///
 /// Per-session isolation assumes the `Mcp-Session-Id` stays secret: whoever
-/// holds it can open that session's GET stream once its previous stream is
-/// gone. mcpls performs no authentication of its own, so keep the id out of
+/// holds it can take over that session's GET stream or close the session.
+/// mcpls performs no authentication of its own, so keep the id out of
 /// logs and place a non-loopback bind behind an authenticating reverse proxy.
+///
+/// # Request validation
+///
+/// A repeated `Host` or `Origin` field gets `400`, an absolute-form target
+/// whose authority is not an allowed host gets `403`, and a `DELETE` of an
+/// unknown session gets `404`; `rmcp` applies the `Host` and `Origin`
+/// allowlists themselves.
 ///
 /// # Resource limits
 ///
@@ -237,6 +247,10 @@ pub async fn serve_http(
     // via a cheap `Arc` bump. On rmcp's stateless path this factory runs once
     // per request, not per session; those instances never subscribe, so they
     // never register with the `SubscriptionRegistry`.
+    let filter = RequestFilter {
+        allowed_hosts: effective_allowed_hosts(local_addr, &cfg.allowed_hosts).into(),
+        sessions: Arc::clone(&session_manager),
+    };
     let service = StreamableHttpService::new(session_factory, session_manager, http_cfg);
 
     let app = axum::Router::new()
@@ -250,7 +264,8 @@ pub async fn serve_http(
         .layer(axum::middleware::from_fn_with_state(
             cfg.header_read_timeout,
             enforce_body_inactivity,
-        ));
+        ))
+        .layer(axum::middleware::from_fn_with_state(filter, filter_request));
 
     let reaper_cancel = cancel.child_token();
     // Stops the reaper on every return path below, not only on shutdown.

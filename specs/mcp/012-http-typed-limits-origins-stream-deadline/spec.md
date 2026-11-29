@@ -21,7 +21,7 @@ related:
 > **Type**: enhancement
 > **Priority**: P3
 > **Author**: Andrei G.
-> **Issues**: #584, #585, #587, #597, #600, #602
+> **Issues**: #584, #585, #587, #597, #600, #602, #1010
 > **Observed at**: `e3d9c66`
 
 ## 1. Overview
@@ -74,6 +74,9 @@ after a bounded time, without changing any default behavior for existing deploym
 | FR-015 | EVERY accepted connection SHALL fail a write that makes no progress for `WriteStallTimeout` (default 30 s, non-zero, `HttpConfig::write_stall_timeout`, no CLI flag) with `TimedOut`, covering `poll_write`, `poll_write_vectored` and `poll_shutdown`; a stall window opens when a write goes pending and closes only when a flush completes or the peer has taken at least `2048 B/s` times the window (clamped to 4 KiB to 1 MiB, integer arithmetic); a window that expires first fails the write, so a peer that drains a trickle per window is cut at the first deadline | must |
 | FR-016 | A CLEAN connection close SHALL send the FIN and then discard incoming bytes until EOF, a read error, 2 s without data, 1 MiB discarded or `min(header_read_timeout, 30 s)` in total, reading at most 16 buffers per poll, resetting the idle timer once per batch and sharing one timer with the stall deadline, so an early `403` or `413` reaches a peer that is still sending a body of up to 1 MiB (a longer body is reset after the cap); closes after a header timeout, a stall or an error do not linger, and no linger starts (or a running one ends) once the server is shutting down | must |
 | FR-017 | A REQUEST body SHALL arrive within `max(2 min, 4 x header_read_timeout)` in total, counted from when the body is first polled and never reset, in addition to the idle pause bound; the deadline is computed with saturating arithmetic so a huge `header_read_timeout` cannot overflow; an expired body is answered `408 Request Timeout` | must |
+| FR-018 | A request with more than one `Host` or `Origin` field SHALL be answered `400`, before `rmcp` sees it (#1010) | must |
+| FR-019 | WHEN the request target is in absolute form THE SYSTEM SHALL check its authority against the same host allowlist and answer `403` for a disallowed one; the `Host` field is still checked as before (#1010) | must |
+| FR-020 | A `DELETE` naming an unknown session SHALL be answered `404`; only a response `rmcp` would have reported as success is replaced, so its own rejections keep their status. A malformed JSON body is answered `400` by `rmcp` (#1010). Reporting the gaps upstream is tracked in #1025 | must |
 
 ## 4. Non-Functional Requirements
 
@@ -91,6 +94,10 @@ after a bounded time, without changing any default behavior for existing deploym
 | `Origin: https://app.example.com` against a stored `https://app.example.com:443` | Accepted |
 | `Origin: http://app.example.com` against a stored `https` entry | `403` |
 | Request with an unlisted `Host` and an allowed `Origin` | `403` from the `Host` check |
+| Repeated `Host` or `Origin` field | `400` |
+| Absolute-form target naming a disallowed authority | `403` |
+| `DELETE` of an unknown session | `404` |
+| Second standalone GET on one session | The first stream ends ([[mcp/006-http-stream-liveness/spec\|mcp/006]] FR-007, #1008) |
 | `Host: pinned.example` against a stored `pinned.example:8443` | `403` (a pinned port must match and be present) |
 | `Host: mcp.example.com` (default port omitted) against a stored `mcp.example.com` | Accepted; a pin to `:80` or `:443` is rejected at parse time ([[mcp/013-http-allowed-host-default-port-rejection/spec\|mcp/013]]) |
 | `--http-allowed-host example.com.` or `bücher.example` | Rejected (trailing dot; use punycode) |
@@ -117,4 +124,4 @@ after a bounded time, without changing any default behavior for existing deploym
 - [[MOC-specs]] -- all specifications
 - [[mcp/006-http-stream-liveness/spec|mcp/006]] -- GET stream probing
 - [[mcp/010-http-session-keepalive-with-live-stream/spec|mcp/010]] -- session expiry rules (FR-008)
-- Code: `crates/mcpls-core/src/transport.rs`, `crates/mcpls-cli/src/args.rs`
+- Code: `crates/mcpls-core/src/transport/request_filter.rs`, `crates/mcpls-core/src/transport.rs`, `crates/mcpls-cli/src/args.rs`

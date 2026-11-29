@@ -7,9 +7,9 @@
 //! at full length. [`answer`] fixes both.
 //!
 //! Only the methods mcpls advertises and implements count as served. The SDK
-//! also answers `completion/complete` and `prompts/list` with empty results,
-//! but mcpls advertises neither capability, so a malformed request for them
-//! stays "method not found".
+//! rejects `completion/complete` and `prompts/list` as "method not found",
+//! since mcpls advertises neither capability, and a malformed request for them
+//! gets the same answer.
 
 use std::borrow::Cow;
 

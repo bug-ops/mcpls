@@ -103,6 +103,13 @@ pub async fn stop_disk_sweep(handle: DiskSweepHandle) {
     }
 }
 
+/// The diagnostics resource of the tracked file at `path`.
+fn resource_of(path: &Path) -> Option<DiagnosticsResourceUri> {
+    path_to_uri(path)
+        .ok()
+        .and_then(|uri| DiagnosticsResourceUri::for_canonical_file(&uri))
+}
+
 struct DiskSweep {
     translator: Arc<Translator>,
     subscriptions: SubscriptionRegistry,
@@ -142,6 +149,7 @@ impl DiskSweep {
     async fn tick(&mut self) {
         self.reap_finished();
         self.context.memo().begin_tick();
+        self.drop_vanished().await;
         if !self.subscriptions.any_subscription().await {
             self.context.memo().retain(|_| false);
             return;
@@ -184,6 +192,23 @@ impl DiskSweep {
                 .spawn(async move { context.run_job(visits).await })
                 .id();
             self.running.insert(id, server);
+        }
+    }
+
+    /// Closes tracked files that left the disk and tells their subscribers,
+    /// also for files a tool call dropped since the last tick.
+    async fn drop_vanished(&self) {
+        self.translator.prune_vanished_documents().await;
+        let gone: Vec<DiagnosticsResourceUri> = self
+            .translator
+            .take_vanished()
+            .iter()
+            .filter_map(|path| resource_of(path))
+            .collect();
+        if !gone.is_empty() {
+            self.subscriptions
+                .publish_matching(|resource| gone.contains(resource))
+                .await;
         }
     }
 
@@ -231,9 +256,7 @@ impl DiskSweep {
         let resources = tracked
             .into_iter()
             .filter_map(|path| {
-                let resource = path_to_uri(&path)
-                    .ok()
-                    .and_then(|uri| DiagnosticsResourceUri::for_canonical_file(&uri))?;
+                let resource = resource_of(&path)?;
                 Some((path, resource))
             })
             .collect();
@@ -561,6 +584,52 @@ mod tests {
         })
         .await
         .expect("the pull request never arrived");
+    }
+
+    #[tokio::test]
+    async fn test_a_deleted_subscribed_file_is_announced_once() {
+        let mut h = Harness::new(usize::MAX).await;
+        let (_session, mut rx) = h.subscribe().await;
+        fs::remove_file(&h.path).unwrap();
+
+        h.tick().await;
+        h.tick().await;
+
+        assert_eq!(next_update(&mut rx).await, h.resource.to_string());
+        assert_quiet(&mut rx).await;
+        assert_eq!(h.translator.open_document_paths(), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn test_a_file_dropped_by_a_tool_call_is_announced_by_the_next_tick() {
+        let mut h = Harness::new(usize::MAX).await;
+        let (_session, mut rx) = h.subscribe().await;
+        fs::remove_file(&h.path).unwrap();
+        h.translator.prune_vanished_documents().await;
+        assert_quiet(&mut rx).await;
+
+        h.tick().await;
+        h.tick().await;
+
+        assert_eq!(next_update(&mut rx).await, h.resource.to_string());
+        assert_quiet(&mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn test_an_unsubscribed_vanished_file_is_not_announced() {
+        let mut h = Harness::new(usize::MAX).await;
+        let (_session, mut rx) = h.subscribe().await;
+        let other = h.path.with_file_name("other.rs");
+        fs::write(&other, "fn other() {}").unwrap();
+        h.translator
+            .handle_diagnostics(client_path(&other), ResultContext::None, &h.cache)
+            .await
+            .unwrap();
+        fs::remove_file(&other).unwrap();
+
+        h.tick().await;
+
+        assert_quiet(&mut rx).await;
     }
 
     #[tokio::test]

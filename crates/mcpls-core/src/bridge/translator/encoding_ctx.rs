@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use super::dto::{Position, Position2D, PositionDegradation, PositionRange, Range};
 use crate::bridge::encoding::{
-    ColumnFidelity, PositionEncoding, lsp_to_mcp_position, mcp_to_lsp_position,
+    ColumnFidelity, LineIndex, PositionEncoding, lsp_to_mcp_position, mcp_to_lsp_position,
 };
 use crate::bridge::state::{ResourceLimits, uri_to_path};
 use crate::bridge::{DocumentTracker, LspLine, WorkspaceRoots};
@@ -31,6 +31,18 @@ use crate::util::lock_std;
 /// The budget covers disk I/O only. A tracked document's lookups never touch
 /// it: they are bounded by `DocumentText`'s line checkpoints (#488).
 const LINE_READ_BUDGET_FILE_MULTIPLE: u64 = 4;
+
+/// Most tracked line text one response memoizes (32 MiB). A line read from disk
+/// is always memoized: the disk-read budget already bounds those, and a line
+/// must not be read twice.
+const LINE_MEMO_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most bytes of tracked lines one response indexes outside the memo (64 MiB);
+/// past it their columns pass through unconverted.
+const LINE_INDEX_BUILD_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// An indexed line, shared by every conversion on it.
+type CachedLine = Arc<LineIndex<String>>;
 
 /// Absolute ceiling of the per-response disk-read budget (256 MiB),
 /// whatever `max_file_size` is configured to.
@@ -69,10 +81,17 @@ const fn line_read_budget(limits: ResourceLimits) -> u64 {
 /// and charged against (see [`line_read_budget`]).
 #[derive(Debug)]
 pub(super) struct LineCacheState {
-    /// Memoized line text keyed by `(path, 0-based line)`, `None` meaning
+    /// Memoized lines keyed by `(path, 0-based line)`, `None` meaning
     /// "resolved to no such line". Populated for both the tracker-hit and
     /// disk-read paths (see [`read_line_text`]).
-    pub(super) entries: HashMap<(PathBuf, u32), Option<String>>,
+    pub(super) entries: HashMap<(PathBuf, u32), Option<CachedLine>>,
+    /// Remaining bytes of tracked line text `entries` may still hold.
+    memo_remaining: usize,
+    /// The last tracked line that did not fit the memo, so positions clustered
+    /// on it index it once.
+    overflow: Option<((PathBuf, u32), CachedLine)>,
+    /// Remaining bytes of tracked lines that may be indexed outside the memo.
+    build_remaining: usize,
     /// Remaining disk-read byte allowance for this response; see
     /// [`line_read_budget`].
     bytes_remaining: u64,
@@ -103,10 +122,50 @@ impl LineCacheState {
     fn new(budget: u64) -> Self {
         Self {
             entries: HashMap::new(),
+            memo_remaining: LINE_MEMO_BUDGET_BYTES,
+            overflow: None,
+            build_remaining: LINE_INDEX_BUILD_BUDGET_BYTES,
             bytes_remaining: budget,
             budget_exhausted_logged: false,
             positions_degraded: None,
         }
+    }
+}
+
+impl LineCacheState {
+    /// The memoized outcome for `key`, if there is one.
+    #[expect(
+        clippy::option_option,
+        reason = "the outer level is a miss, the inner one a line known to be unavailable"
+    )]
+    fn cached(&self, key: &(PathBuf, u32)) -> Option<Option<CachedLine>> {
+        if let Some(cached) = self.entries.get(key) {
+            return Some(cached.clone());
+        }
+        self.overflow
+            .as_ref()
+            .filter(|(held, _)| held == key)
+            .map(|(_, line)| Some(Arc::clone(line)))
+    }
+
+    /// Indexes the tracked line `text`, within the memo or else the build
+    /// budget. A line neither can take is memoized as unavailable, so it is
+    /// not copied out of the tracker again.
+    fn index_tracked(&mut self, key: (PathBuf, u32), text: String) -> Option<CachedLine> {
+        if let Some(remaining) = self.memo_remaining.checked_sub(text.len()) {
+            self.memo_remaining = remaining;
+            let line = Arc::new(LineIndex::new(text));
+            self.entries.insert(key, Some(Arc::clone(&line)));
+            return Some(line);
+        }
+        if let Some(remaining) = self.build_remaining.checked_sub(text.len()) {
+            self.build_remaining = remaining;
+            let line = Arc::new(LineIndex::new(text));
+            self.overflow = Some((key, Arc::clone(&line)));
+            return Some(line);
+        }
+        self.entries.insert(key, None);
+        None
     }
 }
 
@@ -154,7 +213,7 @@ pub(super) struct EncodingCtx {
     pub(super) line_cache: LineCache,
 }
 
-/// Text of the 0-based `line`'th line of the file at `uri`, or `None` if it
+/// The indexed text of the 0-based `line`'th line of the file at `uri`, or `None` if it
 /// cannot be resolved to a path, read, has no such line, or the response's
 /// disk-read budget ([`line_read_budget`]) is exhausted.
 ///
@@ -176,22 +235,28 @@ pub(super) struct EncodingCtx {
 /// requested line rather than the whole file (see #474) -- gated by the
 /// per-response byte budget so that no single response can rack up
 /// unbounded disk I/O by naming enough distinct lines.
-async fn read_line_text(uri: &lsp_types::Uri, line: LspLine, ctx: &EncodingCtx) -> Option<String> {
+async fn read_line_text(
+    uri: &lsp_types::Uri,
+    line: LspLine,
+    ctx: &EncodingCtx,
+) -> Option<CachedLine> {
     let path = uri_to_path(uri)?;
     let key = (path.clone(), line.get());
 
-    if let Some(cached) = lock_std(&ctx.line_cache).entries.get(&key) {
-        return cached.clone();
+    let memoized = lock_std(&ctx.line_cache).cached(&key);
+    if let Some(cached) = memoized {
+        return cached;
     }
 
-    let text = if let Some(text) = ctx.tracker.line_text(&path, line) {
-        Some(text)
-    } else {
-        disk_read_line_budgeted(&path, line.get(), ctx).await
-    };
-
-    lock_std(&ctx.line_cache).entries.insert(key, text.clone());
-    text
+    if let Some(text) = ctx.tracker.line_text(&path, line) {
+        return lock_std(&ctx.line_cache).index_tracked(key, text);
+    }
+    let text = disk_read_line_budgeted(&path, line.get(), ctx).await;
+    let indexed = text.map(|text| Arc::new(LineIndex::new(text)));
+    lock_std(&ctx.line_cache)
+        .entries
+        .insert(key, indexed.clone());
+    indexed
 }
 
 /// [`read_line_text`]'s disk-read fallback, charging the bytes
@@ -418,6 +483,114 @@ mod tests {
     use crate::bridge::path_to_uri;
     use crate::bridge::state::ResourceLimits;
     use crate::bridge::translator::testing::*;
+
+    async fn line_string(uri: &lsp_types::Uri, ctx: &EncodingCtx) -> Option<String> {
+        read_line_text(uri, LspLine::new(0), ctx)
+            .await
+            .map(|line| line.text().to_owned())
+    }
+
+    const LONG_LINE_BYTES: usize = 9_500_000;
+
+    /// `count` tracked documents, each one long ASCII line.
+    fn tracked_long_lines(ctx: &EncodingCtx, count: usize) -> Vec<lsp_types::Uri> {
+        (0..count)
+            .map(|n| {
+                let path = tracked_path(&format!("long{n}.rs"));
+                ctx.tracker
+                    .open(path.clone(), "a".repeat(LONG_LINE_BYTES))
+                    .unwrap();
+                path_to_uri(&path).unwrap()
+            })
+            .collect()
+    }
+
+    async fn convert(ctx: &EncodingCtx, uri: &lsp_types::Uri, character: u32) -> u32 {
+        let position = lsp_types::Position { line: 0, character };
+        ctx.to_mcp(uri, position).await.character().get()
+    }
+
+    fn indexed_outside_the_memo(ctx: &EncodingCtx) -> usize {
+        LINE_INDEX_BUILD_BUDGET_BYTES - lock_std(&ctx.line_cache).build_remaining
+    }
+
+    #[tokio::test]
+    async fn test_positions_on_an_overflow_line_index_it_once() {
+        let ctx = test_ctx_with(PositionEncoding::Utf8);
+        let uris = tracked_long_lines(&ctx, 4);
+        for uri in &uris[..3] {
+            assert_eq!(convert(&ctx, uri, 10).await, 11);
+        }
+
+        for step in 0..20_000 {
+            assert_eq!(
+                convert(&ctx, &uris[3], 4_000_000 + step).await,
+                4_000_001 + step
+            );
+        }
+
+        assert_eq!(indexed_outside_the_memo(&ctx), LONG_LINE_BYTES);
+        assert_eq!(ctx.positions_degraded(), None);
+    }
+
+    #[tokio::test]
+    async fn test_grouped_positions_on_four_tracked_long_lines_stay_exact() {
+        let ctx = test_ctx_with(PositionEncoding::Utf8);
+        let uris = tracked_long_lines(&ctx, 4);
+
+        for uri in &uris {
+            for step in 0..500 {
+                assert_eq!(convert(&ctx, uri, 1_000 + step).await, 1_001 + step);
+            }
+        }
+
+        assert!(indexed_outside_the_memo(&ctx) <= LONG_LINE_BYTES);
+        assert_eq!(ctx.positions_degraded(), None);
+    }
+
+    #[tokio::test]
+    async fn test_alternating_overflow_lines_stop_at_the_build_budget() {
+        let ctx = test_ctx_with(PositionEncoding::Utf8);
+        let uris = tracked_long_lines(&ctx, 2);
+        lock_std(&ctx.line_cache).memo_remaining = 0;
+
+        for step in 0..40 {
+            convert(&ctx, &uris[step % 2], 10).await;
+        }
+
+        assert!(indexed_outside_the_memo(&ctx) > 0);
+        assert!(indexed_outside_the_memo(&ctx) <= LINE_INDEX_BUILD_BUDGET_BYTES);
+        assert_eq!(
+            ctx.positions_degraded(),
+            Some(PositionDegradation::Response)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_untracked_long_lines_are_read_once_each() {
+        let dir = TempDir::new().unwrap();
+        let line = "a".repeat(LONG_LINE_BYTES);
+        let uris: Vec<_> = (0..4)
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.rs"));
+                fs::write(&path, &line).unwrap();
+                path_to_uri(&path).unwrap()
+            })
+            .collect();
+        let ctx = test_ctx_with(PositionEncoding::Utf8);
+
+        for round in 0..10 {
+            for uri in &uris {
+                assert_eq!(convert(&ctx, uri, 100 + round).await, 101 + round);
+            }
+        }
+
+        assert_eq!(ctx.positions_degraded(), None);
+        assert_eq!(
+            lock_std(&ctx.line_cache).build_remaining,
+            LINE_INDEX_BUILD_BUDGET_BYTES
+        );
+    }
     use crate::config::{DocumentLimit, SizeLimit};
 
     #[test]
@@ -562,7 +735,7 @@ mod tests {
             WorkspaceRoots::default(),
         );
         assert!(
-            read_line_text(&uri, LspLine::new(0), &ctx).await.is_none(),
+            line_string(&uri, &ctx).await.is_none(),
             "must refuse to return content from a file over max_file_size"
         );
     }
@@ -657,14 +830,11 @@ mod tests {
         let uri = path_to_uri(&path).unwrap();
 
         let ctx = test_ctx_with(PositionEncoding::Utf8);
-        assert_eq!(
-            read_line_text(&uri, LspLine::new(0), &ctx).await.as_deref(),
-            Some("hello")
-        );
+        assert_eq!(line_string(&uri, &ctx).await.as_deref(), Some("hello"));
 
         fs::write(&path, "héllo").unwrap();
         assert_eq!(
-            read_line_text(&uri, LspLine::new(0), &ctx).await.as_deref(),
+            line_string(&uri, &ctx).await.as_deref(),
             Some("hello"),
             "must reuse the first lookup's cached result instead of re-reading disk"
         );
@@ -691,16 +861,11 @@ mod tests {
         // complete, but nothing left after.
         lock_std(&ctx.line_cache).bytes_remaining = 6;
 
-        assert_eq!(
-            read_line_text(&uri_a, LspLine::new(0), &ctx)
-                .await
-                .as_deref(),
-            Some("hello")
-        );
+        assert_eq!(line_string(&uri_a, &ctx).await.as_deref(), Some("hello"));
         assert_eq!(lock_std(&ctx.line_cache).bytes_remaining, 0);
 
         // A second, distinct (path, line) lookup must now be refused.
-        assert_eq!(read_line_text(&uri_b, LspLine::new(0), &ctx).await, None);
+        assert_eq!(line_string(&uri_b, &ctx).await, None);
     }
 
     /// Regression for the S1 budget-bypass fix: a read whose remaining
@@ -720,7 +885,7 @@ mod tests {
         lock_std(&ctx.line_cache).bytes_remaining = 10;
 
         assert_eq!(
-            read_line_text(&uri, LspLine::new(0), &ctx).await,
+            line_string(&uri, &ctx).await,
             None,
             "a line far longer than the remaining budget must not be returned"
         );
@@ -926,7 +1091,7 @@ mod tests {
         let uri = path_to_uri(&path).unwrap();
 
         let ctx = test_ctx_with(PositionEncoding::Utf8);
-        assert_eq!(read_line_text(&uri, LspLine::new(0), &ctx).await, None);
+        assert_eq!(line_string(&uri, &ctx).await, None);
         assert_eq!(
             lock_std(&ctx.line_cache).bytes_remaining,
             line_read_budget(ResourceLimits::default()) - content.len() as u64,
@@ -949,7 +1114,7 @@ mod tests {
         let uri = path_to_uri(&path).unwrap();
 
         let ctx = test_ctx_with(PositionEncoding::Utf8);
-        assert_eq!(read_line_text(&uri, LspLine::new(0), &ctx).await, None);
+        assert_eq!(line_string(&uri, &ctx).await, None);
         assert_eq!(
             lock_std(&ctx.line_cache).bytes_remaining,
             line_read_budget(ResourceLimits::default())

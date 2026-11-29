@@ -20,14 +20,24 @@
           "type": "string"
         },
         "insert_spaces": {
-          "default": true,
-          "description": "Whether to use spaces instead of tabs (default: true).",
-          "type": "boolean"
+          "default": null,
+          "description": "Spaces instead of tabs (default: inferred from the file).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "tab_size": {
-          "$ref": "#/$defs/TabSize",
-          "default": 4,
-          "description": "Tab size for formatting (1 to 32, default: 4)."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TabSize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tab size (1 to 32, default: inferred from the file)."
         }
       },
       "required": [
@@ -174,9 +184,12 @@
           "type": "string"
         },
         "insert_spaces": {
-          "default": true,
-          "description": "Whether to use spaces instead of tabs (default: true).",
-          "type": "boolean"
+          "default": null,
+          "description": "Spaces instead of tabs (default: inferred from the file).",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "start_character": {
           "description": "Start character (1-based).",
@@ -191,9 +204,16 @@
           "type": "integer"
         },
         "tab_size": {
-          "$ref": "#/$defs/TabSize",
-          "default": 4,
-          "description": "Tab size for formatting (1 to 32, default: 4)."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TabSize"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Tab size (1 to 32, default: inferred from the file)."
         }
       },
       "required": [
@@ -729,12 +749,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "shadowed_by_changes": {
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "unsupported_file_operation": {
+            "shadowed": {
               "format": "uint",
               "minimum": 0,
               "type": "integer"
@@ -746,6 +761,103 @@
             }
           },
           "type": "object"
+        },
+        "FileOperation": {
+          "description": "A create, rename or delete of a file or directory that an edit asks for.",
+          "oneOf": [
+            {
+              "description": "Create a file.",
+              "properties": {
+                "ignore_if_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "create",
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "uri": {
+                  "description": "The file to create.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "uri"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignore_if_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "rename",
+                  "type": "string"
+                },
+                "new_uri": {
+                  "description": "Its new location.",
+                  "type": "string"
+                },
+                "old_uri": {
+                  "description": "The existing file.",
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "old_uri",
+                "new_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignore_if_not_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "delete",
+                  "type": "string"
+                },
+                "recursive": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "uri"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Position2D": {
           "description": "Position in a document (1-based for MCP).",
@@ -817,13 +929,25 @@
           ],
           "type": "object"
         },
+        "WorkspaceChange": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentChanges"
+            },
+            {
+              "$ref": "#/$defs/FileOperation",
+              "description": "A file operation."
+            }
+          ],
+          "description": "One step of a workspace edit; steps are applied in the order listed."
+        },
         "WorkspaceEditDescription": {
           "description": "Description of a workspace edit.",
           "properties": {
             "changes": {
-              "description": "Changes to apply to documents.",
+              "description": "Changes to apply, in order.",
               "items": {
-                "$ref": "#/$defs/DocumentChanges"
+                "$ref": "#/$defs/WorkspaceChange"
               },
               "type": "array"
             },
@@ -990,7 +1114,7 @@
           "description": "Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise."
         },
         "truncated": {
-          "description": "Whether mcpls dropped items to stay within its completion cap.",
+          "description": "Whether items or their documentation were capped.",
           "type": "boolean"
         }
       },
@@ -4035,14 +4159,14 @@
   {
     "name": "get_server_logs",
     "title": "Server Logs",
-    "description": "Recent server log messages. Filter by level (error, warning, info, log, debug) for debugging.",
+    "description": "Recent server log messages, each naming its `server`. Filter by level (error, warning, info, log, debug) or server id for debugging.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "limit": {
           "default": 50,
-          "description": "Maximum number of log entries to return (default: 50).",
+          "description": "Return at most this many entries, the newest (default: 50).",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -4084,6 +4208,14 @@
             }
           ],
           "description": "Minimum log level to include: error, warning, info, log, debug."
+        },
+        "server": {
+          "description": "Only entries of this server id.",
+          "maxLength": 256,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -4127,6 +4259,10 @@
               "description": "Log message.",
               "type": "string"
             },
+            "server": {
+              "$ref": "#/$defs/ServerId",
+              "description": "Id of the server that sent the entry."
+            },
             "timestamp": {
               "description": "Timestamp when the log was received.",
               "format": "date-time",
@@ -4134,11 +4270,16 @@
             }
           },
           "required": [
+            "server",
             "level",
             "message",
             "timestamp"
           ],
           "type": "object"
+        },
+        "ServerId": {
+          "description": "Unique identity of a configured LSP server within a workspace.",
+          "type": "string"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4166,23 +4307,35 @@
   {
     "name": "get_server_messages",
     "title": "Server Messages",
-    "description": "Recent server messages (showMessage notifications). User-facing prompts and status updates.",
+    "description": "Recent server messages (showMessage notifications), each naming its `server`. User-facing prompts and status updates.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
         "limit": {
           "default": 20,
-          "description": "Maximum number of messages to return (default: 20).",
+          "description": "Return at most this many messages, the newest (default: 20).",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "server": {
+          "description": "Only messages of this server id.",
+          "maxLength": 256,
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
     },
     "outputSchema": {
       "$defs": {
+        "ServerId": {
+          "description": "Unique identity of a configured LSP server within a workspace.",
+          "type": "string"
+        },
         "ServerMessage": {
           "description": "A message from the LSP server.",
           "properties": {
@@ -4220,6 +4373,10 @@
                 }
               ]
             },
+            "server": {
+              "$ref": "#/$defs/ServerId",
+              "description": "Id of the server that sent the message."
+            },
             "timestamp": {
               "description": "Timestamp when the message was received.",
               "format": "date-time",
@@ -4227,6 +4384,7 @@
             }
           },
           "required": [
+            "server",
             "message_type",
             "message",
             "timestamp"
@@ -4393,6 +4551,10 @@
             "$ref": "#/$defs/SignatureInfo"
           },
           "type": "array"
+        },
+        "truncated": {
+          "description": "Whether documentation was cut or omitted to bound the result; omitted when `false`.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4921,6 +5083,21 @@
           ],
           "type": "string"
         },
+        "NotStartedReason": {
+          "description": "Why a configured server of a route is not running.",
+          "oneOf": [
+            {
+              "const": "failed_to_start",
+              "description": "Spawning or initializing it failed.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "Untrusted-workspace mode refused to start it.",
+              "type": "string"
+            }
+          ]
+        },
         "RouteShape": {
           "description": "One route of a tool: the languages that share this support status.",
           "oneOf": [
@@ -5015,6 +5192,34 @@
               "required": [
                 "status",
                 "server"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The server never started, so calls fail.",
+              "properties": {
+                "message": {
+                  "description": "The call's error, or a pointer to it.",
+                  "type": "string"
+                },
+                "reason": {
+                  "$ref": "#/$defs/NotStartedReason",
+                  "description": "Why it is not running."
+                },
+                "server": {
+                  "$ref": "#/$defs/ServerId",
+                  "description": "The server."
+                },
+                "status": {
+                  "const": "not_started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "status",
+                "server",
+                "reason",
+                "message"
               ],
               "type": "object"
             },
@@ -7278,7 +7483,7 @@
   {
     "name": "rename_symbol",
     "title": "Rename Symbol",
-    "description": "Rename symbol across workspace. Returns text edits for all files where symbol is used. A non-empty `dropped` field means some edits were withheld (e.g. out-of-workspace files, or `exceeds_item_cap` when a file's edits exceed the fixed maximum) -- the rename is then incomplete even though `changes` is non-empty. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. An ambiguous name never produces an edit. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
+    "description": "Rename symbol across workspace. Returns text edits and file operations (create, rename, delete); apply `changes` in order. A non-empty `dropped` field means some were withheld (e.g. out-of-workspace files, or `exceeds_item_cap`): the rename is incomplete, and remaining edits may depend on a withheld file operation, so do not apply blindly. Aim it with `line` + `character`, or with `symbol_name` (optionally narrowed by `symbol_kind` and `container`) for a symbol defined in the file: the result then carries `resolved_symbol` with the position that was queried. A name matching several symbols, none, or an unverifiable position fails with the candidates or the reason instead of guessing. An ambiguous name never produces an edit. `positions_degraded` (non-UTF-16 servers only): `\"request\"` means the queried position was sent unconverted, so the result may describe a different symbol and should not be trusted; `\"response\"` means only returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory).",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -7421,12 +7626,7 @@
               "minimum": 0,
               "type": "integer"
             },
-            "shadowed_by_changes": {
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "unsupported_file_operation": {
+            "shadowed": {
               "format": "uint",
               "minimum": 0,
               "type": "integer"
@@ -7438,6 +7638,103 @@
             }
           },
           "type": "object"
+        },
+        "FileOperation": {
+          "description": "A create, rename or delete of a file or directory that an edit asks for.",
+          "oneOf": [
+            {
+              "description": "Create a file.",
+              "properties": {
+                "ignore_if_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "create",
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "uri": {
+                  "description": "The file to create.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "uri"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignore_if_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "rename",
+                  "type": "string"
+                },
+                "new_uri": {
+                  "description": "Its new location.",
+                  "type": "string"
+                },
+                "old_uri": {
+                  "description": "The existing file.",
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "old_uri",
+                "new_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignore_if_not_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "delete",
+                  "type": "string"
+                },
+                "recursive": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "uri"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Position2D": {
           "description": "Position in a document (1-based for MCP).",
@@ -7553,14 +7850,26 @@
             "new_text"
           ],
           "type": "object"
+        },
+        "WorkspaceChange": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentChanges"
+            },
+            {
+              "$ref": "#/$defs/FileOperation",
+              "description": "A file operation."
+            }
+          ],
+          "description": "One step of a workspace edit; steps are applied in the order listed."
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "changes": {
-          "description": "Changes to apply across documents.",
+          "description": "Changes to apply, in order.",
           "items": {
-            "$ref": "#/$defs/DocumentChanges"
+            "$ref": "#/$defs/WorkspaceChange"
           },
           "type": "array"
         },
@@ -8183,6 +8492,12 @@
         "index_coverage": {
           "$ref": "#/$defs/IndexCoverage",
           "description": "Set only when the server itself answered with no symbols: what its answer covers."
+        },
+        "kind_filtered_out": {
+          "description": "Number of matching symbols the kind filter removed; omitted when zero.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         },
         "positions_degraded": {
           "anyOf": [

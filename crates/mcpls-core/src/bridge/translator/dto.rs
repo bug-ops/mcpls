@@ -724,14 +724,106 @@ pub struct DocumentChanges {
     pub edits: Vec<TextEdit>,
 }
 
+/// A create, rename or delete of a file or directory that an edit asks for.
+///
+/// mcpls only reports it; applying it is the caller's job. Every URI it names
+/// lies inside the workspace, outside `.git`, and is neither a workspace root
+/// nor an ancestor of one.
+///
+/// # Examples
+///
+/// ```
+/// use std::assert_matches;
+///
+/// use mcpls_core::bridge::FileOperation;
+///
+/// let operation: FileOperation = serde_json::from_str(
+///     r#"{"kind":"rename","old_uri":"file:///ws/a.rs","new_uri":"file:///ws/b.rs"}"#,
+/// )?;
+/// assert_matches!(operation, FileOperation::Rename { overwrite: None, .. });
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileOperation {
+    /// Create a file.
+    Create {
+        /// The file to create.
+        #[schemars(with = "String")]
+        uri: lsp_types::Uri,
+        /// Overwrite an existing file; wins over `ignore_if_exists`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overwrite: Option<bool>,
+        /// Do nothing if the file exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_if_exists: Option<bool>,
+    },
+    /// Rename or move a file or directory.
+    Rename {
+        /// The existing file.
+        #[schemars(with = "String")]
+        old_uri: lsp_types::Uri,
+        /// Its new location.
+        #[schemars(with = "String")]
+        new_uri: lsp_types::Uri,
+        /// Overwrite an existing target; wins over `ignore_if_exists`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overwrite: Option<bool>,
+        /// Do nothing if the target exists.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_if_exists: Option<bool>,
+    },
+    /// Delete a file or directory.
+    Delete {
+        /// The file or directory to delete.
+        #[schemars(with = "String")]
+        uri: lsp_types::Uri,
+        /// Delete a directory's content too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recursive: Option<bool>,
+        /// Do nothing if it does not exist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_if_not_exists: Option<bool>,
+    },
+}
+
+/// One step of a workspace edit; steps are applied in the order listed.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::bridge::WorkspaceChange;
+///
+/// let changes: Vec<WorkspaceChange> = serde_json::from_str(
+///     r#"[{"uri":"file:///ws/a.rs","edits":[]},{"kind":"delete","uri":"file:///ws/b.rs"}]"#,
+/// )?;
+/// let kinds: Vec<&str> = changes
+///     .iter()
+///     .map(|change| match change {
+///         WorkspaceChange::Edit(_) => "edit",
+///         WorkspaceChange::File(_) => "file",
+///     })
+///     .collect();
+/// assert_eq!(kinds, ["edit", "file"]);
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum WorkspaceChange {
+    /// Text edits to one document.
+    Edit(DocumentChanges),
+    /// A file operation.
+    File(FileOperation),
+}
+
 /// Result of a rename request.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RenameResult {
-    /// Changes to apply across documents.
-    pub changes: Vec<DocumentChanges>,
-    /// Entries withheld from `changes` -- see [`DroppedEdits`]. A non-empty
-    /// value means the rename is incomplete even if `changes` is non-empty,
-    /// and callers must not treat this result as the full rename otherwise.
+    /// Changes to apply, in order.
+    pub changes: Vec<WorkspaceChange>,
+    /// Entries withheld from `changes` -- see [`DroppedEdits`]. Non-empty means the rename is
+    /// incomplete and must not be applied blindly: text edits may depend on a dropped file
+    /// operation.
     #[serde(default, skip_serializing_if = "DroppedEdits::is_empty")]
     pub dropped: DroppedEdits,
     /// Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise.
@@ -754,17 +846,15 @@ pub struct RenameResult {
 pub struct DroppedEdits {
     /// Entries refused as outside the workspace: a URI outside every
     /// configured root, or one that could not be resolved to a path inside a
-    /// root (symlink loop, permission denied, transient filesystem error).
+    /// root (symlink loop, permission denied, transient filesystem error), or
+    /// a text edit or file operation touching a protected path (a workspace
+    /// root, an ancestor of one, or `.git`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub out_of_workspace: usize,
     /// Entries whose URI path carries a name the filesystem rejects (for
     /// example a component over the name-length limit, or a NUL byte).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub invalid_path: usize,
-    /// `CreateFile`/`RenameFile`/`DeleteFile` document changes, which mcpls
-    /// does not translate into MCP DTOs.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub unsupported_file_operation: usize,
     /// `SnippetTextEdit` entries, which mcpls does not translate since it
     /// advertises no `snippetEditSupport`.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -774,11 +864,10 @@ pub struct DroppedEdits {
     /// the budget was spent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub exceeds_item_cap: usize,
-    /// `documentChanges` text-document edits ignored because a non-empty
-    /// `changes` map took precedence and did not already name their URI
-    /// (#498).
+    /// Entries of the `changes` map ignored because `documentChanges` took
+    /// precedence and does not name their URI (#498).
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub shadowed_by_changes: usize,
+    pub shadowed: usize,
 }
 
 impl DroppedEdits {
@@ -815,11 +904,11 @@ pub struct Completion {
 pub struct CompletionsResult {
     /// List of completion items.
     pub items: Vec<Completion>,
-    /// Whether mcpls dropped items to stay within its completion cap.
+    /// Whether items or their documentation were capped.
     ///
     /// Items are ranked by how well they match the identifier typed before the cursor, so a
-    /// longer typed prefix narrows the list. A server's own `isIncomplete` is not reflected here.
-    /// Omitted (defaults to `false`) when serialized.
+    /// longer typed prefix narrows the list. Documentation is bounded per item and per call. A
+    /// server's own `isIncomplete` is not reflected here. Omitted (defaults to `false`) when serialized.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     /// Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise.
@@ -938,6 +1027,12 @@ pub struct WorkspaceSymbolResult {
     /// which of the two caused it. Omitted (defaults to `false`) when serialized.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// Number of matching symbols the kind filter removed; omitted when zero.
+    ///
+    /// A server may report a newer kind as an older one (Struct as Class), so search again
+    /// without the filter.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kind_filtered_out: usize,
     /// Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise.
     ///
     /// Tells whether the queried position or only the returned offsets are affected.
@@ -979,8 +1074,8 @@ pub struct CodeAction {
 /// Description of a workspace edit.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceEditDescription {
-    /// Changes to apply to documents.
-    pub changes: Vec<DocumentChanges>,
+    /// Changes to apply, in order.
+    pub changes: Vec<WorkspaceChange>,
     /// Entries withheld from `changes` -- see [`DroppedEdits`].
     #[serde(default, skip_serializing_if = "DroppedEdits::is_empty")]
     pub dropped: DroppedEdits,
@@ -1136,6 +1231,9 @@ pub struct SignatureHelpResult {
     /// Index of the active parameter within the active signature.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_parameter: Option<u32>,
+    /// Whether documentation was cut or omitted to bound the result; omitted when `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
     /// Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise.
     ///
     /// Tells whether the queried position or only the returned offsets are affected.
@@ -1738,6 +1836,31 @@ impl ServerText for DocumentChanges {
     }
 }
 
+impl ServerText for FileOperation {
+    fn redact_server_text(&mut self, redactions: &Redactions) {
+        match self {
+            Self::Create { uri, .. } | Self::Delete { uri, .. } => {
+                redactions.note_payload(uri.as_ref());
+            }
+            Self::Rename {
+                old_uri, new_uri, ..
+            } => {
+                redactions.note_payload(old_uri.as_ref());
+                redactions.note_payload(new_uri.as_ref());
+            }
+        }
+    }
+}
+
+impl ServerText for WorkspaceChange {
+    fn redact_server_text(&mut self, redactions: &Redactions) {
+        match self {
+            Self::Edit(changes) => changes.redact_server_text(redactions),
+            Self::File(operation) => operation.redact_server_text(redactions),
+        }
+    }
+}
+
 impl ServerText for RenameResult {
     fn redact_server_text(&mut self, redactions: &Redactions) {
         let Self {
@@ -1833,6 +1956,7 @@ impl ServerText for WorkspaceSymbolResult {
         let Self {
             symbols,
             truncated: _,
+            kind_filtered_out: _,
             positions_degraded: _,
             index_coverage: _,
             servers: _,
@@ -1990,6 +2114,7 @@ impl ServerText for SignatureHelpResult {
             signatures,
             active_signature: _,
             active_parameter: _,
+            truncated: _,
             positions_degraded: _,
         } = self;
         signatures.redact_server_text(redactions);
@@ -2286,13 +2411,13 @@ mod tests {
                 code: Some(format!("E-{SECRET}")),
             }],
             edit: Some(WorkspaceEditDescription {
-                changes: vec![DocumentChanges {
+                changes: vec![WorkspaceChange::Edit(DocumentChanges {
                     uri: format!("file:///{SECRET}.rs").into(),
                     edits: vec![TextEdit {
                         range: range(),
                         new_text: format!("let k = \"{SECRET}\";"),
                     }],
-                }],
+                })],
                 dropped: DroppedEdits::default(),
             }),
             command: None,
@@ -2308,7 +2433,9 @@ mod tests {
             action.diagnostics[0].code.as_deref(),
             Some("E-[redacted:API_TOKEN]")
         );
-        let changes = &action.edit.as_ref().unwrap().changes[0];
+        let WorkspaceChange::Edit(changes) = &action.edit.as_ref().unwrap().changes[0] else {
+            panic!("expected a text edit");
+        };
         assert!(changes.uri.as_ref().contains(SECRET));
         assert!(changes.edits[0].new_text.contains(SECRET));
     }
@@ -2350,6 +2477,7 @@ mod tests {
             }],
             active_signature: Some(0),
             active_parameter: Some(0),
+            truncated: false,
             positions_degraded: None,
         };
 

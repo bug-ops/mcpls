@@ -1,6 +1,7 @@
 //! Rename, prepare-rename, format-document, format-range, and code-actions handlers.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use lsp_types::FormattingOptions;
 use tokio::task::JoinSet;
@@ -9,60 +10,47 @@ use super::Translator;
 use super::diagnostics::diagnostic_to_mcp;
 use super::dto::{
     BoundedRange, CodeAction, CodeActionsResult, CommandDescription, DocumentChanges, DroppedEdits,
-    FormatDocumentResult, NewName, Position, PrepareRenameOutcome, PrepareRenameResult,
-    RenameResult, TabSize, TextEdit, WorkspaceEditDescription,
+    FileOperation, FormatDocumentResult, NewName, Position, PrepareRenameOutcome,
+    PrepareRenameResult, RenameResult, TextEdit, WorkspaceChange, WorkspaceEditDescription,
 };
 use super::encoding_ctx::EncodingCtx;
+use super::indentation::{INFERENCE_MAX_LINES, IndentationRequest, infer_indentation};
 use super::kind_filter::CodeActionKindFilter;
 use super::navigation::ItemBudget;
 use super::positioned::{Positioned, budgeted, document_request};
-use super::routing::{Capability, FileLocalCapability, IndexingGate};
-use crate::bridge::{ClientPath, EditUriVerdict, WorkspaceRoots};
+use super::routing::{Capability, FileLocalCapability, IndexingGate, PreparedDocument};
+use crate::bridge::{ClientPath, EditUriVerdict, LspLine, WorkspaceRoots};
 use crate::config::ServerId;
 use crate::error::{ErrorChain, Result, is_invalid_offset};
 use crate::escape_control;
-use crate::lsp::{LspClient, UnclassifiedError};
+use crate::lsp::{JsonRpcError, LspClient, UnclassifiedError};
 use crate::redaction::Redactions;
 
-/// Convert a raw LSP `WorkspaceEdit` into MCP `DocumentChanges`.
+/// Convert a raw LSP `WorkspaceEdit` into ordered MCP [`WorkspaceChange`]s.
 ///
-/// Prefers the legacy `changes` map (`HashMap<Uri, Vec<TextEdit>>`) and falls
-/// back to `documentChanges` (the array form some servers, e.g.
-/// rust-analyzer, use instead) only when `changes` is `None` or an empty
-/// map. The choice of source is made once, up front, from the *raw* map's
-/// presence and emptiness -- decided before any per-entry filtering -- never
-/// from whether filtering happened to leave zero surviving entries. This
-/// matters because `changes` and `documentChanges` each get their own
-/// [`DroppedEdits`] tally: branching on the post-filter result instead would
-/// reintroduce #475 M1, where a `changes` map that exists but whose entries
-/// are all filtered out falls through to `documentChanges` and either
-/// double-counts or loses the `changes`-side drops. The fallback order is
-/// safe because mcpls's advertised client capabilities (`lsp/lifecycle.rs`)
-/// do not set `workspace.workspaceEdit.documentChanges`, so per LSP 3.17 a
-/// spec-compliant server must always populate `changes`; the
-/// `documentChanges`-only fallback exists solely for common non-compliant
-/// servers (e.g. rust-analyzer) -- do not "fix" this to prefer
-/// `documentChanges` first without first advertising that capability.
+/// A non-empty `documentChanges` wins over the `changes` map, as LSP 3.17
+/// asks of a client that declares `workspace.workspaceEdit.documentChanges`;
+/// its entries keep the server's order, which file operations depend on. The
+/// choice is made once, from the raw fields, before any per-entry filtering
+/// (#475 M1). A `changes` entry whose URI `documentChanges` does not name
+/// counts as `shadowed` (#498).
 ///
-/// When both fields are present, `changes` wins but `documentChanges` is
-/// still tallied so nothing is discarded untraced (#498): file operations
-/// count as `unsupported_file_operation`, and a text-document edit whose URI
-/// `changes` does not already name counts as `shadowed_by_changes`. A URI
-/// present in both is a mirror, not a drop. An entry outside
-/// `workspace_roots` is dropped rather than rewritten into the response --
-/// see [`WorkspaceRoots::edit_uri_verdict`]. Edits beyond
+/// Every URI is checked against `workspace_roots`
+/// ([`WorkspaceRoots::edit_uri_verdict`]): a text edit or file operation
+/// outside is dropped, as is a text edit or operation on a protected path (a
+/// root, an ancestor of one, or `.git`). Edits beyond
 /// `MAX_NORMALIZED_LOCATIONS` are counted in `exceeds_item_cap` (#487): each
-/// file's edit list is admitted whole or not at all, files in URI order, from
-/// the caller's `budget`, which the caller shares across every edit of one
-/// response. `edit_kind` names the caller for the dropped-entry log line
-/// (e.g. `"rename edit"`, `"code-action edit"`).
+/// file's edit list is admitted whole or not at all, a file operation costs
+/// one, all from the caller's `budget`, which the caller shares across every
+/// edit of one response. `edit_kind` names the caller for the dropped-entry
+/// log line (e.g. `"rename edit"`, `"code-action edit"`).
 async fn convert_workspace_edit(
     edit: lsp_types::WorkspaceEdit,
     ctx: &EncodingCtx,
     workspace_roots: &WorkspaceRoots,
     edit_kind: &str,
     budget: &mut ItemBudget,
-) -> (Vec<DocumentChanges>, DroppedEdits) {
+) -> (Vec<WorkspaceChange>, DroppedEdits) {
     let mut converter = WorkspaceEditConverter {
         ctx,
         workspace_roots,
@@ -72,14 +60,13 @@ async fn convert_workspace_edit(
         changes: Vec::new(),
     };
 
-    if let Some(changes_map) = edit.changes.filter(|m| !m.is_empty()) {
-        let mirrored: HashSet<lsp_types::Uri> = changes_map.keys().cloned().collect();
-        converter.convert_changes_map(changes_map).await;
-        if let Some(document_changes) = edit.document_changes {
-            converter.tally_shadowed(document_changes, &mirrored);
+    if let Some(document_changes) = edit.document_changes.filter(|c| !c.is_empty()) {
+        if let Some(changes_map) = edit.changes {
+            converter.tally_shadowed(changes_map.keys(), &document_changes);
         }
-    } else if let Some(document_changes) = edit.document_changes {
         converter.convert_document_changes(document_changes).await;
+    } else if let Some(changes_map) = edit.changes {
+        converter.convert_changes_map(changes_map).await;
     }
 
     (converter.changes, converter.dropped)
@@ -93,17 +80,27 @@ struct WorkspaceEditConverter<'a> {
     edit_kind: &'a str,
     budget: &'a mut ItemBudget,
     dropped: DroppedEdits,
-    changes: Vec<DocumentChanges>,
+    changes: Vec<WorkspaceChange>,
 }
 
 impl WorkspaceEditConverter<'_> {
     /// Whether `uri` may be written through (see
     /// [`WorkspaceRoots::edit_uri_verdict`]: exact-case lexical containment
-    /// plus canonical containment); a refused URI is logged and tallied in
+    /// plus canonical containment) and is not a protected path
+    /// ([`WorkspaceRoots::protects`]); a refused URI is logged and tallied in
     /// `dropped.out_of_workspace`, or in `dropped.invalid_path` when its path
     /// carries a name the filesystem rejects, as a side effect.
     async fn check_in_workspace(&mut self, uri: &lsp_types::Uri) -> bool {
         match self.workspace_roots.edit_uri_verdict(uri).await {
+            EditUriVerdict::Admitted if self.workspace_roots.protects(uri).await => {
+                tracing::warn!(
+                    uri = uri.as_ref(),
+                    edit_kind = %self.edit_kind,
+                    "dropping edit on a protected path"
+                );
+                self.dropped.out_of_workspace = self.dropped.out_of_workspace.saturating_add(1);
+                false
+            }
             EditUriVerdict::Admitted => true,
             EditUriVerdict::OutOfWorkspace => {
                 tracing::warn!(
@@ -143,7 +140,8 @@ impl WorkspaceEditConverter<'_> {
         if edits.is_empty() && entry_dropped > 0 {
             return;
         }
-        self.changes.push(DocumentChanges { uri, edits });
+        self.changes
+            .push(WorkspaceChange::Edit(DocumentChanges { uri, edits }));
     }
 
     async fn convert_changes_map(
@@ -174,12 +172,35 @@ impl WorkspaceEditConverter<'_> {
         for change in document_changes {
             let tde = match change {
                 lsp_types::DocumentChange::TextDocumentEdit(e) => e,
-                lsp_types::DocumentChange::CreateFile(_)
-                | lsp_types::DocumentChange::RenameFile(_)
-                | lsp_types::DocumentChange::DeleteFile(_) => {
-                    tracing::debug!("dropping unsupported file-operation document change");
-                    self.dropped.unsupported_file_operation =
-                        self.dropped.unsupported_file_operation.saturating_add(1);
+                lsp_types::DocumentChange::CreateFile(create) => {
+                    let options = create.options.unwrap_or_default();
+                    self.push_file_operation(FileOperation::Create {
+                        uri: create.uri,
+                        overwrite: options.overwrite,
+                        ignore_if_exists: options.ignore_if_exists,
+                    })
+                    .await;
+                    continue;
+                }
+                lsp_types::DocumentChange::RenameFile(rename) => {
+                    let options = rename.options.unwrap_or_default();
+                    self.push_file_operation(FileOperation::Rename {
+                        old_uri: rename.old_uri,
+                        new_uri: rename.new_uri,
+                        overwrite: options.overwrite,
+                        ignore_if_exists: options.ignore_if_exists,
+                    })
+                    .await;
+                    continue;
+                }
+                lsp_types::DocumentChange::DeleteFile(delete) => {
+                    let options = delete.options.unwrap_or_default();
+                    self.push_file_operation(FileOperation::Delete {
+                        uri: delete.uri,
+                        recursive: options.recursive,
+                        ignore_if_not_exists: options.ignore_if_not_exists,
+                    })
+                    .await;
                     continue;
                 }
             };
@@ -211,9 +232,7 @@ impl WorkspaceEditConverter<'_> {
                     // one; its `new_text` would carry literal snippet
                     // placeholder syntax (e.g. `${1:name}`), which would be
                     // written into the user's file as-is if treated as plain
-                    // text -- this is dropped instead, consistent with how
-                    // `CreateFile`/`RenameFile`/`DeleteFile` are already
-                    // dropped above rather than mistranslated.
+                    // text -- this is dropped instead.
                     lsp_types::Edit::SnippetTextEdit(_) => {
                         tracing::debug!("dropping unsupported snippet text edit");
                         self.dropped.unsupported_snippet_edit =
@@ -228,33 +247,52 @@ impl WorkspaceEditConverter<'_> {
         }
     }
 
-    fn tally_shadowed(
-        &mut self,
-        document_changes: Vec<lsp_types::DocumentChange>,
-        mirrored: &HashSet<lsp_types::Uri>,
-    ) {
-        for change in document_changes {
-            match change {
-                lsp_types::DocumentChange::TextDocumentEdit(tde) => {
-                    let uri = &tde.text_document.text_document_identifier.uri;
-                    if !mirrored.contains(uri) {
-                        tracing::warn!(
-                            uri = uri.as_ref(),
-                            edit_kind = %self.edit_kind,
-                            "ignoring documentChanges entry shadowed by a non-empty changes map"
-                        );
-                        self.dropped.shadowed_by_changes =
-                            self.dropped.shadowed_by_changes.saturating_add(1);
-                    }
-                }
-                lsp_types::DocumentChange::CreateFile(_)
-                | lsp_types::DocumentChange::RenameFile(_)
-                | lsp_types::DocumentChange::DeleteFile(_) => {
-                    tracing::debug!("dropping unsupported file-operation document change");
-                    self.dropped.unsupported_file_operation =
-                        self.dropped.unsupported_file_operation.saturating_add(1);
-                }
+    /// Keeps `operation` only if every URI it names may be written through
+    /// ([`Self::check_in_workspace`]) and the budget has room.
+    async fn push_file_operation(&mut self, operation: FileOperation) {
+        let uris = match &operation {
+            FileOperation::Create { uri, .. } | FileOperation::Delete { uri, .. } => vec![uri],
+            FileOperation::Rename {
+                old_uri, new_uri, ..
+            } => vec![old_uri, new_uri],
+        };
+        for uri in uris {
+            if !self.check_in_workspace(uri).await {
+                return;
             }
+        }
+        if let Some(operations) = self.admit_edits(vec![operation]) {
+            self.changes
+                .extend(operations.into_iter().map(WorkspaceChange::File));
+        }
+    }
+
+    fn tally_shadowed<'u>(
+        &mut self,
+        losing: impl Iterator<Item = &'u lsp_types::Uri>,
+        winner: &[lsp_types::DocumentChange],
+    ) {
+        let named: HashSet<&lsp_types::Uri> = winner
+            .iter()
+            .flat_map(|change| match change {
+                lsp_types::DocumentChange::TextDocumentEdit(tde) => {
+                    [Some(&tde.text_document.text_document_identifier.uri), None]
+                }
+                lsp_types::DocumentChange::CreateFile(create) => [Some(&create.uri), None],
+                lsp_types::DocumentChange::RenameFile(rename) => {
+                    [Some(&rename.old_uri), Some(&rename.new_uri)]
+                }
+                lsp_types::DocumentChange::DeleteFile(delete) => [Some(&delete.uri), None],
+            })
+            .flatten()
+            .collect();
+        for uri in losing.filter(|uri| !named.contains(uri)) {
+            tracing::warn!(
+                uri = uri.as_ref(),
+                edit_kind = %self.edit_kind,
+                "ignoring changes entry shadowed by documentChanges"
+            );
+            self.dropped.shadowed = self.dropped.shadowed.saturating_add(1);
         }
     }
 }
@@ -441,6 +479,16 @@ async fn convert_code_action(
     }
 }
 
+/// Most diagnostics one code action request carries.
+const MAX_CONTEXT_DIAGNOSTICS: usize = 64;
+
+/// Whether two ranges share a position; ranges that only touch count, so a
+/// cursor at either end of a diagnostic selects it.
+fn overlaps(a: lsp_types::Range, b: lsp_types::Range) -> bool {
+    let key = |position: lsp_types::Position| (position.line, position.character);
+    key(a.start) <= key(b.end) && key(b.start) <= key(a.end)
+}
+
 /// Convert LSP formatting edits into MCP edits in 1-based coordinates.
 async fn convert_text_edits(
     edits: Vec<lsp_types::TextEdit>,
@@ -458,15 +506,20 @@ async fn convert_text_edits(
 }
 
 /// The code of a `textDocument/prepareRename` failure that means "no renameable
-/// symbol here": `InvalidParams` (rust-analyzer) or the catch-all
-/// `UnknownErrorCode` (clangd).
-fn not_renameable_code(code: i32) -> Option<lsp_types::ErrorCodes> {
-    let code = lsp_types::ErrorCodes::from(code);
-    matches!(
-        code,
-        lsp_types::ErrorCodes::InvalidParams | lsp_types::ErrorCodes::UnknownErrorCode
-    )
-    .then_some(code)
+/// symbol here": `InvalidParams` (rust-analyzer), the catch-all
+/// `UnknownErrorCode` (clangd), or `InternalError` saying "cannot rename"
+/// (typescript-language-server).
+fn not_renameable_code(response: &JsonRpcError) -> Option<lsp_types::ErrorCodes> {
+    let code = lsp_types::ErrorCodes::from(response.code);
+    let rejected = match code {
+        lsp_types::ErrorCodes::InvalidParams | lsp_types::ErrorCodes::UnknownErrorCode => true,
+        lsp_types::ErrorCodes::InternalError => response
+            .message
+            .to_ascii_lowercase()
+            .contains("cannot rename"),
+        _ => false,
+    };
+    rejected.then_some(code)
 }
 
 /// Classify a failed `prepareRename` request.
@@ -479,7 +532,7 @@ fn prepare_rename_rejection(
     redactions: &Redactions,
 ) -> Result<PrepareRenameOutcome> {
     let rejection = err.server_error().and_then(|response| {
-        let code = not_renameable_code(response.code)?;
+        let code = not_renameable_code(response)?;
         (!is_invalid_offset(response))
             .then(|| (escape_control(&response.message).into_owned(), code))
     });
@@ -522,7 +575,7 @@ impl Translator {
             ctx,
             doc: _doc,
         } = self
-            .position_request::<lsp_types::RenameRequest>(
+            .position_request_settled::<lsp_types::RenameRequest>(
                 &file_path,
                 position,
                 IndexingGate::Required(Capability::Rename),
@@ -618,6 +671,61 @@ impl Translator {
         })
     }
 
+    /// The pushed diagnostics of `doc` overlapping `range`, as the server
+    /// published them, for `CodeActionContext`: TypeScript and clangd build
+    /// their quick fixes from these.
+    ///
+    /// Only the routed server's own publish for the synced version (or an
+    /// unversioned one) is sent, since a stale or foreign diagnostic, or one
+    /// without its `data`, can suppress results. The cache bounds and redacts
+    /// messages, so a fix keyed on an affected message may not be offered.
+    async fn context_diagnostics(
+        &self,
+        doc: &PreparedDocument,
+        range: lsp_types::Range,
+    ) -> Vec<lsp_types::Diagnostic> {
+        let Some(cache) = &self.notification_cache else {
+            return Vec::new();
+        };
+        let synced = self
+            .document_tracker
+            .synced_version(doc.path(), doc.server_id());
+        let published = cache
+            .lock()
+            .await
+            .pushed_diagnostics_of(doc.uri(), doc.server_id());
+        let mut context: Vec<lsp_types::Diagnostic> = Vec::new();
+        // One server may publish the same list under two spellings.
+        for diagnostic in published
+            .into_iter()
+            .filter(|info| info.version.is_none() || info.version == synced)
+            .flat_map(|info| info.diagnostics)
+            .filter(|diagnostic| overlaps(diagnostic.range, range))
+        {
+            if context.len() == MAX_CONTEXT_DIAGNOSTICS {
+                break;
+            }
+            if !context.contains(&diagnostic) {
+                context.push(diagnostic);
+            }
+        }
+        context
+    }
+
+    /// The formatting options for `path`: the caller's, with each omitted one
+    /// inferred from the file's text.
+    fn formatting_options(&self, path: &Path, request: IndentationRequest) -> FormattingOptions {
+        let inferred = request
+            .is_partial()
+            .then(|| {
+                self.document_tracker
+                    .line_window(path, LspLine::new(0), INFERENCE_MAX_LINES)
+            })
+            .flatten()
+            .and_then(|text| infer_indentation(&text));
+        FormattingOptions::from(request.resolve(inferred.unwrap_or_default()))
+    }
+
     /// Handle format document request.
     ///
     /// # Errors
@@ -627,8 +735,7 @@ impl Translator {
     pub async fn handle_format_document(
         &self,
         file_path: ClientPath,
-        tab_size: TabSize,
-        insert_spaces: bool,
+        indentation: IndentationRequest,
     ) -> Result<FormatDocumentResult> {
         let doc = self
             .prepare_gated_document(
@@ -639,11 +746,7 @@ impl Translator {
         let ctx = self.encoding_ctx(doc.server_id());
         let response_uri = doc.uri().clone();
 
-        let options = FormattingOptions {
-            tab_size: tab_size.get(),
-            insert_spaces,
-            ..Default::default()
-        };
+        let options = self.formatting_options(doc.path(), indentation);
         let response =
             document_request::<lsp_types::DocumentFormattingRequest>(&doc, options).await?;
 
@@ -666,26 +769,22 @@ impl Translator {
         &self,
         file_path: ClientPath,
         range: BoundedRange,
-        tab_size: TabSize,
-        insert_spaces: bool,
+        indentation: IndentationRequest,
     ) -> Result<FormatDocumentResult> {
-        let options = FormattingOptions {
-            tab_size: tab_size.get(),
-            insert_spaces,
-            ..Default::default()
-        };
+        let mut call = self
+            .range_call::<lsp_types::DocumentRangeFormattingRequest>(
+                &file_path,
+                IndexingGate::FileLocal(FileLocalCapability::FormatRange),
+                range.range(),
+                FormattingOptions::default(),
+            )
+            .await?;
+        call.params.options = self.formatting_options(call.doc.path(), indentation);
         let Positioned {
             result: response,
             ctx,
             doc,
-        } = self
-            .range_request::<lsp_types::DocumentRangeFormattingRequest>(
-                &file_path,
-                IndexingGate::FileLocal(FileLocalCapability::FormatRange),
-                range.range(),
-                options,
-            )
-            .await?;
+        } = call.send().await?;
         let response_uri = doc.uri().clone();
 
         Ok(FormatDocumentResult {
@@ -715,28 +814,27 @@ impl Translator {
     ) -> Result<CodeActionsResult> {
         let only = kind_filter.map(|k| vec![lsp_types::CodeActionKind::from(k)]);
 
-        // Pass empty diagnostics context — rust-analyzer generates code actions
-        // based on cursor position and its internal analysis state, not on the
-        // passed diagnostics.  Passing stale cached diagnostics (which may lack
-        // the internal `data` field ra uses for fix mapping) suppresses results.
         let context = lsp_types::CodeActionContext {
             diagnostics: vec![],
             only,
             trigger_kind: Some(lsp_types::CodeActionTriggerKind::Invoked),
         };
 
-        let Positioned {
-            result: response,
-            ctx,
-            doc,
-        } = self
-            .range_request::<lsp_types::CodeActionRequest>(
+        let mut call = self
+            .range_call::<lsp_types::CodeActionRequest>(
                 &file_path,
                 IndexingGate::Required(Capability::CodeActions),
                 range.range(),
                 context,
             )
             .await?;
+        call.params.context.diagnostics =
+            self.context_diagnostics(&call.doc, call.params.range).await;
+        let Positioned {
+            result: response,
+            ctx,
+            doc,
+        } = call.send().await?;
         let (server_id, client) = (doc.server_id(), doc.client());
         let response_uri = doc.uri().clone();
         let mut budget = ItemBudget::new();
@@ -787,16 +885,25 @@ impl Translator {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::{assert_matches, fs};
 
     use lsp_types::TextDocumentIdentifier;
+    use tokio::sync::Mutex;
 
     use super::*;
-    use crate::bridge::WorkspaceRoots;
+
+    fn edit_at(changes: &[WorkspaceChange], index: usize) -> &DocumentChanges {
+        match &changes[index] {
+            WorkspaceChange::Edit(edit) => edit,
+            WorkspaceChange::File(operation) => panic!("file operation: {operation:?}"),
+        }
+    }
     use crate::bridge::notifications::ReportedSeverity;
     use crate::bridge::translator::testing::*;
+    use crate::bridge::{NotificationCache, WorkspaceRoots};
     use crate::error::Error;
-    use crate::test_lsp::client_path;
+    use crate::test_lsp::{client_path, read_framed_message, write_response};
 
     /// S2/S4 regression: a `documentChanges` entry mixing a plain `TextEdit`
     /// with an `Edit::SnippetTextEdit` (LSP 3.18, reachable even though mcpls
@@ -890,13 +997,13 @@ mod tests {
 
         assert_eq!(result.changes.len(), 1);
         assert_eq!(
-            result.changes[0].edits.len(),
+            edit_at(&result.changes, 0).edits.len(),
             1,
             "the snippet edit must be dropped, not converted to literal text"
         );
-        assert_eq!(result.changes[0].edits[0].new_text, "new_name");
+        assert_eq!(edit_at(&result.changes, 0).edits[0].new_text, "new_name");
         assert!(
-            !result.changes[0]
+            !edit_at(&result.changes, 0)
                 .edits
                 .iter()
                 .any(|e| e.new_text.contains("${1:comment}")),
@@ -907,7 +1014,6 @@ mod tests {
             "the dropped snippet edit must be tallied so callers can tell the rename is incomplete"
         );
         assert_eq!(result.dropped.out_of_workspace, 0);
-        assert_eq!(result.dropped.unsupported_file_operation, 0);
     }
 
     /// #415: a `documentChanges` entry whose URI falls outside every
@@ -1005,12 +1111,11 @@ mod tests {
             1,
             "the out-of-workspace entry must be dropped, not forwarded"
         );
-        assert_eq!(result.changes[0].uri.as_ref(), inside_uri);
+        assert_eq!(edit_at(&result.changes, 0).uri.as_ref(), inside_uri);
         assert_eq!(
             result.dropped.out_of_workspace, 1,
             "the dropped out-of-workspace entry must be tallied so callers can tell the rename is incomplete"
         );
-        assert_eq!(result.dropped.unsupported_file_operation, 0);
         assert_eq!(result.dropped.unsupported_snippet_edit, 0);
     }
 
@@ -1340,9 +1445,9 @@ mod tests {
         assert!(result.edit.is_some());
         let edit = result.edit.unwrap();
         assert_eq!(edit.changes.len(), 1);
-        assert_eq!(edit.changes[0].uri.as_ref(), uri_string);
-        assert_eq!(edit.changes[0].edits.len(), 1);
-        assert_eq!(edit.changes[0].edits[0].new_text, "fixed");
+        assert_eq!(edit_at(&edit.changes, 0).uri.as_ref(), uri_string);
+        assert_eq!(edit_at(&edit.changes, 0).edits.len(), 1);
+        assert_eq!(edit_at(&edit.changes, 0).edits[0].new_text, "fixed");
         assert!(result.is_preferred);
     }
 
@@ -1407,7 +1512,7 @@ mod tests {
             .await;
 
             assert_eq!(changes.len(), 1);
-            assert_eq!(changes[0].uri.as_ref(), alias_uri.as_ref());
+            assert_eq!(edit_at(&changes, 0).uri.as_ref(), alias_uri.as_ref());
             assert_eq!(dropped.out_of_workspace, 1);
         }
     }
@@ -1575,9 +1680,9 @@ mod tests {
         assert!(result.edit.is_some());
         let edit = result.edit.unwrap();
         assert_eq!(edit.changes.len(), 1);
-        assert_eq!(edit.changes[0].uri.as_ref(), uri_string);
-        assert_eq!(edit.changes[0].edits.len(), 1);
-        assert_eq!(edit.changes[0].edits[0].new_text, "fixed");
+        assert_eq!(edit_at(&edit.changes, 0).uri.as_ref(), uri_string);
+        assert_eq!(edit_at(&edit.changes, 0).edits.len(), 1);
+        assert_eq!(edit_at(&edit.changes, 0).edits[0].new_text, "fixed");
         assert!(result.is_preferred);
     }
 
@@ -1586,7 +1691,7 @@ mod tests {
     /// tallied as shadowed -- matching the precedence `convert_workspace_edit`
     /// already applies for `handle_rename`.
     #[tokio::test]
-    async fn test_convert_code_action_changes_takes_precedence_over_document_changes() {
+    async fn test_convert_code_action_document_changes_takes_precedence_over_changes() {
         use std::collections::HashMap;
 
         use url::Url;
@@ -1616,11 +1721,10 @@ mod tests {
 
         let document_changes_path = dir.path().join("document_changes.rs");
         fs::write(&document_changes_path, "fn document_changes() {}").unwrap();
-        let document_changes_uri = lsp_types::Uri::from(
-            Url::from_file_path(&document_changes_path)
-                .unwrap()
-                .as_str(),
-        );
+        let document_changes_uri_string = Url::from_file_path(&document_changes_path)
+            .unwrap()
+            .to_string();
+        let document_changes_uri = lsp_types::Uri::from(document_changes_uri_string.as_str());
         let text_document_edit = lsp_types::TextDocumentEdit {
             text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
                 version: Some(1),
@@ -1674,13 +1778,19 @@ mod tests {
         assert_eq!(
             edit.changes.len(),
             1,
-            "only the `changes` entry should be present"
+            "only the `documentChanges` entry should be present"
         );
-        assert_eq!(edit.changes[0].uri.as_ref(), changes_uri_string);
-        assert_eq!(edit.changes[0].edits[0].new_text, "from_changes");
         assert_eq!(
-            edit.dropped.shadowed_by_changes, 1,
-            "a documentChanges entry shadowed by a non-empty changes map must be tallied (#498)"
+            edit_at(&edit.changes, 0).uri.as_ref(),
+            document_changes_uri_string
+        );
+        assert_eq!(
+            edit_at(&edit.changes, 0).edits[0].new_text,
+            "from_document_changes"
+        );
+        assert_eq!(
+            edit.dropped.shadowed, 1,
+            "a changes entry shadowed by documentChanges must be tallied (#498)"
         );
         assert_eq!(edit.dropped.out_of_workspace, 0);
     }
@@ -1755,95 +1865,153 @@ mod tests {
             1,
             "the out-of-workspace entry must be dropped, not forwarded"
         );
-        assert_eq!(edit.changes[0].uri.as_ref(), inside_uri_string);
-        assert_eq!(edit.changes[0].edits[0].new_text, "fixed");
+        assert_eq!(edit_at(&edit.changes, 0).uri.as_ref(), inside_uri_string);
+        assert_eq!(edit_at(&edit.changes, 0).edits[0].new_text, "fixed");
         assert_eq!(
             edit.dropped.out_of_workspace, 1,
             "the dropped out-of-workspace entry must be tallied so callers can tell the code action is incomplete"
         );
     }
 
-    /// #475: `CreateFile`/`RenameFile`/`DeleteFile` document changes -- e.g.
-    /// rust-analyzer emitting `RenameFile` for a module rename -- must each be
-    /// tallied under `dropped.unsupported_file_operation`, distinct from the
-    /// other two drop reasons, while a plain `TextDocumentEdit` in the same
-    /// response still survives.
+    /// #971: a module rename arrives as text edits plus a file rename, and
+    /// the server's order is what makes it applicable.
     #[tokio::test]
-    async fn test_convert_workspace_edit_tallies_dropped_file_operations() {
-        use url::Url;
-
+    async fn test_convert_workspace_edit_keeps_file_operations_in_server_order() {
         let dir = tempfile::TempDir::new().unwrap();
-        let file_path = dir.path().join("kept.rs");
-        fs::write(&file_path, "fn kept() {}").unwrap();
-        let uri_string = Url::from_file_path(&file_path).unwrap().to_string();
-        let uri = lsp_types::Uri::from(uri_string.as_str());
+        let main = file_uri(&dir, "main.rs");
+        let old_module = file_uri(&dir, "zq_mod.rs");
+        let new_module = file_uri(&dir, "zq_new.rs");
 
-        let text_document_edit = lsp_types::TextDocumentEdit {
-            text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
-                version: Some(1),
-                text_document_identifier: TextDocumentIdentifier { uri: uri.clone() },
-            },
-            edits: vec![lsp_types::Edit::TextEdit(lsp_types::TextEdit {
-                range: lsp_types::Range {
-                    start: lsp_types::Position {
-                        line: 0,
-                        character: 0,
-                    },
-                    end: lsp_types::Position {
-                        line: 0,
-                        character: 2,
-                    },
-                },
-                new_text: "kept".to_string(),
-            })],
+        let (changes, dropped) = convert_json(
+            &dir,
+            serde_json::json!({"documentChanges": [
+                json_text_document_edit(&main, &[json_edit("x")]),
+                { "kind": "rename", "oldUri": old_module, "newUri": new_module,
+                  "options": { "overwrite": false, "ignoreIfExists": true } },
+                json_text_document_edit(&main, &[json_edit("y")]),
+                { "kind": "create", "uri": file_uri(&dir, "new.rs") },
+                { "kind": "delete", "uri": old_module, "options": { "recursive": true } },
+            ]}),
+        )
+        .await;
+
+        assert!(dropped.is_empty(), "{dropped:?}");
+        let wire = serde_json::to_value(&changes).unwrap();
+        assert_eq!(wire[0]["uri"], main);
+        assert_eq!(
+            wire[1],
+            serde_json::json!({
+                "kind": "rename", "old_uri": old_module, "new_uri": new_module,
+                "overwrite": false, "ignore_if_exists": true,
+            })
+        );
+        assert_eq!(wire[2]["edits"][0]["new_text"], "y");
+        assert_eq!(wire[3]["kind"], "create");
+        assert_eq!(
+            wire[4],
+            serde_json::json!({"kind": "delete", "uri": old_module, "recursive": true})
+        );
+    }
+
+    /// #971: an operation is refused if any URI it names leaves the workspace
+    /// or names a workspace root.
+    #[tokio::test]
+    async fn test_convert_workspace_edit_refuses_operations_outside_or_on_a_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let inside = file_uri(&dir, "a.rs");
+        let root = lsp_types::Uri::from(
+            url::Url::from_directory_path(dir.path())
+                .unwrap()
+                .as_str()
+                .trim_end_matches('/'),
+        );
+        let outside = "file:///outside/workspace/c.rs";
+
+        let (changes, dropped) = convert_json(
+            &dir,
+            serde_json::json!({"documentChanges": [
+                { "kind": "rename", "oldUri": inside, "newUri": outside },
+                { "kind": "rename", "oldUri": outside, "newUri": inside },
+                { "kind": "delete", "uri": root.as_ref() },
+                { "kind": "rename", "oldUri": inside, "newUri": root.as_ref() },
+            ]}),
+        )
+        .await;
+
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(dropped.out_of_workspace, 4);
+    }
+
+    /// #971: roots, their ancestors and `.git` are off limits to file
+    /// operations, by any spelling.
+    #[tokio::test]
+    async fn test_convert_workspace_edit_refuses_operations_on_protected_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = canonical_dir(&dir);
+        fs::create_dir_all(ws.join("sub/pkg")).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        let roots = WorkspaceRoots::from_paths(&[ws.clone(), ws.join("sub/pkg")]).unwrap();
+        let uri = |relative: &str| {
+            url::Url::from_file_path(ws.join(relative))
+                .unwrap()
+                .to_string()
+        };
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "symlinks are unix only here"))]
+        let mut refused = vec![
+            serde_json::json!({"kind": "delete", "uri": uri("sub"), "options": {"recursive": true}}),
+            serde_json::json!({"kind": "delete", "uri": uri(".git")}),
+            serde_json::json!({"kind": "create", "uri": uri(".git/hooks/x")}),
+            serde_json::json!({"kind": "rename", "oldUri": uri("a.rs"), "newUri": uri(".GIT/a.rs")}),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(ws.join("sub"), ws.join("link")).unwrap();
+            refused.push(serde_json::json!({"kind": "delete", "uri": uri("link")}));
+        }
+        let allowed = [
+            serde_json::json!({"kind": "delete", "uri": uri("sub/other.rs")}),
+            serde_json::json!({"kind": "rename", "oldUri": uri("a.rs"), "newUri": uri("b.rs")}),
+        ];
+        let convert = async |operations: &[serde_json::Value]| {
+            let edit =
+                serde_json::from_value(serde_json::json!({"documentChanges": operations})).unwrap();
+            convert_workspace_edit(
+                edit,
+                &test_ctx(),
+                &roots,
+                "rename edit",
+                &mut ItemBudget::new(),
+            )
+            .await
         };
 
-        let edit = lsp_types::WorkspaceEdit {
-            changes: None,
-            document_changes: Some(vec![
-                lsp_types::DocumentChange::TextDocumentEdit(text_document_edit),
-                lsp_types::DocumentChange::CreateFile(lsp_types::CreateFile {
-                    uri: lsp_types::Uri::from("file:///workspace/new.rs"),
-                    options: None,
-                    annotation_id: None,
-                }),
-                lsp_types::DocumentChange::RenameFile(lsp_types::RenameFile {
-                    old_uri: lsp_types::Uri::from("file:///workspace/old_module.rs"),
-                    new_uri: lsp_types::Uri::from("file:///workspace/new_module.rs"),
-                    options: None,
-                    annotation_id: None,
-                }),
-                lsp_types::DocumentChange::DeleteFile(lsp_types::DeleteFile {
-                    uri: lsp_types::Uri::from("file:///workspace/gone.rs"),
-                    options: None,
-                    annotation_id: None,
-                }),
-            ]),
-            change_annotations: None,
-        };
+        for operation in &refused {
+            let (changes, dropped) = convert(std::slice::from_ref(operation)).await;
+            assert!(changes.is_empty(), "{operation}");
+            assert_eq!(dropped.out_of_workspace, 1, "{operation}");
+        }
+        let (changes, dropped) = convert(&allowed).await;
+        assert_eq!(changes.len(), 2, "{dropped:?}");
+    }
 
-        let workspace_roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
-        let (changes, dropped) = convert_workspace_edit(
-            edit,
-            &test_ctx(),
-            &workspace_roots,
-            "rename edit",
-            &mut ItemBudget::new(),
+    #[tokio::test]
+    async fn test_convert_workspace_edit_charges_one_item_per_file_operation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let create = serde_json::json!({ "kind": "create", "uri": file_uri(&dir, "n.rs") });
+
+        let (changes, dropped) = convert_json(
+            &dir,
+            serde_json::json!({
+                "documentChanges": vec![create; super::super::navigation::MAX_NORMALIZED_LOCATIONS + 1]
+            }),
         )
         .await;
 
         assert_eq!(
             changes.len(),
-            1,
-            "the plain TextDocumentEdit must survive alongside the dropped file operations"
+            super::super::navigation::MAX_NORMALIZED_LOCATIONS
         );
-        assert_eq!(changes[0].uri.as_ref(), uri_string);
-        assert_eq!(
-            dropped.unsupported_file_operation, 3,
-            "CreateFile, RenameFile, and DeleteFile must each be tallied"
-        );
-        assert_eq!(dropped.out_of_workspace, 0);
-        assert_eq!(dropped.unsupported_snippet_edit, 0);
+        assert_eq!(dropped.exceeds_item_cap, 1);
     }
 
     /// #475: when every entry in a `WorkspaceEdit` is filtered out, the
@@ -1988,109 +2156,27 @@ mod tests {
         );
     }
 
-    /// #475 M1 asymmetric case: `changes` populates entries that are *all*
-    /// dropped while `documentChanges` separately carries a distinct,
-    /// in-workspace edit that would fully succeed. A design that falls back
-    /// to `documentChanges` whenever `changes` yields no *surviving* entries
-    /// (rather than deciding up front from field presence) would process
-    /// `documentChanges` here, discarding the real `changes` drops in the
-    /// process -- reporting `dropped.is_empty()` even though entries were
-    /// genuinely withheld. `changes` being present must keep its own drop
-    /// count intact regardless of what `documentChanges` separately contains.
+    /// #475 M1: the source is chosen before filtering, so a `documentChanges`
+    /// whose entries are all withheld does not fall back to `changes`.
     #[tokio::test]
-    async fn test_convert_workspace_edit_changes_precedence_keeps_drops_when_document_changes_would_succeed()
-     {
-        use std::collections::HashMap;
-
-        use url::Url;
-
+    async fn test_convert_workspace_edit_precedence_keeps_drops_when_changes_would_succeed() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut changes_map = HashMap::new();
-        changes_map.insert(
-            lsp_types::Uri::from("file:///outside/workspace/one.rs"),
-            vec![lsp_types::TextEdit {
-                range: lsp_types::Range {
-                    start: lsp_types::Position {
-                        line: 0,
-                        character: 0,
-                    },
-                    end: lsp_types::Position {
-                        line: 0,
-                        character: 3,
-                    },
-                },
-                new_text: "evil".to_string(),
-            }],
-        );
-        changes_map.insert(
-            lsp_types::Uri::from("file:///outside/workspace/two.rs"),
-            vec![lsp_types::TextEdit {
-                range: lsp_types::Range {
-                    start: lsp_types::Position {
-                        line: 0,
-                        character: 0,
-                    },
-                    end: lsp_types::Position {
-                        line: 0,
-                        character: 3,
-                    },
-                },
-                new_text: "evil".to_string(),
-            }],
-        );
 
-        let in_workspace_path = dir.path().join("kept.rs");
-        fs::write(&in_workspace_path, "fn kept() {}").unwrap();
-        let in_workspace_uri =
-            lsp_types::Uri::from(Url::from_file_path(&in_workspace_path).unwrap().as_str());
-        let text_document_edit = lsp_types::TextDocumentEdit {
-            text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
-                version: Some(1),
-                text_document_identifier: TextDocumentIdentifier {
-                    uri: in_workspace_uri,
-                },
-            },
-            edits: vec![lsp_types::Edit::TextEdit(lsp_types::TextEdit {
-                range: lsp_types::Range {
-                    start: lsp_types::Position {
-                        line: 0,
-                        character: 0,
-                    },
-                    end: lsp_types::Position {
-                        line: 0,
-                        character: 2,
-                    },
-                },
-                new_text: "kept".to_string(),
-            })],
-        };
-
-        let edit = lsp_types::WorkspaceEdit {
-            changes: Some(changes_map),
-            document_changes: Some(vec![lsp_types::DocumentChange::TextDocumentEdit(
-                text_document_edit,
-            )]),
-            change_annotations: None,
-        };
-
-        let workspace_roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
-        let (changes, dropped) = convert_workspace_edit(
-            edit,
-            &test_ctx(),
-            &workspace_roots,
-            "rename edit",
-            &mut ItemBudget::new(),
+        let (changes, dropped) = convert_json(
+            &dir,
+            serde_json::json!({
+                "changes": { file_uri(&dir, "kept.rs"): [json_edit("kept")] },
+                "documentChanges": [
+                    json_text_document_edit("file:///outside/workspace/one.rs", &[json_edit("a")]),
+                    json_text_document_edit("file:///outside/workspace/two.rs", &[json_edit("b")]),
+                ]
+            }),
         )
         .await;
 
-        assert!(
-            changes.is_empty(),
-            "changes takes precedence even though every one of its entries was withheld"
-        );
-        assert_eq!(
-            dropped.out_of_workspace, 2,
-            "both changes-branch drops must be tallied, not lost by falling back to documentChanges"
-        );
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!(dropped.out_of_workspace, 2);
+        assert_eq!(dropped.shadowed, 1);
     }
 
     /// #475 M1 (second bug): `changes` can be present as a literally empty
@@ -2156,7 +2242,7 @@ mod tests {
             "an empty-but-present `changes` map must not be treated as authoritative over a \
              populated documentChanges"
         );
-        assert_eq!(changes[0].uri.as_ref(), uri_string);
+        assert_eq!(edit_at(&changes, 0).uri.as_ref(), uri_string);
         assert!(dropped.is_empty());
     }
 
@@ -2181,7 +2267,7 @@ mod tests {
             changes: vec![],
             dropped: DroppedEdits {
                 out_of_workspace: 1,
-                unsupported_file_operation: 2,
+                shadowed: 2,
                 unsupported_snippet_edit: 0,
                 ..DroppedEdits::default()
             },
@@ -2192,7 +2278,7 @@ mod tests {
             .get("dropped")
             .expect("non-empty DroppedEdits must be serialized");
         assert_eq!(dropped_json["out_of_workspace"], 1);
-        assert_eq!(dropped_json["unsupported_file_operation"], 2);
+        assert_eq!(dropped_json["shadowed"], 2);
         assert!(
             dropped_json.get("unsupported_snippet_edit").is_none(),
             "a zero-valued reason must itself be omitted per-field"
@@ -2453,7 +2539,10 @@ mod tests {
             .as_ref()
             .expect("edit must be populated by codeAction/resolve");
         assert_eq!(edit.changes.len(), 1);
-        assert_eq!(edit.changes[0].edits[0].new_text, "use std::fmt;\n");
+        assert_eq!(
+            edit_at(&edit.changes, 0).edits[0].new_text,
+            "use std::fmt;\n"
+        );
     }
 
     /// #432 companion: a server that does not advertise
@@ -2726,7 +2815,10 @@ mod tests {
             .edit
             .as_ref()
             .expect("original edit must be preserved");
-        assert_eq!(edit.changes[0].edits[0].new_text, "use std::fmt;\n");
+        assert_eq!(
+            edit_at(&edit.changes, 0).edits[0].new_text,
+            "use std::fmt;\n"
+        );
     }
 
     /// #432 companion: an action with `data: None` must never be resolved,
@@ -2959,7 +3051,7 @@ mod tests {
     async fn convert_json(
         dir: &tempfile::TempDir,
         edit: serde_json::Value,
-    ) -> (Vec<DocumentChanges>, DroppedEdits) {
+    ) -> (Vec<WorkspaceChange>, DroppedEdits) {
         let edit: lsp_types::WorkspaceEdit = serde_json::from_value(edit).unwrap();
         let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
         convert_workspace_edit(
@@ -2972,31 +3064,33 @@ mod tests {
         .await
     }
 
-    /// #498 site 1: with a non-empty `changes`, `documentChanges` entries it
-    /// does not mirror must be tallied instead of vanishing.
+    /// #498 site 1: `changes` entries that `documentChanges` does not name
+    /// must be tallied instead of vanishing.
     #[tokio::test]
-    async fn test_convert_workspace_edit_tallies_document_changes_shadowed_by_changes() {
+    async fn test_convert_workspace_edit_tallies_changes_shadowed_by_document_changes() {
         let dir = tempfile::TempDir::new().unwrap();
-        let in_changes = file_uri(&dir, "a.rs");
-        let only_in_document_changes = file_uri(&dir, "b.rs");
+        let only_in_changes = file_uri(&dir, "a.rs");
+        let edited = file_uri(&dir, "b.rs");
+        let renamed = file_uri(&dir, "c.rs");
 
         let (changes, dropped) = convert_json(
             &dir,
             serde_json::json!({
-                "changes": { in_changes.clone(): [json_edit("x")] },
+                "changes": {
+                    only_in_changes: [json_edit("x")],
+                    renamed.clone(): [json_edit("x")],
+                },
                 "documentChanges": [
-                    json_text_document_edit(&only_in_document_changes, &[json_edit("y")]),
-                    { "kind": "create", "uri": "file:///workspace/new.rs" },
-                    { "kind": "delete", "uri": "file:///workspace/gone.rs" }
+                    json_text_document_edit(&edited, &[json_edit("y")]),
+                    { "kind": "rename", "oldUri": renamed, "newUri": file_uri(&dir, "d.rs") }
                 ]
             }),
         )
         .await;
 
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].uri.as_ref(), in_changes);
-        assert_eq!(dropped.shadowed_by_changes, 1);
-        assert_eq!(dropped.unsupported_file_operation, 2);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(edit_at(&changes, 0).uri.as_ref(), edited);
+        assert_eq!(dropped.shadowed, 1);
         assert_eq!(dropped.out_of_workspace, 0);
     }
 
@@ -3042,7 +3136,7 @@ mod tests {
         .await;
 
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].uri.as_ref(), empty_on_arrival);
+        assert_eq!(edit_at(&changes, 0).uri.as_ref(), empty_on_arrival);
         assert_eq!(dropped.unsupported_snippet_edit, 2);
     }
 
@@ -3070,8 +3164,8 @@ mod tests {
         .await;
 
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].uri.as_ref(), first);
-        assert_eq!(changes[0].edits.len(), per_file);
+        assert_eq!(edit_at(&changes, 0).uri.as_ref(), first);
+        assert_eq!(edit_at(&changes, 0).edits.len(), per_file);
         assert_eq!(dropped.exceeds_item_cap, per_file);
     }
 
@@ -3089,7 +3183,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(changes[0].edits.len(), MAX_NORMALIZED_LOCATIONS);
+        assert_eq!(edit_at(&changes, 0).edits.len(), MAX_NORMALIZED_LOCATIONS);
         assert!(dropped.is_empty(), "{dropped:?}");
     }
 
@@ -3111,7 +3205,7 @@ mod tests {
         assert_eq!(dropped.exceeds_item_cap, MAX_NORMALIZED_LOCATIONS + 1);
     }
 
-    /// #487 x #475 M1: a `documentChanges` entry mirroring a `changes` URI
+    /// #487 x #475 M1: a `changes` entry mirroring a `documentChanges` URI
     /// draws nothing from the budget, and a shadowed entry that is not a
     /// mirror is tallied as shadowed without counting against the cap.
     #[tokio::test]
@@ -3126,19 +3220,16 @@ mod tests {
         let (changes, dropped) = convert_json(
             &dir,
             serde_json::json!({
-                "changes": { mirrored.clone(): full.clone() },
-                "documentChanges": [
-                    json_text_document_edit(&mirrored, &full),
-                    json_text_document_edit(&shadowed, &[json_edit("y")])
-                ]
+                "changes": { mirrored.clone(): full.clone(), shadowed: [json_edit("y")] },
+                "documentChanges": [json_text_document_edit(&mirrored, &full)]
             }),
         )
         .await;
 
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].edits.len(), MAX_NORMALIZED_LOCATIONS);
+        assert_eq!(edit_at(&changes, 0).edits.len(), MAX_NORMALIZED_LOCATIONS);
         assert_eq!(dropped.exceeds_item_cap, 0);
-        assert_eq!(dropped.shadowed_by_changes, 1);
+        assert_eq!(dropped.shadowed, 1);
     }
 
     /// #487 S1: one budget is shared across every code action of a response,
@@ -3197,7 +3288,172 @@ mod tests {
         .await;
 
         assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].uri.as_ref(), full);
+        assert_eq!(edit_at(&changes, 0).uri.as_ref(), full);
         assert_eq!(dropped.exceeds_item_cap, 2);
+    }
+
+    /// #1005: sends the `context.diagnostics` of a code action request on
+    /// line 1 for a cache holding what `owner` published at `version`.
+    async fn context_diagnostics_sent(
+        owner: &str,
+        version: Option<i32>,
+        lines: &[u32],
+    ) -> Vec<serde_json::Value> {
+        code_action_context("a.rs", "a.rs", owner, version, lines).await
+    }
+
+    async fn context_diagnostics_published_as(
+        published: &str,
+        file: &str,
+    ) -> Vec<serde_json::Value> {
+        code_action_context(published, file, "rust", Some(1), &[0]).await
+    }
+
+    async fn code_action_context(
+        published: &str,
+        file: &str,
+        owner: &str,
+        version: Option<i32>,
+        lines: &[u32],
+    ) -> Vec<serde_json::Value> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (translator, mut server) = translator_with_capabilities(
+            &dir,
+            &ServerId::from_static("rust"),
+            lsp_types::ServerCapabilities {
+                code_action_provider: Some(lsp_types::CodeActionProvider::Bool(true)),
+                ..Default::default()
+            },
+        );
+        let path = canonical_dir(&dir).join(file);
+        fs::write(&path, "let a;\nlet b;\nlet c;\n").unwrap();
+        let diagnostic = |index: usize, line: u32| lsp_types::Diagnostic {
+            data: Some(serde_json::json!({ "fix": line, "index": index })),
+            ..lsp_diag(
+                line,
+                3,
+                lsp_types::DiagnosticSeverity::Error,
+                "unused",
+                None,
+            )
+        };
+        let mut cache = NotificationCache::new();
+        let canonical = crate::bridge::path_to_uri(&path).unwrap();
+        let published = lsp_types::Uri::from(
+            canonical
+                .as_ref()
+                .replace(&file.replace('@', "%40"), published)
+                .replace(file, published),
+        );
+        cache.store_published_diagnostics(
+            &ServerId::new(owner.to_owned()).unwrap(),
+            &crate::bridge::resources::PublishedDiagnosticsUri::for_test(published, canonical),
+            version,
+            lines
+                .iter()
+                .enumerate()
+                .map(|(index, &line)| diagnostic(index, line))
+                .collect(),
+        );
+        let translator = translator.with_notification_cache(Arc::new(Mutex::new(cache)));
+        let file = client_path(path.to_string_lossy().into_owned());
+        let handle = tokio::spawn(async move {
+            translator
+                .handle_code_actions(file, bounded(pos(1, 1), pos(1, 5)), None)
+                .await
+        });
+
+        let mut wire = tokio::io::BufReader::new(&mut server.write_stdout);
+        assert_eq!(
+            read_framed_message(&mut wire).await["method"],
+            "textDocument/didOpen"
+        );
+        let request = read_framed_message(&mut wire).await;
+        assert_eq!(request["method"], "textDocument/codeAction");
+        write_response(
+            &mut server.read_half_stdin,
+            &request["id"],
+            serde_json::json!([]),
+        )
+        .await;
+        handle.await.unwrap().unwrap();
+        request["params"]["context"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn test_code_actions_send_the_overlapping_diagnostics_with_their_data() {
+        for version in [Some(1), None] {
+            let sent = context_diagnostics_sent("rust", version, &[0, 2]).await;
+
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0]["data"]["fix"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_code_actions_send_no_stale_or_foreign_diagnostics() {
+        assert_eq!(
+            context_diagnostics_sent("rust", Some(7), &[0, 2]).await,
+            Vec::<serde_json::Value>::new()
+        );
+        assert_eq!(
+            context_diagnostics_sent("other", Some(1), &[0, 2]).await,
+            Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_code_actions_send_at_most_the_context_cap() {
+        let sent = context_diagnostics_sent("rust", Some(1), &[0; MAX_CONTEXT_DIAGNOSTICS + 6]);
+
+        assert_eq!(sent.await.len(), MAX_CONTEXT_DIAGNOSTICS);
+    }
+
+    /// #1005: a server may publish under its own spelling of the file.
+    #[tokio::test]
+    async fn test_code_actions_find_diagnostics_published_under_another_spelling() {
+        let sent = context_diagnostics_published_as("a%40b.rs", "a@b.rs").await;
+
+        assert_eq!(sent.len(), 1, "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn test_convert_workspace_edit_drops_text_edits_into_git_metadata() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".git")).unwrap();
+        let config = file_uri(&dir, ".git/config");
+
+        for edit in [
+            serde_json::json!({"changes": {config.clone(): [json_edit("x")]}}),
+            serde_json::json!({"documentChanges": [
+                json_text_document_edit(&config, &[json_edit("x")])
+            ]}),
+        ] {
+            let (changes, dropped) = convert_json(&dir, edit).await;
+
+            assert!(changes.is_empty(), "{changes:?}");
+            assert_eq!(dropped.out_of_workspace, 1);
+        }
+    }
+
+    #[test]
+    fn test_overlaps_counts_touching_ranges() {
+        let range = |from: u32, to: u32| lsp_types::Range {
+            start: lsp_types::Position {
+                line: 0,
+                character: from,
+            },
+            end: lsp_types::Position {
+                line: 0,
+                character: to,
+            },
+        };
+
+        assert!(overlaps(range(0, 4), range(4, 4)));
+        assert!(overlaps(range(2, 6), range(0, 3)));
+        assert!(!overlaps(range(0, 2), range(3, 5)));
     }
 }

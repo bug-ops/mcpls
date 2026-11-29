@@ -162,6 +162,17 @@ Analyzing a workspace is not a safe operation for an untrusted workspace, and
   `PATH` resolves into the workspace, is workspace-supplied code. The tsserver pin
   does not apply to it.
 
+## HTTP transport
+
+The Streamable HTTP transport (feature `transport-http`) performs no
+authentication, and the session id is a bearer secret. A session has one
+standalone GET stream: a newer GET, or a resumption of the standalone stream,
+ends the previous one, so whoever holds the session id can take over its
+notifications, and two `EventSource` connections on one session displace each
+other. A request with more than one `Host` or `Origin` header is answered
+`400`, an absolute-form request target whose authority is not an allowed host
+`403`, and a `DELETE` of an unknown session `404`.
+
 ## Untrusted-workspace mode
 
 `--workspace-trust untrusted` starts only the language servers you name with
@@ -197,7 +208,10 @@ enforces the following, and nothing more:
   and a fixed system path if nothing is left, since an empty or missing `PATH`
   makes shells and `execvp` search the current directory. A `#!/usr/bin/env node` interpreter, and any tool the
   server itself looks up on `PATH`, therefore cannot resolve into the
-  workspace through `PATH`.
+  workspace through `PATH`. On Unix, the lifeline anchor and watchdog get the
+  system directories followed by this sanitized `PATH`. In trusted mode they
+  search the system directories first, then the server's `env.PATH` if the
+  config sets one, else the inherited `PATH`.
 - **Environment.** Servers start with a cleared environment. What is passed
   on from mcpls's own is `PATH` (sanitized as above), `HOME`, `USERPROFILE`,
   `TMPDIR`, `TEMP`, `TMP` and the Windows system variables. `NODE_OPTIONS`,

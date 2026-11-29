@@ -286,10 +286,11 @@ async fn sweep_with_stale_leader(forget: bool, options: &Options) -> bool {
         .unwrap();
     let stale_pid = Pid::from_raw(stale.id().try_into().unwrap()).unwrap();
     let (stderr_hold, _unused) = std::io::pipe().unwrap();
-    let anchor = Anchor::start(&stderr_hold).unwrap();
+    let anchor = Anchor::start(&stderr_hold, &Command::new("sh")).unwrap();
     let watchdog = Watchdog::start(
         &anchor,
         stale_pid,
+        &Command::new("sh"),
         ServerFds {
             stdin: None,
             stdout: None,
@@ -826,7 +827,7 @@ async fn test_a_target_printed_just_before_an_overrun_is_still_killed() {
         .write_all(format!("target pid {}\n", stray.id()).as_bytes())
         .unwrap();
     let (stderr_hold, _writer) = std::io::pipe().unwrap();
-    let anchor = Anchor::start(&stderr_hold).unwrap();
+    let anchor = Anchor::start(&stderr_hold, &Command::new("sh")).unwrap();
     let mut sweep = Sweep {
         watchdog: None,
         channel: Some(channel),
@@ -847,7 +848,7 @@ async fn test_a_target_printed_just_before_an_overrun_is_still_killed() {
 #[tokio::test]
 async fn test_spawn_retries_once_with_a_fresh_anchor_when_the_group_vanished() {
     let (stderr_hold, _writer) = std::io::pipe().unwrap();
-    let mut anchor = Some(Anchor::start(&stderr_hold).unwrap());
+    let mut anchor = Some(Anchor::start(&stderr_hold, &Command::new("sh")).unwrap());
     let dead_group = anchor.as_ref().unwrap().group;
     anchor.as_mut().unwrap().child.kill().await.unwrap();
     let mut command = Command::new("sleep");
@@ -869,7 +870,7 @@ async fn test_permission_denied_with_a_live_anchor_is_returned_unchanged() {
     std::fs::write(&not_executable, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (stderr_hold, _writer) = std::io::pipe().unwrap();
-    let mut anchor = Some(Anchor::start(&stderr_hold).unwrap());
+    let mut anchor = Some(Anchor::start(&stderr_hold, &Command::new("sh")).unwrap());
     let group = anchor.as_ref().unwrap().group;
     let mut command = Command::new(&not_executable);
 
@@ -879,4 +880,26 @@ async fn test_permission_denied_with_a_live_anchor_is_returned_unchanged() {
     let kept = anchor.take().unwrap();
     assert_eq!(kept.group, group);
     discard(kept);
+}
+
+#[test]
+fn test_helper_path_follows_the_server_path_after_the_system_directories() {
+    let mut command = Command::new("sh");
+    command.env("PATH", "/opt/sanitized/bin");
+
+    assert_eq!(
+        helper_path(&command),
+        "/usr/bin:/bin:/usr/sbin:/sbin:/opt/sanitized/bin"
+    );
+}
+
+#[test]
+fn test_helper_path_falls_back_to_the_inherited_path_when_the_command_names_none() {
+    let mut expected = OsString::from("/usr/bin:/bin:/usr/sbin:/sbin");
+    if let Some(inherited) = std::env::var_os("PATH") {
+        expected.push(":");
+        expected.push(inherited);
+    }
+
+    assert_eq!(helper_path(&Command::new("sh")), expected);
 }

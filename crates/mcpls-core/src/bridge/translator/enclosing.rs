@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::Translator;
-use super::dto::{Diagnostic, PositionDegradation, Range, Symbol};
+use super::dto::{Diagnostic, Position2D, PositionDegradation, Range, Symbol};
 use super::navigation::NormalizedLocation;
 use super::routing::{FileLocalCapability, IndexingGate};
-use super::source::{NavigationLocation, SourceFile, SourceOutcome, SourcePass, SpanRule};
+use super::source::{
+    NavigationLocation, SourceFile, SourceOutcome, SourcePass, SourceSkipReason, SpanRule,
+};
 use super::symbols::{DocumentSymbolTree, FetchedSymbols, FlatSymbol, symbol_tree};
 use crate::config::DocumentLimit;
 use crate::error::Error;
@@ -236,7 +238,7 @@ pub(super) fn enrichment_file_cap(max_documents: DocumentLimit) -> usize {
 }
 
 /// How strictly a symbol must contain an item to enclose it.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Containment {
     /// The symbol contains the whole item range.
     Whole,
@@ -256,16 +258,10 @@ impl Containment {
 
 const CONTAINMENT_RULES: [Containment; 2] = [Containment::Whole, Containment::Start];
 
-pub(super) fn innermost_hierarchical(symbols: &[Symbol], item: &Range) -> Option<EnclosingSymbol> {
-    CONTAINMENT_RULES
-        .into_iter()
-        .find_map(|rule| descend(symbols, item, rule))
-}
-
 /// Which of several siblings admitting an item is the innermost: the latest
 /// start, then the earliest end, then the name and kind, so the choice does
 /// not depend on the server's sibling order.
-fn sibling_order(symbol: &Symbol) -> impl Ord {
+fn sibling_order(symbol: &Symbol) -> impl Ord + '_ {
     (
         symbol.range.start,
         Reverse(symbol.range.end),
@@ -274,71 +270,278 @@ fn sibling_order(symbol: &Symbol) -> impl Ord {
     )
 }
 
-fn innermost_sibling<'s>(
-    level: &'s [Symbol],
+/// Most sibling symbols one call examines while resolving its items, so a
+/// level of tens of thousands of symbols cannot make the call cost
+/// `items x symbols`.
+const MAX_RESOLVE_STEPS: usize = 4_000_000;
+
+/// Most segments of one `name_path`: the outermost, [`ELIDED_SEGMENT`] and the
+/// innermost [`INNERMOST_SEGMENTS`].
+const MAX_NAME_PATH_SEGMENTS: usize = 8;
+
+const INNERMOST_SEGMENTS: usize = MAX_NAME_PATH_SEGMENTS - 2;
+
+/// Stands for the segments left out of a deeper `name_path`.
+const ELIDED_SEGMENT: &str = "\u{2026}";
+
+/// Most `name_path` bytes one call returns before later items keep only their
+/// innermost name, so deep nesting cannot multiply by the item count.
+const MAX_NAME_PATH_BYTES_PER_CALL: usize = 1024 * 1024;
+
+/// `path` with its middle replaced by [`ELIDED_SEGMENT`] when too deep.
+fn elided(mut path: Vec<&str>) -> Vec<String> {
+    if path.len() > MAX_NAME_PATH_SEGMENTS {
+        let innermost = path.len().saturating_sub(INNERMOST_SEGMENTS);
+        path.splice(1..innermost, [ELIDED_SEGMENT]);
+    }
+    path.into_iter().map(str::to_owned).collect()
+}
+
+/// The `name_path` bytes one call may still return.
+#[derive(Debug)]
+struct NamePathBudget {
+    remaining: usize,
+    /// Whether any path lost segments, which the summary reports as
+    /// `cut_short` so a cut path does not read as a top-level symbol.
+    cut: bool,
+}
+
+impl NamePathBudget {
+    const fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            cut: false,
+        }
+    }
+
+    /// Charges the path of `outcome`, cutting it to its innermost name once
+    /// the budget does not cover it. Called in item order.
+    fn apply(&mut self, outcome: &mut EnclosingSymbolOutcome) {
+        let EnclosingSymbolOutcome::Resolved(symbol) = outcome else {
+            return;
+        };
+        let bytes = symbol.name_path.iter().map(String::len).sum();
+        if let Some(left) = self.remaining.checked_sub(bytes) {
+            self.remaining = left;
+        } else {
+            self.remaining = 0;
+            let outer = symbol.name_path.len().saturating_sub(1);
+            self.cut |= outer > 0;
+            symbol.name_path.drain(..outer);
+        }
+    }
+}
+
+/// The sibling symbols one call may still examine.
+#[derive(Debug)]
+pub(super) struct StepBudget(usize);
+
+impl StepBudget {
+    pub(super) const fn new() -> Self {
+        Self(MAX_RESOLVE_STEPS)
+    }
+
+    /// Takes one step, or `None` when none are left.
+    const fn step(&mut self) -> Option<()> {
+        match self.0.checked_sub(1) {
+            Some(left) => {
+                self.0 = left;
+                Some(())
+            }
+            None => None,
+        }
+    }
+}
+
+/// One symbol of a level, indexed for position lookups.
+#[derive(Debug)]
+struct IndexedSymbol<'t> {
+    symbol: &'t Symbol,
+    /// The `containerName` of a flat symbol.
+    container: Option<&'t str>,
+    /// The latest range end among this and all earlier entries of the level.
+    max_end: Position2D,
+    children: Vec<Self>,
+}
+
+/// A level sorted by [`sibling_order`], so the innermost admitting sibling is
+/// the last admitting one.
+fn index_level<'t>(mut symbols: Vec<(&'t Symbol, Option<&'t str>)>) -> Vec<IndexedSymbol<'t>> {
+    symbols.sort_by(|(a, _), (b, _)| sibling_order(a).cmp(&sibling_order(b)));
+    let mut max_end: Option<Position2D> = None;
+    symbols
+        .into_iter()
+        .map(|(symbol, container)| {
+            let end = max_end.map_or(symbol.range.end, |seen| seen.max(symbol.range.end));
+            max_end = Some(end);
+            let children = symbol.children.as_deref().unwrap_or_default();
+            IndexedSymbol {
+                symbol,
+                container,
+                max_end: end,
+                children: index_level(children.iter().map(|child| (child, None)).collect()),
+            }
+        })
+        .collect()
+}
+
+/// The innermost sibling of `level` admitting `item` under `rule`; `None`
+/// when the step budget ran out.
+#[expect(
+    clippy::option_option,
+    reason = "the outer level is budget exhaustion, the inner one a miss"
+)]
+fn innermost_sibling<'s, 't>(
+    level: &'s [IndexedSymbol<'t>],
     item: &Range,
     rule: Containment,
-) -> Option<&'s Symbol> {
-    level
-        .iter()
-        .filter(|symbol| rule.admits(&symbol.range, item))
-        .max_by_key(|symbol| sibling_order(symbol))
-}
-
-/// The chain of nested symbols admitting `item` under `rule`, outermost first:
-/// the innermost admitting sibling at each level, then the same inside its
-/// children. Empty when no top-level symbol admits `item`.
-pub(super) fn descend_path(
-    symbols: &[Symbol],
-    item: Range,
-    rule: Containment,
-) -> impl Iterator<Item = &Symbol> {
-    std::iter::successors(innermost_sibling(symbols, &item, rule), move |symbol| {
-        innermost_sibling(symbol.children.as_deref().unwrap_or_default(), &item, rule)
-    })
-}
-
-fn descend(symbols: &[Symbol], item: &Range, rule: Containment) -> Option<EnclosingSymbol> {
-    let path: Vec<&Symbol> = descend_path(symbols, *item, rule).collect();
-    let innermost = path.last()?;
-    Some(EnclosingSymbol {
-        name_path: path.iter().map(|symbol| symbol.name.clone()).collect(),
-        kind: innermost.kind,
-        range: innermost.range,
-        fidelity: SymbolFidelity::Hierarchical,
-    })
-}
-
-pub(super) fn innermost_flat(symbols: &[FlatSymbol], item: &Range) -> Option<EnclosingSymbol> {
-    CONTAINMENT_RULES.into_iter().find_map(|rule| {
-        symbols
-            .iter()
-            .filter(|flat| rule.admits(&flat.symbol.range, item))
-            .max_by_key(|flat| sibling_order(&flat.symbol))
-            .map(|flat| EnclosingSymbol {
-                name_path: flat
-                    .container_name
-                    .iter()
-                    .filter(|container| !container.is_empty())
-                    .cloned()
-                    .chain([flat.symbol.name.clone()])
-                    .collect(),
-                kind: flat.symbol.kind,
-                range: flat.symbol.range,
-                fidelity: SymbolFidelity::Flat,
-            })
-    })
-}
-
-pub(super) fn outcome_for(tree: &DocumentSymbolTree, item: &Range) -> EnclosingSymbolOutcome {
-    let found = match tree {
-        DocumentSymbolTree::Hierarchical(symbols) => innermost_hierarchical(symbols, item),
-        DocumentSymbolTree::Flat(symbols) => innermost_flat(symbols, item),
+    budget: &mut StepBudget,
+) -> Option<Option<&'s IndexedSymbol<'t>>> {
+    let needed_end = match rule {
+        Containment::Whole => item.end,
+        Containment::Start => item.start,
     };
-    found.map_or(
-        EnclosingSymbolOutcome::TopLevel,
-        EnclosingSymbolOutcome::Resolved,
-    )
+    let started = level.partition_point(|entry| entry.symbol.range.start <= item.start);
+    for entry in level.get(..started).unwrap_or_default().iter().rev() {
+        if entry.max_end < needed_end {
+            break;
+        }
+        budget.step()?;
+        if rule.admits(&entry.symbol.range, item) {
+            return Some(Some(entry));
+        }
+    }
+    Some(None)
+}
+
+/// A file's symbol tree, indexed once so each item costs a few binary
+/// searches rather than a scan of every sibling.
+#[derive(Debug)]
+pub(super) struct SymbolIndex<'t> {
+    top: Vec<IndexedSymbol<'t>>,
+    fidelity: SymbolFidelity,
+}
+
+impl<'t> SymbolIndex<'t> {
+    pub(super) fn new(tree: &'t DocumentSymbolTree) -> Self {
+        match tree {
+            DocumentSymbolTree::Hierarchical(symbols) => Self::hierarchical(symbols),
+            DocumentSymbolTree::Flat(symbols) => Self::flat(symbols),
+        }
+    }
+
+    fn hierarchical(symbols: &'t [Symbol]) -> Self {
+        Self {
+            top: index_level(symbols.iter().map(|symbol| (symbol, None)).collect()),
+            fidelity: SymbolFidelity::Hierarchical,
+        }
+    }
+
+    fn flat(symbols: &'t [FlatSymbol]) -> Self {
+        Self {
+            top: index_level(
+                symbols
+                    .iter()
+                    .map(|flat| (&flat.symbol, flat.container_name.as_deref()))
+                    .collect(),
+            ),
+            fidelity: SymbolFidelity::Flat,
+        }
+    }
+
+    /// The chain of symbols enclosing `item`: the innermost admitting sibling
+    /// at each level, preferring symbols that contain the whole item. `None`
+    /// when `budget` ran out.
+    pub(super) fn locate(&self, item: &Range, budget: &mut StepBudget) -> Option<Located<'_, 't>> {
+        for rule in CONTAINMENT_RULES {
+            let mut path = Vec::new();
+            let mut level = self.top.as_slice();
+            while let Some(entry) = innermost_sibling(level, item, rule, budget)? {
+                path.push(entry);
+                level = &entry.children;
+            }
+            if !path.is_empty() {
+                return Some(Located {
+                    path,
+                    rule,
+                    fidelity: self.fidelity,
+                });
+            }
+        }
+        Some(Located {
+            path: Vec::new(),
+            rule: Containment::Start,
+            fidelity: self.fidelity,
+        })
+    }
+}
+
+/// The symbols enclosing one item, outermost first.
+#[derive(Debug)]
+pub(super) struct Located<'s, 't> {
+    path: Vec<&'s IndexedSymbol<'t>>,
+    rule: Containment,
+    fidelity: SymbolFidelity,
+}
+
+impl Located<'_, '_> {
+    pub(super) fn outcome(&self) -> EnclosingSymbolOutcome {
+        let Some(innermost) = self.path.last() else {
+            return EnclosingSymbolOutcome::TopLevel;
+        };
+        let container = innermost.container.filter(|name| !name.is_empty());
+        EnclosingSymbolOutcome::Resolved(EnclosingSymbol {
+            name_path: elided(
+                container
+                    .into_iter()
+                    .chain(self.path.iter().map(|entry| entry.symbol.name.as_str()))
+                    .collect(),
+            ),
+            kind: innermost.symbol.kind,
+            range: innermost.symbol.range,
+            fidelity: self.fidelity,
+        })
+    }
+
+    /// The `range` of the innermost enclosing symbol, if any.
+    pub(super) fn enclosing_range(&self) -> Option<Range> {
+        self.path.last().map(|entry| entry.symbol.range)
+    }
+
+    /// The `range` of the innermost hierarchical symbol whose
+    /// `selection_range` contains `item`, along the chain of symbols that
+    /// contain it whole; a flat symbol list never matches.
+    pub(super) fn definition_span(&self, item: &Range) -> Option<Range> {
+        if !matches!(
+            (self.fidelity, self.rule),
+            (SymbolFidelity::Hierarchical, Containment::Whole)
+        ) {
+            return None;
+        }
+        self.path
+            .iter()
+            .rev()
+            .find(|entry| Containment::Whole.admits(&entry.symbol.selection_range, item))
+            .map(|entry| entry.symbol.range)
+    }
+}
+
+#[cfg(test)]
+fn resolved_in(index: &SymbolIndex<'_>, item: &Range) -> Option<EnclosingSymbol> {
+    match index.locate(item, &mut StepBudget::new())?.outcome() {
+        EnclosingSymbolOutcome::Resolved(symbol) => Some(symbol),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn innermost_hierarchical(symbols: &[Symbol], item: &Range) -> Option<EnclosingSymbol> {
+    resolved_in(&SymbolIndex::hierarchical(symbols), item)
+}
+
+#[cfg(test)]
+pub(super) fn innermost_flat(symbols: &[FlatSymbol], item: &Range) -> Option<EnclosingSymbol> {
+    resolved_in(&SymbolIndex::flat(symbols), item)
 }
 
 /// An item to resolve: the URI of its file and its normalized range.
@@ -351,8 +554,57 @@ pub(super) struct Hit<'a> {
 
 /// What one file contributed to a call's enrichment.
 enum FileResolution {
-    Tree(DocumentSymbolTree),
+    Resolved,
     Skipped(EnclosingSymbolOutcome),
+}
+
+/// The state shared by the file lookups of one call.
+struct Pass<'a> {
+    hits: &'a [Hit<'a>],
+    cap: usize,
+    started: Instant,
+    attempted: usize,
+    positions_degraded: Option<PositionDegradation>,
+    steps: StepBudget,
+    /// Whether the step budget skipped any item.
+    steps_spent: bool,
+    source: Option<SourcePass<'a>>,
+    /// The enclosing symbol of each hit whose file was read.
+    outcomes: Vec<Option<EnclosingSymbolOutcome>>,
+}
+
+impl Pass<'_> {
+    /// Resolves every hit of `uri` against its `tree`.
+    fn fill_file(
+        &mut self,
+        uri: &lsp_types::Uri,
+        file: &SourceFile<'_>,
+        tree: &DocumentSymbolTree,
+    ) {
+        let index = SymbolIndex::new(tree);
+        let hits = self.hits;
+        for (position, hit) in hits.iter().enumerate().filter(|(_, hit)| hit.uri == uri) {
+            let located = index.locate(hit.range, &mut self.steps);
+            if let Some(source) = self.source.as_mut() {
+                match &located {
+                    Some(located) => source.fill(file, position, hit, located),
+                    None => source.skip(position, SourceSkipReason::CallBudget),
+                }
+            }
+            let outcome = located.map_or_else(
+                || {
+                    self.steps_spent = true;
+                    EnclosingSymbolOutcome::NotComputed {
+                        reason: NotComputedReason::Deadline,
+                    }
+                },
+                |located| located.outcome(),
+            );
+            if let Some(slot) = self.outcomes.get_mut(position) {
+                *slot = Some(outcome);
+            }
+        }
+    }
 }
 
 /// What the pass found for one item: its enclosing symbol and, when the source
@@ -497,56 +749,61 @@ impl Translator {
         hits: &'a [Hit<'a>],
         source_rule: Option<SpanRule>,
     ) -> Resolution {
-        let cap = enrichment_file_cap(self.document_tracker.limits().max_documents);
-        let started = Instant::now();
-        let mut attempted = 0_usize;
-        let mut positions_degraded = None;
+        let mut pass = Pass {
+            hits,
+            cap: enrichment_file_cap(self.document_tracker.limits().max_documents),
+            started: Instant::now(),
+            attempted: 0,
+            positions_degraded: None,
+            steps: StepBudget::new(),
+            steps_spent: false,
+            source: source_rule.map(|rule| SourcePass::new(rule, hits.len())),
+            outcomes: vec![None; hits.len()],
+        };
         let mut files: HashMap<&lsp_types::Uri, FileResolution> = HashMap::new();
-        let mut pass = source_rule.map(|rule| SourcePass::new(rule, hits.len()));
 
         for hit in hits {
             if files.contains_key(hit.uri) {
                 continue;
             }
-            let resolution = self.resolve_file(
-                hit.uri,
-                cap,
-                &mut attempted,
-                started,
-                &mut positions_degraded,
-                pass.as_mut().map(|pass| (pass, hits)),
-            );
-            let resolution = Box::pin(resolution).await;
+            let resolution = Box::pin(self.resolve_file(hit.uri, &mut pass)).await;
             files.insert(hit.uri, resolution);
         }
 
-        let outcomes = hits
-            .iter()
+        let mut name_paths = NamePathBudget::new(MAX_NAME_PATH_BYTES_PER_CALL);
+        let outcomes = std::mem::take(&mut pass.outcomes)
+            .into_iter()
+            .zip(hits)
             .enumerate()
-            .map(|(index, hit)| ItemResolution {
-                enclosing: match files.get(hit.uri) {
-                    Some(FileResolution::Tree(tree)) => outcome_for(tree, hit.range),
+            .map(|(index, (resolved, hit))| {
+                let mut enclosing = resolved.unwrap_or_else(|| match files.get(hit.uri) {
                     Some(FileResolution::Skipped(outcome)) => outcome.clone(),
-                    None => EnclosingSymbolOutcome::Unavailable {
+                    Some(FileResolution::Resolved) | None => EnclosingSymbolOutcome::Unavailable {
                         reason: UnavailableReason::RequestFailed,
                     },
-                },
-                source: pass.as_mut().map(|pass| pass.take(index)),
+                });
+                name_paths.apply(&mut enclosing);
+                ItemResolution {
+                    enclosing,
+                    source: pass.source.as_mut().map(|source| source.take(index)),
+                }
             })
             .collect();
 
         let files_enriched = files
             .values()
-            .filter(|file| matches!(file, FileResolution::Tree(_)))
+            .filter(|file| matches!(file, FileResolution::Resolved))
             .count();
-        let cut_short = files.values().any(|file| {
-            matches!(
-                file,
-                FileResolution::Skipped(EnclosingSymbolOutcome::NotComputed {
-                    reason: NotComputedReason::FileCap | NotComputedReason::Deadline
-                })
-            )
-        });
+        let cut_short = pass.steps_spent
+            || name_paths.cut
+            || files.values().any(|file| {
+                matches!(
+                    file,
+                    FileResolution::Skipped(EnclosingSymbolOutcome::NotComputed {
+                        reason: NotComputedReason::FileCap | NotComputedReason::Deadline
+                    })
+                )
+            });
         Resolution {
             outcomes,
             summary: EnrichmentSummary {
@@ -554,32 +811,24 @@ impl Translator {
                 files_skipped: files.len().saturating_sub(files_enriched),
                 cut_short,
             },
-            positions_degraded,
+            positions_degraded: pass.positions_degraded,
         }
     }
 
     /// Resolves one file's symbol tree. The URI is the server's text, so it
     /// is validated against the workspace roots before the file is opened.
-    async fn resolve_file<'a>(
-        &self,
-        uri: &lsp_types::Uri,
-        cap: usize,
-        attempted: &mut usize,
-        started: Instant,
-        positions_degraded: &mut Option<PositionDegradation>,
-        mut source: Option<(&mut SourcePass<'a>, &'a [Hit<'a>])>,
-    ) -> FileResolution {
-        if *attempted >= cap {
+    async fn resolve_file(&self, uri: &lsp_types::Uri, pass: &mut Pass<'_>) -> FileResolution {
+        if pass.attempted >= pass.cap {
             return not_computed(NotComputedReason::FileCap);
         }
-        let remaining = ENRICHMENT_DEADLINE.saturating_sub(started.elapsed());
+        let remaining = ENRICHMENT_DEADLINE.saturating_sub(pass.started.elapsed());
         if remaining.is_zero() {
             return not_computed(NotComputedReason::Deadline);
         }
         let Ok(path) = self.parse_file_uri(uri).await else {
             return not_computed(NotComputedReason::OutOfWorkspace);
         };
-        *attempted = attempted.saturating_add(1);
+        pass.attempted = pass.attempted.saturating_add(1);
 
         let lookup = async {
             let doc = self
@@ -591,26 +840,23 @@ impl Translator {
             let stamp = self.document_tracker.stamp(doc.path(), doc.server_id());
             let FetchedSymbols { doc, ctx, response } = self.fetch_document_symbols(doc).await?;
             let tree = symbol_tree(response, &ctx, doc.uri()).await;
-            if let Some((pass, hits)) = source.as_mut() {
-                let file = SourceFile {
-                    tracker: &self.document_tracker,
-                    path: doc.path(),
-                    server: doc.server_id(),
-                    stamp,
-                };
-                let in_file = hits.iter().enumerate().filter(|(_, hit)| hit.uri == uri);
-                pass.fill_file(&file, &tree, in_file);
-            }
-            Ok((tree, ctx.positions_degraded()))
+            let file = SourceFile {
+                tracker: &self.document_tracker,
+                path: doc.path(),
+                server: doc.server_id(),
+                stamp,
+            };
+            pass.fill_file(uri, &file, &tree);
+            Ok(ctx.positions_degraded())
         };
         match tokio::time::timeout(remaining, lookup).await {
             Err(_elapsed) => FileResolution::Skipped(EnclosingSymbolOutcome::Unavailable {
                 reason: UnavailableReason::TimedOut,
             }),
             Ok(Err(error)) => FileResolution::Skipped(skipped_outcome_for(&error)),
-            Ok(Ok((tree, degraded))) => {
-                *positions_degraded = (*positions_degraded).max(degraded);
-                FileResolution::Tree(tree)
+            Ok(Ok(degraded)) => {
+                pass.positions_degraded = pass.positions_degraded.max(degraded);
+                FileResolution::Resolved
             }
         }
     }
@@ -676,7 +922,116 @@ mod contextual_tests {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use super::super::dto::Position2D;
     use super::*;
+
+    fn name_path(outcome: &EnclosingSymbolOutcome) -> Vec<&str> {
+        match outcome {
+            EnclosingSymbolOutcome::Resolved(symbol) => {
+                symbol.name_path.iter().map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn nested(depth: u32) -> Symbol {
+        let mut current = symbol(&format!("s{depth}"), (1, 1), (9, 1));
+        for level in (1..depth).rev() {
+            let mut outer = symbol(&format!("s{level}"), (1, 1), (9, 1));
+            outer.children = Some(vec![current]);
+            current = outer;
+        }
+        current
+    }
+
+    #[test]
+    fn test_a_deep_name_path_keeps_the_outermost_and_the_innermost_names() {
+        let symbols = [nested(10)];
+        let index = SymbolIndex::hierarchical(&symbols);
+
+        let outcome = index
+            .locate(&point(2), &mut StepBudget::new())
+            .unwrap()
+            .outcome();
+
+        assert_eq!(
+            name_path(&outcome),
+            ["s1", "\u{2026}", "s5", "s6", "s7", "s8", "s9", "s10"]
+        );
+    }
+
+    #[test]
+    fn test_items_past_the_name_path_budget_keep_their_innermost_name() {
+        let symbols = [nested(3)];
+        let index = SymbolIndex::hierarchical(&symbols);
+        let mut budget = NamePathBudget::new(7);
+        let mut outcomes: Vec<EnclosingSymbolOutcome> = (0..3)
+            .map(|_| {
+                index
+                    .locate(&point(2), &mut StepBudget::new())
+                    .unwrap()
+                    .outcome()
+            })
+            .collect();
+
+        for outcome in &mut outcomes {
+            budget.apply(outcome);
+        }
+
+        assert_eq!(name_path(&outcomes[0]), ["s1", "s2", "s3"]);
+        assert_eq!(name_path(&outcomes[1]), ["s3"]);
+        assert_eq!(name_path(&outcomes[2]), ["s3"]);
+        assert!(budget.cut);
+    }
+
+    fn symbol(name: &str, from: (u32, u32), to: (u32, u32)) -> Symbol {
+        let range = Range {
+            start: Position2D::at(from.0, from.1),
+            end: Position2D::at(to.0, to.1),
+        };
+        Symbol {
+            name: name.to_owned(),
+            kind: 12,
+            range,
+            selection_range: range,
+            children: None,
+        }
+    }
+
+    fn point(line: u32) -> Range {
+        Range {
+            start: Position2D::at(line, 2),
+            end: Position2D::at(line, 3),
+        }
+    }
+
+    #[test]
+    fn test_resolving_many_items_does_not_scan_every_sibling() {
+        let symbols: Vec<Symbol> = (1..=40_000)
+            .map(|line| symbol("s", (line, 1), (line, 9)))
+            .collect();
+        let index = SymbolIndex::hierarchical(&symbols);
+        let mut budget = StepBudget::new();
+
+        for line in 30_001..=40_000 {
+            let located = index.locate(&point(line), &mut budget).unwrap();
+            assert_matches!(located.outcome(), EnclosingSymbolOutcome::Resolved(_));
+        }
+
+        assert!(MAX_RESOLVE_STEPS - budget.0 <= 20_000, "{}", budget.0);
+    }
+
+    #[test]
+    fn test_items_past_the_step_budget_are_not_located() {
+        let mut symbols = vec![symbol("wide", (1, 1), (2_000, 1))];
+        symbols.extend((2..=1_000).map(|line| symbol("s", (line, 1), (line, 2))));
+        let index = SymbolIndex::hierarchical(&symbols);
+        let mut budget = StepBudget(10);
+
+        assert!(index.locate(&point(1_500), &mut budget).is_none());
+    }
 
     #[test]
     fn test_enrichment_file_cap() {

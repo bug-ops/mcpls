@@ -15,8 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::dto::{Location, Range};
-use super::enclosing::{Containment, EnclosingSymbolOutcome, Hit, descend_path, outcome_for};
-use super::symbols::DocumentSymbolTree;
+use super::enclosing::{Hit, Located};
 use crate::bridge::notifications::DocumentStamp;
 use crate::bridge::state::{DocumentTracker, ExcerptError, ExcerptLimits};
 use crate::config::ServerId;
@@ -31,10 +30,10 @@ const ITEM_MAX_BYTES: NonZeroUsize = NonZeroUsize::MIN.saturating_add(16 * 1024 
 /// Most bytes of `included` text one call may return (64 KiB).
 const CALL_BUDGET_BYTES: usize = 64 * 1024;
 
-/// Most bytes of document text one call may examine while cutting (16 MiB),
-/// so many cuts deep into one long line cannot make the call cost
-/// `cuts x line length`.
-const MAX_SCANNED_BYTES_PER_CALL: usize = 16 * 1024 * 1024;
+/// Most bytes of document text one call may examine while cutting or searching
+/// for identifiers (16 MiB), so repeated work on one long line cannot make the
+/// call cost `repetitions x line length`.
+pub(super) const MAX_SCANNED_BYTES_PER_CALL: usize = 16 * 1024 * 1024;
 
 /// Most distinct spans one call cuts; later new spans are `call_budget`, so a
 /// call with many tiny spans cannot make unbounded cuts.
@@ -216,29 +215,38 @@ impl<'a> SourcePass<'a> {
         }
     }
 
-    /// Cuts the source of `hits` (index, hit), all in `file` and in item order.
-    pub(super) fn fill_file(
+    /// Cuts the source of item `index`, a `hit` in `file` located at
+    /// `located`; items are filled in order.
+    pub(super) fn fill(
         &mut self,
         file: &SourceFile<'_>,
-        tree: &DocumentSymbolTree,
-        hits: impl Iterator<Item = (usize, &'a Hit<'a>)>,
+        index: usize,
+        hit: &'a Hit<'a>,
+        located: &Located<'_, '_>,
     ) {
-        for (index, hit) in hits {
-            let outcome = self.outcome_for_hit(file, tree, index, hit);
-            if let Some(slot) = self.outcomes.get_mut(index) {
-                *slot = outcome;
-            }
+        let outcome = self.outcome_for_hit(file, index, hit, located);
+        self.set(index, outcome);
+    }
+
+    /// Records why item `index` has no source.
+    pub(super) fn skip(&mut self, index: usize, reason: SourceSkipReason) {
+        self.set(index, SourceOutcome::skipped(reason));
+    }
+
+    fn set(&mut self, index: usize, outcome: SourceOutcome) {
+        if let Some(slot) = self.outcomes.get_mut(index) {
+            *slot = outcome;
         }
     }
 
     fn outcome_for_hit(
         &mut self,
         file: &SourceFile<'_>,
-        tree: &DocumentSymbolTree,
         index: usize,
         hit: &'a Hit<'a>,
+        located: &Located<'_, '_>,
     ) -> SourceOutcome {
-        let Some(span) = self.span_of(tree, hit) else {
+        let Some(span) = self.span_of(hit, located) else {
             return SourceOutcome::skipped(SourceSkipReason::NoSpan);
         };
         match self.seen.get(&(hit.uri, span)) {
@@ -286,35 +294,22 @@ impl<'a> SourcePass<'a> {
         }
     }
 
-    fn span_of(&self, tree: &DocumentSymbolTree, hit: &Hit<'_>) -> Option<Range> {
+    fn span_of(&self, hit: &Hit<'_>, located: &Located<'_, '_>) -> Option<Range> {
         match self.rule {
-            SpanRule::EnclosingBody => match outcome_for(tree, hit.range) {
-                EnclosingSymbolOutcome::Resolved(symbol) => Some(symbol.range),
-                _ => None,
-            },
-            SpanRule::Definition => definition_span(tree, hit.range).or(hit.target_range),
+            SpanRule::EnclosingBody => located.enclosing_range(),
+            SpanRule::Definition => located.definition_span(hit.range).or(hit.target_range),
         }
     }
 }
 
-/// The `range` of the innermost hierarchical symbol whose `selection_range`
-/// contains `item`, descending by the enclosing-symbol sibling rule; a flat
-/// symbol list never matches.
-fn definition_span(tree: &DocumentSymbolTree, item: &Range) -> Option<Range> {
-    let DocumentSymbolTree::Hierarchical(symbols) = tree else {
-        return None;
-    };
-    descend_path(symbols, *item, Containment::Whole)
-        .filter(|symbol| Containment::Whole.admits(&symbol.selection_range, item))
-        .last()
-        .map(|symbol| symbol.range)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::path::PathBuf;
 
     use super::super::dto::Symbol;
+    use super::super::enclosing::{EnclosingSymbolOutcome, StepBudget, SymbolIndex};
+    use super::super::symbols::DocumentSymbolTree;
     use super::*;
     use crate::bridge::{Position2D, ResourceLimits};
 
@@ -341,6 +336,20 @@ mod tests {
         tracker.open(path.clone(), text.to_owned()).unwrap();
         tracker.set_synced_version_for_test(&path, &server, 1);
         (path, server)
+    }
+
+    fn fill_file<'a>(
+        pass: &mut SourcePass<'a>,
+        file: &SourceFile<'_>,
+        tree: &DocumentSymbolTree,
+        hits: impl Iterator<Item = (usize, &'a Hit<'a>)>,
+    ) {
+        let index = SymbolIndex::new(tree);
+        let mut steps = StepBudget::new();
+        for (position, hit) in hits {
+            let located = index.locate(hit.range, &mut steps).unwrap();
+            pass.fill(file, position, hit, &located);
+        }
     }
 
     fn tracker() -> DocumentTracker {
@@ -377,7 +386,8 @@ mod tests {
         let b_hits = hits(&b_hits_uri, &b_ranges);
         let mut pass = SourcePass::new(SpanRule::EnclosingBody, 5);
 
-        pass.fill_file(
+        fill_file(
+            &mut pass,
             &SourceFile {
                 tracker: &tracker,
                 path: &a,
@@ -387,7 +397,8 @@ mod tests {
             &a_tree,
             a_hits.iter().enumerate(),
         );
-        pass.fill_file(
+        fill_file(
+            &mut pass,
             &SourceFile {
                 tracker: &tracker,
                 path: &b,
@@ -442,9 +453,11 @@ mod tests {
         let inner_range = inner.range;
         for symbols in [vec![outer.clone(), inner.clone()], vec![inner, outer]] {
             let tree = DocumentSymbolTree::Hierarchical(symbols);
-            assert_eq!(definition_span(&tree, &item), Some(inner_range));
+            let index = SymbolIndex::new(&tree);
+            let located = index.locate(&item, &mut StepBudget::new()).unwrap();
+            assert_eq!(located.definition_span(&item), Some(inner_range));
             assert_eq!(
-                outcome_for(&tree, &item),
+                located.outcome(),
                 EnclosingSymbolOutcome::Resolved(crate::bridge::EnclosingSymbol {
                     name_path: vec!["B".to_owned()],
                     kind: 12,
@@ -488,7 +501,8 @@ mod tests {
         let all_hits = hits(&all_hits_uri, &ranges);
         let mut pass = SourcePass::new(SpanRule::EnclosingBody, all_hits.len());
 
-        pass.fill_file(
+        fill_file(
+            &mut pass,
             &SourceFile {
                 tracker: &tracker,
                 path: &path,
@@ -546,7 +560,8 @@ mod tests {
         let all_hits = hits(&all_hits_uri, &ranges);
         let mut pass = SourcePass::new(SpanRule::EnclosingBody, all_hits.len());
 
-        pass.fill_file(
+        fill_file(
+            &mut pass,
             &SourceFile {
                 tracker: &tracker,
                 path: &path,
@@ -578,7 +593,8 @@ mod tests {
         let all_hits = hits(&all_hits_uri, &ranges);
         let mut pass = SourcePass::new(SpanRule::EnclosingBody, all_hits.len());
 
-        pass.fill_file(
+        fill_file(
+            &mut pass,
             &SourceFile {
                 tracker: &tracker,
                 path: &path,
@@ -591,7 +607,7 @@ mod tests {
 
         let outcomes: Vec<SourceOutcome> =
             (0..all_hits.len()).map(|index| pass.take(index)).collect();
-        assert!(matches!(outcomes[255], SourceOutcome::Included { .. }));
+        assert_matches!(outcomes[255], SourceOutcome::Included { .. });
         assert_eq!(
             outcomes[256],
             SourceOutcome::skipped(SourceSkipReason::CallBudget)

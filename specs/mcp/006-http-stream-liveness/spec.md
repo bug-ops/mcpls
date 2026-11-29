@@ -53,7 +53,7 @@ time, without ending the session.
 | FR-004 | THE SYSTEM SHALL scope pending probes to the session that sent them, so an answer posted in one session never keeps another session's stream alive | must |
 | FR-005 | THE SYSTEM SHALL forward an error response without an `id`, and every other client message, unchanged | must |
 | FR-006 | THE forwarding task SHALL never wait on an unbounded send to the HTTP layer. A probe is queued ahead of buffered messages and delivered when the outbound buffer has room; the deadline runs from the probe tick, so a client that stalls and drains within the deadline keeps its stream | must |
-| FR-007 | WHEN the stream that mirrors `rmcp`'s primary common channel times out THE SYSTEM SHALL, after dropping its receiver, close the session's standalone stream in `rmcp` on a detached, time-bounded task so stale shadow streams are cleared and the client's reconnected GET becomes the primary; a shadow timeout SHALL drop only its own stream | must |
+| FR-007 | THE SYSTEM SHALL hold at most one standalone GET stream per session, latest wins: a newer GET, or a resume of the common channel, SHALL revoke the previous stream and drop its `rmcp` receiver before the new one is opened. Request-wise (POST response) resumes are untouched. A common-channel resume that fails still ends the previous stream; the next GET recovers. Requests `rmcp` rejects by header or protocol validation never revoke (#1008, breaking) | must |
 | FR-008 | THE SYSTEM SHALL probe a resume only when its `Last-Event-ID` names the common channel (`<index>` form, not `<index>/<request>`) | must |
 | FR-009 | THE embedder and the CLI SHALL be able to switch probing off (`StreamLiveness::Disabled`, `--http-stream-liveness off`, `MCPLS_HTTP_STREAM_LIVENESS`) for clients that ignore server `ping` requests; interval and deadline are non-zero typed values configurable only through `HttpConfig` | must |
 
@@ -66,11 +66,11 @@ time, without ending the session.
 - Implementation: `crates/mcpls-core/src/transport/liveness.rs`; wiring in
   `CappedSessionManager` (`transport.rs`).
 - Probe ids are `mcpls-liveness-<n>` (per-session counter); `rmcp`'s own server ids are numeric.
-- Primary/shadow tracking mirrors `rmcp`'s `resume_or_shadow_common`. A task clears its primary
-  marker before dropping the inner receiver, and the role is decided after the inner call
-  returns, so a sequential reconnect cannot leave a promoted primary tracked as a shadow.
-  Two concurrent GETs on one session can invert the mirror; a chained inversion can leave a live
-  shadow stream that is never kicked. Both are rare and end when the client reconnects.
+- One stream per session (`transport/standalone_slot.rs`): without it `rmcp` keeps up to 32 idle
+  shadow streams per session, each pinning a connection permit, so a few sessions could take every
+  permit (#1008). The slot holds the stream weakly, so a disconnected client still drops its
+  receiver. Two clients that share one session id displace each other, and whoever holds the id can
+  take over its stream (it can also `DELETE` the session).
 - `EventId` classification relies on `rmcp`'s `Display` rendering; a unit test pins the format.
 
 ## 4. Success Criteria
@@ -80,6 +80,7 @@ time, without ending the session.
 | SC-001 | A GET stream whose client never answers ends within interval + deadline, even when nothing polls the outer stream |
 | SC-002 | A client that answers keeps its stream open across several intervals (real-socket test) |
 | SC-003 | `--http-stream-liveness off` disables probing and the flag parses with its env var |
+| SC-007 | A second GET on a session ends the first; many sessions each opening many GET streams leave a new client's `initialize` answered (#1008) |
 
 ## 5. Stateless Listen Lease (#551)
 

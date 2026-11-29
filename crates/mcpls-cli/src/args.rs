@@ -151,6 +151,9 @@ pub struct Args {
 
     /// Output logs as JSON (for structured logging)
     ///
+    /// Without this flag, text logs are coloured only when stderr is a
+    /// terminal and `NO_COLOR` is unset or empty.
+    ///
     /// Via `MCPLS_LOG_JSON`, accepted values are `1`/`0`, `true`/`false`,
     /// `yes`/`no`, `y`/`n`, and `on`/`off` (case-insensitive).
     #[arg(long, default_value = "false", env = "MCPLS_LOG_JSON", value_parser = parse_bool_flag)]

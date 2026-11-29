@@ -204,6 +204,7 @@ THEN node_modules is excluded from the search and this nested package.json does 
 | A relative `workspace.roots` entry in an explicitly-named config | Resolved against that config file's own directory, then canonicalized |
 | A relative `workspace.roots` entry in the auto-discovered global/user config | Resolved against the process's current working directory instead (not tied to a particular project) |
 | A workspace root that does not exist on disk | `Error::InvalidConfig` naming the missing root and the base directory it was resolved against |
+| A workspace root that exists but is not a directory | The load fails with `ConfigError::WorkspaceRootNotDirectory`, naming the root (breaking, #1003) |
 | `workspace.roots` entry is an empty string | Rejected explicitly (`Path::is_relative()` is `true` for an empty path and would otherwise silently resolve to the base directory unchanged) |
 | Project marker exists only inside `node_modules`/`target`/`.git`/etc. | Not found — these directories are excluded from the recursive walk entirely (not merely deprioritized) |
 | Project marker exists at a depth beyond `heuristics_max_depth` | Not found; increasing `heuristics_max_depth` (default 10, maximum 64) finds it |
