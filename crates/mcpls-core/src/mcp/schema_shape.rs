@@ -89,7 +89,7 @@ impl DescriptionCap {
 /// catch it, so such a first sentence is rewritten at its source.
 fn ends_sentence(text: &str) -> bool {
     let text = text.trim_end();
-    let stop = text.strip_suffix(')').unwrap_or(text);
+    let stop = text.trim_suffix(')');
     stop.ends_with(['.', '!', '?'])
         && !ABBREVIATIONS.iter().any(|abbreviation| {
             stop.strip_suffix(abbreviation)

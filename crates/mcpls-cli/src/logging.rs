@@ -170,7 +170,7 @@ where
 /// order, is copied as is. `None` when a literal cannot be decoded.
 fn escape_json_strings(line: &str) -> Option<Cow<'_, str>> {
     // The line terminator is the formatter's own, not text a server controls.
-    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body = line.trim_suffix('\n');
     if !body.contains('\\') && !body.chars().any(needs_control_escape) {
         return Some(Cow::Borrowed(line));
     }

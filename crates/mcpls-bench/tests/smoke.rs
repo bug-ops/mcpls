@@ -4,10 +4,9 @@
 //! the e2e CI job runs it with `--run-ignored ignored-only`.
 
 #![cfg(unix)]
-#![allow(
+#![expect(
     clippy::unwrap_used,
     clippy::expect_used,
-    missing_docs,
     reason = "test code; a panic is the failure signal"
 )]
 

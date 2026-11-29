@@ -2,7 +2,7 @@
 //!
 //! This module provides a synchronous MCP client that spawns the mcpls binary
 //! and communicates via stdio using the JSON-RPC 2.0 protocol.
-#![allow(
+#![expect(
     dead_code,
     reason = "shared by integration_tests and ra_e2e; each calls a subset"
 )]

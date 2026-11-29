@@ -2487,7 +2487,7 @@ pub(super) fn file_url(path: &Path) -> Option<Url> {
 #[cfg(windows)]
 fn windows_rooted_path_to_file_url(path: &Path) -> Option<Url> {
     let path_str = path.to_string_lossy();
-    let stripped = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+    let stripped = path_str.trim_prefix(r"\\?\");
     let mut file_url = Url::parse("file:///").ok()?;
     file_url.path_segments_mut().ok()?.clear().extend(
         stripped

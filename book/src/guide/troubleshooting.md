@@ -42,7 +42,7 @@ xattr -d com.apple.quarantine /path/to/mcpls
 
 ### Failed to compile
 
-Building from source needs Rust 1.99 or later:
+Building from source needs Rust 1.100 or later:
 
 ```bash
 rustup update stable

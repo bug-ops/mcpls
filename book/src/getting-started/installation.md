@@ -5,7 +5,7 @@ In this chapter you install the `mcpls` binary and at least one language server.
 ## Prerequisites
 
 - A project in a language that has a language server, such as Rust, Python, TypeScript, Go or C/C++.
-- A terminal. Building from source needs Rust 1.99 or later.
+- A terminal. Building from source needs Rust 1.100 or later.
 
 ## Install mcpls
 

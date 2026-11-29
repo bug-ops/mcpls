@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the minimum supported Rust version is 1.100 (#968).
+- Cargo builds from a checkout deny lint warnings via `.cargo/config.toml` (#941).
 - **Breaking:** `Location.uri` is `LocationUri`; `LocationsResult`, `Diagnostic` and `McpConfig` gain fields, and `diagnostics_from_cache_entry` takes the workspace roots (#977, #979, #995, #1037).
 - **Breaking:** `handle_references` and the hierarchy handlers return `Indexed<..>` (#1019, #1037).
 - **Breaking:** `ResourceUriError` variants are reworked and hold bounded payloads (#958, #1037).
@@ -54,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Docker image contains the real `mcpls` binary, not the dummy dependency-cache build (#1039).
 - Rename and references right after server start wait for project enumeration instead of returning a partial result (#1016, #1037).
 - A load that keeps reporting past 60 s still fails rename retryably (#1018, #1037).
 - A request the server rejects during a load is resent after it or fails retryably (#1017, #1037).

@@ -1277,7 +1277,7 @@ const fn is_powershell_dash(c: char) -> bool {
 /// a positional argument.
 fn powershell_argument(arg: &str) -> Option<PowerShellArgument<'_>> {
     let rest = arg.strip_prefix(is_powershell_prefix)?;
-    let rest = rest.strip_prefix(is_powershell_dash).unwrap_or(rest);
+    let rest = rest.trim_prefix(is_powershell_dash);
     let (name, value) = rest
         .split_once([':', '='])
         .map_or((rest, None), |(name, value)| (name, Some(value)));
@@ -1693,7 +1693,7 @@ impl OperandGrammar {
     }
 
     fn read_cluster<'a>(&self, arg: &'a str, dir: &mut WorkingDir) -> Result<Read<'a>, Stop> {
-        let cluster = arg.strip_prefix(['-', '+']).unwrap_or(arg);
+        let cluster = arg.trim_prefix(['-', '+']);
         let mut values = 0_usize;
         for (offset, letter) in cluster.char_indices() {
             let rest = cluster
@@ -1962,7 +1962,7 @@ const MAX_IMPORT_LIST_BYTES: usize = 1024;
 /// Whether the rest of a perl `-d` cluster is empty, `t`, or a debugger
 /// module (`:Mod`, `t:Mod`).
 fn is_debugger_spec(rest: &str) -> bool {
-    let rest = rest.strip_prefix('t').unwrap_or(rest);
+    let rest = rest.trim_prefix('t');
     rest.is_empty() || rest.strip_prefix(':').is_some_and(is_module_spec)
 }
 
@@ -1970,7 +1970,7 @@ fn is_debugger_spec(rest: &str) -> bool {
 /// into code: an optional `-`, a module name and an optional `=import,list`,
 /// which perl quotes itself.
 fn is_module_spec(value: &str) -> bool {
-    let spec = value.strip_prefix('-').unwrap_or(value);
+    let spec = value.trim_prefix('-');
     let (module, imports) = spec.split_once('=').unwrap_or((spec, ""));
     if imports.len() > MAX_IMPORT_LIST_BYTES {
         return false;
@@ -2017,17 +2017,16 @@ fn is_interpreter(stem: &str, name: &str) -> bool {
     {
         rest = shorter;
     }
-    let version = rest.strip_prefix('w').unwrap_or(rest);
+    let version = rest.trim_prefix('w');
     version
-        .strip_prefix('-')
-        .unwrap_or(version)
+        .trim_prefix('-')
         .chars()
         .all(|c| c.is_ascii_digit() || c == '.')
 }
 
 /// Whether `text` is `^[0-9]+(\.[0-9]+)?[smhd]?$`, a `timeout` duration.
 fn is_duration(text: &str) -> bool {
-    let number = text.strip_suffix(['s', 'm', 'h', 'd']).unwrap_or(text);
+    let number = text.trim_suffix(['s', 'm', 'h', 'd']);
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     match number.split_once('.') {
         Some((whole, fraction)) => digits(whole) && digits(fraction),

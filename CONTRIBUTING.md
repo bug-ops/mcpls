@@ -10,7 +10,7 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 ### Prerequisites
 
-- Rust 1.99+ (Edition 2024)
+- Rust 1.100+ (Edition 2024)
 - [cargo-nextest](https://nexte.st/) for running tests: `cargo install cargo-nextest`
 - A language server for testing (e.g., rust-analyzer)
 
@@ -36,6 +36,16 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
    ```bash
    cargo clippy --all-targets --all-features -- -D warnings
    ```
+
+### Warnings Fail the Build
+
+`.cargo/config.toml` sets `build.warnings = "deny"`, so a local build fails on compiler and Clippy warnings, as CI does. While your work is still in progress, allow them for a single command:
+
+```bash
+cargo check --config 'build.warnings="warn"'
+```
+
+Keep both sets of quotes: Cargo rejects an unquoted `warn`. The same flag works with `cargo build`, `cargo clippy` and `cargo test`. Fix all warnings before you open a pull request.
 
 ## Development Workflow
 

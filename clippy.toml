@@ -1,7 +1,7 @@
 # Clippy configuration
 # See: https://doc.rust-lang.org/clippy/configuration.html
 
-msrv = "1.99"
+msrv = "1.100"
 cognitive-complexity-threshold = 25
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
