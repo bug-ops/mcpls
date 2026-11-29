@@ -1793,10 +1793,9 @@ fn start_listen_lease(context: &SubscriptionContext) {
 /// Reports a path `resources/list` leaves out. A network path is expected to
 /// have no resource URI; any other failure is not.
 fn log_unlisted_path(path: &Path, error: &ResourceUriError) {
-    const SKIPPED: &str = "Skipping path in list_resources (make_uri failed)";
     match error {
         ResourceUriError::HostPath(_) => {
-            tracing::debug!(path = %path.display(), %error, "{SKIPPED}");
+            tracing::debug!(path = %path.display(), %error, "Skipping path in list_resources (make_uri failed)");
         }
         ResourceUriError::InvalidPath(_)
         | ResourceUriError::MissingScheme(_)
@@ -1804,7 +1803,7 @@ fn log_unlisted_path(path: &Path, error: &ResourceUriError) {
         | ResourceUriError::UrlParse(_)
         | ResourceUriError::NotAFilePath(_)
         | ResourceUriError::ClientPath(_) => {
-            tracing::warn!(path = %path.display(), %error, "{SKIPPED}");
+            tracing::warn!(path = %path.display(), %error, "Skipping path in list_resources (make_uri failed)");
         }
     }
 }
