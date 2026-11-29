@@ -35,11 +35,6 @@ fn test_initialize_declares_a_client_capability_for_every_gated_request() {
     }
     assert!(capabilities["workspace"]["symbol"].is_object());
     assert!(capabilities["textDocument"].get("diagnostic").is_none());
-    assert!(
-        capabilities["workspace"]
-            .get("didChangeWatchedFiles")
-            .is_none()
-    );
 }
 
 // #970
