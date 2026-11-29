@@ -260,7 +260,7 @@ jobs:
         run: cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --run-ignored ignored-only -E 'kind(test)'
 
   msrv:
-    name: MSRV check (1.99)
+    name: MSRV check (1.100)
     needs: detect-changes
     if: needs.detect-changes.outputs.run-full-ci == 'true'
     runs-on: ubuntu-latest
@@ -271,13 +271,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
-          toolchain: "1.99"
+          toolchain: "1.100"
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
-          shared-key: "msrv"
+          shared-key: "msrv-1.100"
       - name: cargo check (MSRV)
         env:
-          RUSTUP_TOOLCHAIN: "1.99"
+          RUSTUP_TOOLCHAIN: "1.100"
         run: cargo check --workspace --all-targets --all-features --locked
 
   docs:
@@ -383,6 +383,7 @@ jobs:
     # global env; linting is enforced by the dedicated clippy job.
     env:
       RUSTFLAGS: ""
+      CARGO_BUILD_WARNINGS: warn
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable

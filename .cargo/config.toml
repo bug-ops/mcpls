@@ -1,0 +1,4 @@
+[build]
+# Deny lint warnings locally, like CI does (-D warnings). Not part of the fingerprint.
+# WIP escape hatch: cargo check --config 'build.warnings="warn"'
+warnings = "deny"

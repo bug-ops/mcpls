@@ -48,7 +48,7 @@ Cross-cutting concerns (CLI argument parsing, signal handling, transport-level s
 
 ## II. Technology Stack
 
-- **Language**: Rust 1.99+ (MSRV enforced in `Cargo.toml` as `rust-version = "1.99"`)
+- **Language**: Rust 1.100+ (MSRV enforced in `Cargo.toml` as `rust-version = "1.100"`)
 - **Edition**: 2024 edition
 - **Primary dependencies**:
   - `tokio` 1.53+ — async runtime
@@ -69,6 +69,7 @@ All features must have tests that pass before merge. Testing standards:
 - **Framework**: `cargo nextest` for parallel test execution; `rstest` for parametrized tests
 - **Minimum coverage**: All new public APIs and bridge translation logic require tests
 - **Integration testing**: End-to-end stack tests preferred over mocks for critical paths (position encoding, document tracking, notification caching)
+- **Warnings**: Local Cargo builds deny warnings (`[build] warnings = "deny"` in `.cargo/config.toml`)
 - **Pre-commit checklist**: All of the following must pass:
   ```bash
   cargo +nightly fmt --all -- --check

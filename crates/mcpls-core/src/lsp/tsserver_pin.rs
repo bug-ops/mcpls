@@ -163,7 +163,7 @@ pub struct TypescriptVersionParams {
 /// typescript-language-server@5`, `deno run npm:typescript-language-server` or
 /// `node .../typescript-language-server/lib/cli.mjs`.
 fn mentions_server(arg: &str) -> bool {
-    let arg = arg.strip_prefix(NPM_SPECIFIER_PREFIX).unwrap_or(arg);
+    let arg = arg.trim_prefix(NPM_SPECIFIER_PREFIX);
     Path::new(arg)
         .components()
         .any(|part| part.as_os_str().to_string_lossy().starts_with(SERVER_STEM))

@@ -7,6 +7,9 @@ on:
 
 permissions: {}
 
+env:
+  CARGO_BUILD_WARNINGS: warn
+
 jobs:
   advisories:
     name: Advisories
