@@ -10,7 +10,7 @@ tags:
   - release
   - competitor-gap
 created: 2026-10-19
-status: draft
+status: implemented
 related:
   - "[[constitution]]"
   - "[[mcp/001-mcp-tool-surface-and-routing/spec|mcp-tool-surface-and-routing]]"
@@ -37,7 +37,7 @@ related:
 ### Problem Statement
 
 Registry clients and MCP-aware IDEs use the official MCP server registry for discovery and
-installation. A registry search for mcpls returns nothing. Comparable LSP-to-MCP bridges publish a
+installation. Before this feature a registry search for mcpls returned nothing. Comparable LSP-to-MCP bridges publish a
 registry manifest in their repository and keep its version current on each release.
 
 mcpls ships through `cargo install mcpls`, the `scripts/install.sh` and `scripts/install.ps1`
@@ -136,7 +136,7 @@ THEN none exist, so none enables untrusted-workspace mode or any other trust-rel
 | FR-016 | THE release preparation procedure SHALL include the manifest version bump alongside the other version-bearing files | must |
 | FR-017 | THE registry publication job SHALL skip pre-release tags (tags containing `-`) | must |
 | FR-018 | THE publishing client SHALL be pinned to a release tag and verified with its Sigstore bundle before it runs | must |
-| FR-019 | THE registry publication job SHALL ship disabled until a maintainer confirms the first public publication; enabling it is a deliberate follow-up change | must |
+| FR-019 | THE registry publication job SHALL ship disabled until a maintainer confirms the first public publication; enabling it is a deliberate follow-up change. Done: the job was enabled before 0.10.0, the first listed release | must |
 
 ### Documentation
 
@@ -197,7 +197,6 @@ THEN none exist, so none enables untrusted-workspace mode or any other trust-rel
 
 ### Ask first
 
-- Publishing the first registry entry (a public, hard-to-reverse action): remove the `false &&` guard of the `publish-registry` job only after confirmation.
 - Adding any further registry channel (OCI image, `mcpb` bundle) or any new third-party action to the release workflow.
 - Changing the registry server name or namespace.
 
@@ -218,8 +217,9 @@ THEN none exist, so none enables untrusted-workspace mode or any other trust-rel
 > - Transport: stdio only.
 > - Image host, volume mounts and language-server bundling no longer apply.
 
-> [!question] Open items
-> - [NEEDS CLARIFICATION: when to enable `publish-registry` (first public publication); tracked as a follow-up issue.]
+> [!success] First publication
+> The `publish-registry` job is enabled. The official registry lists `io.github.bug-ops/mcpls` 0.10.0
+> with its `cargo` package, published 2026-11-15 (SC-001, checked 2026-11-30).
 
 ## 10. See Also
 

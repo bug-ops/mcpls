@@ -17,7 +17,13 @@ MCP Registry name: `mcp-name: io.github.bug-ops/mcpls`
 cargo install mcpls
 ```
 
-Prebuilt binaries and installer scripts are described in the [installation chapter](https://bug-ops.github.io/mcpls/getting-started/installation.html). You also need at least one language server, such as rust-analyzer.
+Prebuilt binaries, installer scripts and the `ghcr.io/bug-ops/mcpls` container image (from 0.11.0) are described in the [installation chapter](https://bug-ops.github.io/mcpls/getting-started/installation.html). You also need at least one language server, such as rust-analyzer.
+
+> [!IMPORTANT]
+> Building with `cargo install` needs Rust 1.100 or later.
+
+> [!NOTE]
+> Upgrading from 0.10? Read [Upgrading to 0.11](https://bug-ops.github.io/mcpls/reference/upgrading.html): some tool results and defaults changed.
 
 ## Usage
 
@@ -40,7 +46,7 @@ Rust projects work with no configuration. For other languages, see [Minimal Conf
 
 ## Features
 
-- 31 tools: hover, definition, references, diagnostics, rename, code actions, call and type hierarchies, selection and folding ranges, and more
+- 31 tools: hover, definition, references, diagnostics, rename (including file create, rename and delete operations), code actions, call and type hierarchies, selection and folding ranges, and more
 - Symbol-name addressing, `restart_server` and `get_tool_support`, which reports per-server support and indexing status for fanned-out tools
 - `workspace_symbol_search` fans out to every eligible language server and tags each symbol with its server; `get_completions` returns at most 100 ranked items
 - Location tools accept `context: "enclosing_symbol"` or `"symbol_source"` to attach the enclosing symbol or its bounded source text

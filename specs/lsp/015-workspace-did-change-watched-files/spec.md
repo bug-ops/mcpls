@@ -11,7 +11,7 @@ tags:
   - file-watching
   - competitor-gap
 created: 2026-11-06
-status: approved
+status: implemented
 related:
   - "[[constitution]]"
   - "[[lsp/001-lsp-server-lifecycle-and-respawn/spec|lsp/001-lsp-server-lifecycle-and-respawn]]"
@@ -42,14 +42,15 @@ related:
 > files still present, manifest changes unapplied) until it is restarted with `restart_server`.
 > This spec requires that mcpls can report on-disk changes to the servers that asked for them,
 > bounded in memory and event rate, contained to the workspace, per-server routed, and disabled
-> disabled in untrusted-workspace mode. Decided (Section 9) and implemented: an automatic,
+> in untrusted-workspace mode. Decided (Section 9) and implemented: an automatic,
 > registration-gated watcher on native file events, with no MCP tool.
 
 > [!success] Implementation status (2026-11-30)
 > Implemented for #889. Verified on macOS, including live runs against real servers (SC-001).
 > The Linux (per-directory) performance criterion (SC-010) was verified in a Linux VM; the
-> Windows backend was not run locally and relies on CI. Section 1 describes the state before the
-> change.
+> Windows backend was not run live. Unit tests of the feature pass in CI on Linux, macOS and
+> Windows; the process-level acceptance tests are Unix only. Section 1 describes the state before
+> the change.
 
 ## 1. Overview
 
@@ -333,7 +334,9 @@ THEN memory held for pending events never exceeds the bound
 
 ### Open verification
 
-- [ ] SC-008: passed locally on macOS; Linux and Windows are left to CI
+- [ ] SC-008: the tests pass in CI on Linux, macOS and Windows (main at 58ce09a7), but the
+  criterion is not met as written: the native-watcher engine test and the process-level acceptance
+  tests (`lifecycle_acceptance`, Unix only) wait on wall-clock time, not on an injected clock
 - [x] SC-010: passed. 50,101 of 50,101 directories watched in 0.60, 1.28 and 1.23 s (three runs,
   from registration to the full inotify watch count, 0.1 s polling), with neither the 65,536 cap
   nor the system limits reached. Hover during enumeration was served at p50 1.4 to 7.1 ms, p95 100

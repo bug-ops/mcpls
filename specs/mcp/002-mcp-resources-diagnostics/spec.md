@@ -22,6 +22,12 @@ related:
 > **Type**: enhancement
 > **Priority**: P3
 
+> [!note] Dormant servers (amended by #975)
+> Reading the diagnostics resource of a file whose server is dormant fails with the retryable error
+> `-32055` and does not start the server; subscriptions treat it like a server that is still
+> initializing, and an idle stop publishes one update per subscribed file
+> ([[lsp/017-on-demand-server-start-and-idle-stop/spec|lsp/017]] FR-008, FR-011).
+
 ## 1. Overview
 
 ### Problem Statement
@@ -83,7 +89,7 @@ SO THAT my implementation can be event-driven rather than polling-based.
 | ID | Category | Requirement |
 |----|----------|-------------|
 | NFR-001 | Performance | Zero extra LSP round-trips: use the existing notification pump output |
-| NFR-002 | Compatibility | rmcp crate must expose resource registration and `notifications/resources/updated` send API — verify before implementation (rmcp 3.5.1 currently used) |
+| NFR-002 | Compatibility | rmcp crate must expose resource registration and `notifications/resources/updated` send API — verify before implementation (rmcp 3.5.1 at the time) |
 | NFR-003 | Performance | Steady-state publishes for already-seen files cost no filesystem call (memo hit); a cold burst is bounded by 8 parallel canonicalizations rather than one per publish in sequence (#550) |
 
 ## 5. See Also

@@ -29,15 +29,15 @@ The codebase is organized into four modules that match the four-block spec numbe
 - **`lsp/`** — LSP client: spawns server processes, manages JSON-RPC 2.0 over stdin/stdout, handles lifecycle (initialize → shutdown)
 - **`mcp/`** — MCP server (via `rmcp` crate): defines 31 tools (hover, definition, references, diagnostics, rename and `prepare_rename`, document and range format, call and type hierarchy, document highlights, signature help, implementation/type-definition/declaration, inlay hints, `restart_server`, etc.), dispatches tool calls to the bridge
 - **`bridge/`** — protocol translation layer:
-  - `translator/` — core MCP→LSP request/response mapping (organized into submodules: diagnostics, navigation, routing, symbols, call_hierarchy, assist, edits, respawn, characterization, clock, dto, encoding_ctx)
+  - `translator/` — core MCP→LSP request/response mapping, one submodule per tool family or cross-cutting concern (navigation, edits, diagnostics, symbols, hierarchies, routing, restart, respawn, on-demand start, file-change flushing, ...)
   - `state.rs` — lazy document state tracking (textDocument/didOpen sent on first access)
   - `encoding.rs` — position conversion: MCP uses 1-based lines/columns, LSP uses 0-based
   - `notifications.rs` — caches push-based LSP notifications (diagnostics, log messages) for polling via MCP tools
 
 Cross-cutting concerns (CLI argument parsing, signal handling, transport-level shutdown) live in `mcpls-cli` and `mcpls-core`'s top-level modules under the `runtime` block:
 
-- **`runtime/`** — what `serve_with` drives after configuration is resolved: `pump.rs` (diagnostics pump and its restart wiring), `startup.rs` (background server startup and settling), `shutdown.rs` (post-transport cleanup)
-- **`transport/`** — the stdio and HTTP runners; HTTP is split into `config.rs`, `allowlist.rs`, `session_manager.rs`, `body.rs`, `shutdown.rs` (signal registration) plus `connection_io.rs`, `lease.rs` and `liveness.rs`
+- **`runtime/`** — what `serve_with` drives after configuration is resolved: `pump.rs` (diagnostics pump and its restart wiring), `startup.rs` (background server startup and settling), `shutdown.rs` (post-transport cleanup), `untrusted.rs` (untrusted-workspace planning), `file_watch/` and `disk_sweep.rs` (reporting on-disk changes), `idle_stop.rs` (stopping idle servers)
+- **`transport/`** — the stdio and HTTP runners; HTTP is split into `config.rs`, `allowlist.rs`, `request_filter.rs`, `session_manager.rs`, `standalone_slot.rs`, `body.rs`, `shutdown.rs` (signal registration) plus `connection_io.rs`, `lease.rs` and `liveness.rs`
 
 **Non-negotiable design constraints:**
 
@@ -58,6 +58,7 @@ Cross-cutting concerns (CLI argument parsing, signal handling, transport-level s
   - `anyhow` — error handling
   - `clap` — CLI argument parsing
   - `toml` — configuration file parsing
+  - `notify`, `globset` — native file events and watcher globs
   - `tracing` — structured logging
 
 No in-memory database; no external services required for core functionality (LSP servers are spawned as child processes, not external services).
@@ -74,8 +75,12 @@ All features must have tests that pass before merge. Testing standards:
   ```bash
   cargo +nightly fmt --all -- --check
   cargo clippy --all-targets --all-features --workspace -- -D warnings
+  python3 scripts/check-tracing-messages.py
+  scripts/test-check-tracing-messages.sh
   cargo nextest run --workspace --all-features --lib --bins
   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+  cargo check -p mcpls --locked
+  cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
   ```
 
 ## IV. Code Style

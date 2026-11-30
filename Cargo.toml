@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Andrei G. <k05h31@gmail.com>"]
@@ -27,7 +27,7 @@ ignore = "0.4"
 jiff = { version = "1.0", default-features = false, features = ["serde", "std"] }
 libc = "0.2"
 lsp-types = { package = "gen-lsp-types", version = "=0.11.0" }
-mcpls-core = { path = "crates/mcpls-core", version = "0.10.0" }
+mcpls-core = { path = "crates/mcpls-core", version = "0.11.0" }
 nix = { version = "0.32", default-features = false, features = ["user"] }
 notify = "9.0"
 predicates = "3.1"

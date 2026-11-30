@@ -34,9 +34,9 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 012 | [[lsp/012-client-publish-diagnostics-capability/spec\|client-publish-diagnostics-capability]] | bug | P1 | implemented (FR-013..FR-015: #979) | #665; #969, #970, #971 (declared capabilities); #1005; #979 |
 | 013 | [[lsp/013-diagnostics-publish-burst-drops/spec\|diagnostics-publish-burst-drops]] | bug | P2 | implemented (per-client publish mailbox, lost files read evicted) | #704 |
 | 014 | [[lsp/014-dropped-publish-diagnostics-frame-stale-cache/spec\|dropped-publish-diagnostics-frame-stale-cache]] | bug | P2 | implemented (lost publish evicts its file or the server's files; marks bounded per server, #869; `BoundedUri` 16 KiB, #874; bound checked once at construction via `TryFrom<Uri>` and `DecodedPublish`, FR-020, #908) | #863; #868; #869; #874; #908 |
-| 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | approved; implemented (Linux and Windows pending CI; Linux 50,000-directory criterion verified in a Linux VM) | #889; #1051 |
-| 016 | [[lsp/016-doctor-command/spec\|doctor-command]] | enhancement | P3 | implemented (Windows pending CI) | #976 |
-| 017 | [[lsp/017-on-demand-server-start-and-idle-stop/spec\|on-demand-server-start-and-idle-stop]] | enhancement | P3 | implemented (Windows pending CI) | #975 |
+| 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | implemented (CI on Linux, macOS, Windows; Linux 50,000-directory criterion verified in a Linux VM; SC-008 clock clause open) | #889; #1051 |
+| 016 | [[lsp/016-doctor-command/spec\|doctor-command]] | enhancement | P3 | implemented | #976 |
+| 017 | [[lsp/017-on-demand-server-start-and-idle-stop/spec\|on-demand-server-start-and-idle-stop]] | enhancement | P3 | implemented | #975 |
 
 ## mcp
 
@@ -60,7 +60,7 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 016 | [[mcp/016-reject-unknown-tool-arguments/spec\|reject-unknown-tool-arguments]] | enhancement | P3 | implemented | #705 |
 | 017 | [[mcp/017-bounded-client-string-echoes/spec\|bounded-client-string-echoes]] | enhancement (hardening) | P3 | implemented (`ResourceUriError` variants: #958) | #749; #958; #1033 (FR-019, FR-020) |
 | 018 | [[mcp/018-bounded-tool-inputs-and-results/spec\|bounded-tool-inputs-and-results]] | enhancement (retroactive) | P3 | implemented | #519, #606, #607, #730; #845 (FR-013), #848 (FR-014..FR-016); #857 (FR-017, undecodable stdio requests); #930, #932 (FR-018, `WorkspaceQuery` and typed input errors); #971, #998, #1007 |
-| 019 | [[mcp/019-mcp-registry-listing/spec\|mcp-registry-listing]] | research (competitor-gap) | P4 | implemented (publish-registry job disabled until first publication is confirmed) | #813; #843; #990 (FR-022) |
+| 019 | [[mcp/019-mcp-registry-listing/spec\|mcp-registry-listing]] | research (competitor-gap) | P4 | implemented (publish-registry enabled; 0.10.0 listed) | #813; #843; #990 (FR-022) |
 | 020 | [[mcp/020-tool-usage-skill/spec\|tool-usage-skill]] | enhancement | P3 | implemented | #980 |
 | 021 | [[mcp/021-operator-tool-selection/spec\|operator-tool-selection]] | enhancement | P3 | implemented | #995 |
 | 022 | [[mcp/022-compact-location-paths/spec\|compact-location-paths]] | enhancement | P3 | implemented | #977 |

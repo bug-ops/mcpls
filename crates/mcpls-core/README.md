@@ -14,15 +14,18 @@ User documentation: <https://bug-ops.github.io/mcpls/>. API documentation: <http
 
 ```toml
 [dependencies]
-mcpls-core = "0.10"
+mcpls-core = "0.11"
 ```
 
 Enable the `transport-http` feature to serve over Streamable HTTP:
 
 ```toml
 [dependencies]
-mcpls-core = { version = "0.10", features = ["transport-http"] }
+mcpls-core = { version = "0.11", features = ["transport-http"] }
 ```
+
+> [!IMPORTANT]
+> Requires Rust 1.100 or later. 0.11 has breaking API changes since 0.10; the [changelog](https://github.com/bug-ops/mcpls/blob/main/CHANGELOG.md) lists each one.
 
 ## Usage
 
@@ -49,7 +52,8 @@ async fn main() {
 - TOML configuration, server discovery by project markers, and trust controls (untrusted launcher, open-then-verify file access)
 - Cancellation of in-flight tool calls, forwarded to the language server as `$/cancelRequest`
 - Opt-in `symbol_source` context for location results, bounded per item and per call
-- `doctor`: a one-shot check of the configured language servers
+- `doctor`: a one-shot check of the configured language servers, as a serializable `DoctorReport`
+- Tool selection, workspace-relative location URIs and a built-in tool-usage skill
 - Fan-out workspace symbol search across all eligible servers, with per-server outcomes and indexing status
 - stdio and optional HTTP transports; stdio requests over 4 MiB or undecodable are answered with `-32600` or `-32700`; an oversized LSP frame (10-256 MiB) fails only its own request
 

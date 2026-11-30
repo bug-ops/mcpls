@@ -41,6 +41,11 @@ related:
 > accepts any `AsyncWrite`/`AsyncRead` pair rather than only `ChildStdin`/`ChildStdout` (#396,
 > already reflected in `transport.rs`'s own doc comment cited above) — source-compatible for every
 > production caller, so no FR change was needed for it here.
+>
+> **Amended by #975**: a server with `start = "on_demand"` is not spawned at startup (it amends the
+> "every configured server" wording below), and a server with `idle_stop_seconds` is stopped when
+> idle and started again by the next request that needs it; see
+> [[lsp/017-on-demand-server-start-and-idle-stop/spec|lsp/017]].
 
 ## 1. Overview
 

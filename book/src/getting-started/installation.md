@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/bug-ops/mcpls/main/scripts/install.
 irm https://raw.githubusercontent.com/bug-ops/mcpls/main/scripts/install.ps1 | iex
 ```
 
-On Linux and macOS, `MCPLS_INSTALL_DIR` changes the target directory and `MCPLS_VERSION` selects a release tag such as `v0.10.0` instead of the latest.
+On Linux and macOS, `MCPLS_INSTALL_DIR` changes the target directory and `MCPLS_VERSION` selects a release tag such as `v0.11.0` instead of the latest.
 
 Verify the install:
 
@@ -49,6 +49,14 @@ cd mcpls
 cargo install --path crates/mcpls-cli
 ```
 
+A build from a checkout treats every compiler and lint warning as an error, because the repository's `.cargo/config.toml` sets `build.warnings = "deny"`. If a toolchain newer than the one you tested reports a new warning and stops the build, relax the setting for that run:
+
+```bash
+cargo install --path crates/mcpls-cli --config 'build.warnings="warn"'
+```
+
+`cargo install mcpls` from crates.io does not read that file.
+
 **MCP Registry.** mcpls is described by a `server.json` manifest for the official MCP registry under the name `io.github.bug-ops/mcpls`. The registry package is the crates.io crate, so registry-aware clients install it with `cargo install mcpls` and start the `mcpls` binary over stdio. The manifest sets no arguments or environment variables; language servers still have to be installed separately.
 
 **Manual download.** Download the archive for your platform from [GitHub Releases](https://github.com/bug-ops/mcpls/releases/latest). Each archive has a `.sha256` file next to it and a build-provenance attestation. The checksum comes from the same build as the archive, so prefer the attestation:
@@ -66,7 +74,9 @@ gh attestation verify mcpls-x86_64-unknown-linux-gnu.tar.gz --repo bug-ops/mcpls
 | Windows | x86_64 | `mcpls-x86_64-pc-windows-msvc.zip` |
 | Windows | ARM64 | `mcpls-aarch64-pc-windows-msvc.zip` |
 
-**Docker.** Releases after 0.10.0 publish `ghcr.io/bug-ops/mcpls` for `linux/amd64` and `linux/arm64`; 0.10.0 and earlier have no image. The `latest` tag moves only when the highest stable version tag in git publishes its image. If the release of that tag fails, `latest` stays on an earlier image, even when an older version line is released afterwards. Each release, including a pre-release, is also tagged with its version without the `v` prefix.
+### Docker
+
+Releases after 0.10.0 publish `ghcr.io/bug-ops/mcpls` for `linux/amd64` and `linux/arm64`; 0.10.0 and earlier have no image. The `latest` tag moves only when the highest stable version tag in git publishes its image. If the release of that tag fails, `latest` stays on an earlier image, even when an older version line is released afterwards. Each release, including a pre-release, is also tagged with its version without the `v` prefix.
 
 The image carries a build-provenance attestation. Replace `<version>` with the release you use:
 

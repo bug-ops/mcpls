@@ -7,7 +7,7 @@ tags:
   - lsp
   - cli
 created: 2026-11-29
-status: in-progress
+status: implemented
 related:
   - "[[lsp/016-doctor-command/spec]]"
   - "[[lsp/016-doctor-command/plan]]"
@@ -16,12 +16,12 @@ related:
 # Implementation Tasks: `mcpls doctor`
 
 > [!note] Verification
-> Verified locally on macOS. Windows runtime behavior and the MSRV 1.99 build were not run; CI covers them.
+> Verified locally on macOS; CI on main then passed the Windows tests and the MSRV build (1.99 at the time).
 
 ## Progress
 
 - [x] T001: Shared startup assembly and doctor library function
-- [ ] T002: CLI subcommand, JSON output and user documentation
+- [x] T002: CLI subcommand, JSON output and user documentation
 
 ## T001: Shared startup assembly and doctor library function
 
@@ -38,7 +38,7 @@ related:
 
 **Spec reference**: [[lsp/016-doctor-command/spec]] FR-005, FR-006
 **Acceptance criteria**:
-- [ ] CLI tests pass on all platforms (pending CI: Windows not run)
+- [x] CLI tests pass on all platforms (CI on Linux, macOS and Windows; the tests that run a fake server are Unix only)
 - [x] CLI reference updated
 **Dependencies**: T001
 **Files**: `crates/mcpls-cli/src/{args,main}.rs`, `crates/mcpls-cli/tests/doctor.rs`, `book/src/reference/cli.md`

@@ -135,7 +135,7 @@ No MCP or Rust public API change. Internal surface:
 | System | Direction | Protocol | Notes |
 |--------|-----------|----------|-------|
 | rmcp `ToolRouter` / `Tool` | read and write | in-process | `route.attr.input_schema` and `output_schema` are replaced, `Arc::make_mut` avoids touching rmcp's thread-local cache |
-| schemars `Transform` | use | in-process | Already a direct dependency (`schemars = "1.2"` with `chrono04`); no new dependency |
+| schemars `Transform` | use | in-process | Already a direct dependency (`schemars = "1.2"`; the `chrono04` feature it had at the time went away with `chrono`, #944); no new dependency |
 | Golden snapshot and prefix tests | consume | in-process | Both read `list_all()`; both pass unchanged in structure once the snapshot is regenerated |
 | E2E `tools/list` and `structuredContent` validation | consume | stdio | Existing `test_e2e_tool_call_returns_structured_content_matching_output_schema` proves the shaped `outputSchema` still validates real results (NFR-001) |
 

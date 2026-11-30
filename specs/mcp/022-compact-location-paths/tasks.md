@@ -16,7 +16,7 @@ related:
 # Implementation Tasks: Compact location results with relative paths
 
 > [!note] Verification
-> Verified locally on macOS. Windows runtime behavior and the MSRV 1.99 build were not run; CI covers them.
+> Verified locally on macOS; CI on main then passed the Windows tests and the MSRV build (1.99 at the time).
 
 ## Progress
 

@@ -7,88 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-30
+
 ### Security
 
 - Server-proposed edits on a workspace root or its ancestors, or inside `.git`, are refused (#971, #1027).
+- The HTTP transport rejects repeated `Host`/`Origin` headers, disallowed absolute-form authorities and `DELETE` of unknown sessions (#1010, #1027).
 - Name-addressed calls and non-UTF-16 position conversion no longer cost quadratic CPU on long lines (#974, #994, #1027).
-- The HTTP transport rejects a repeated `Host` or `Origin` (400), a disallowed absolute-form authority (403) and `DELETE` of an unknown session (404) (#1010, #1027).
-- Unix lifeline helpers use the server's `PATH` after the system directories, so untrusted mode's sanitized `PATH` covers them (#1001, #1027).
+- Unix lifeline helpers search the server's `PATH` after system directories, so untrusted mode's sanitized `PATH` covers them (#1001, #1027).
 
 ### Added
 
-- Releases publish a multi-arch `ghcr.io/bug-ops/mcpls` image with a provenance attestation, and CI builds the Dockerfile and checks its version (#1040, #1044, #1062).
-- Language servers are told about files created, changed and deleted on disk (`workspace/didChangeWatchedFiles`), except rust-analyzer by default and untrusted mode; `client_file_watching` overrides the default (#889, #1061).
-- `[[lsp_servers]] start = "on_demand"` starts a server on first use and `idle_stop_seconds` stops an idle one (#975, #1061).
-- `mcpls doctor` checks that configured language servers resolve, start and support the tools, as a JSON report (#976, #1037).
-- `[mcp] tools` enables or disables tools by name (#995, #1037).
-- `[mcp] location_format = "relative"` returns location URIs relative to a stated workspace root (#977, #1037).
+- `mcpls doctor` reports as JSON whether configured language servers resolve, start and support the tools (#976, #1037).
+- `[[lsp_servers]]` options `start = "on_demand"` and `idle_stop_seconds` start servers on first use and stop idle ones (#975, #1061).
+- Language servers receive `workspace/didChangeWatchedFiles` (not rust-analyzer by default, never in untrusted mode); `client_file_watching` overrides it (#889, #1061).
+- `[mcp] tools` enables or disables tools by name, and `[mcp] location_format = "relative"` returns root-relative URIs (#977, #995, #1037).
 - Diagnostics carry `source`, `tags`, `code_description_href` and related information (#979, #1037).
-- A tool-usage skill is served over the Skills extension and listed in `resources/list` (#980, #1037).
-- `get_references` and the hierarchy walks report `indexing_in_progress` (#1019, #1037).
+- Result fields: `indexing_in_progress` on references and hierarchies, `kind_filtered_out` on symbol search, `not_started` routes in `get_tool_support` (#970, #1002, #1019, #1027, #1037).
 - `get_server_logs` and `get_server_messages` name the sending server, accept `server` and buffer per server (#1011, #1027).
-- `get_tool_support` reports `not_started` routes with the server and the reason (#1002, #1027).
-- `workspace_symbol_search` reports `kind_filtered_out` (#970, #1027).
-- A diagnostics resource template and a one-hour `ttlMs` on `tools/list` and `server/discover` (#988, #993, #1027).
+- A tool-usage skill (Skills extension), a diagnostics resource template and a one-hour `ttlMs` on `tools/list` and `server/discover` (#980, #988, #993, #1027, #1037).
 - `NotificationCache::forget_file` (#1000, #1027).
+- Releases publish an attested multi-arch `ghcr.io/bug-ops/mcpls` image (#1040, #1044, #1062).
 - A weekly CI job builds and tests against a freshly resolved lockfile (#1014, #1027).
 
 ### Changed
 
 - **Breaking:** the minimum supported Rust version is 1.100 (#968, #1045).
-- Cargo builds from a checkout deny lint warnings via `.cargo/config.toml` (#941, #1045).
-- **Breaking:** `LspServerConfig` gains `start`, `idle_stop_seconds` and `client_file_watching`, and `NotStartedReason` gains `OnDemand` (#889, #975, #1061).
-- Dependencies: `notify` 9 (native file events) and `globset` (watcher globs); `deny.toml` excepts CC0-1.0 for `notify` and BSL-1.0 for `xxhash-rust` (#889, #1061).
-- **Breaking:** `Location.uri` is `LocationUri`; `LocationsResult`, `Diagnostic` and `McpConfig` gain fields, and `diagnostics_from_cache_entry` takes the workspace roots (#977, #979, #995, #1037).
-- **Breaking:** `handle_references` and the hierarchy handlers return `Indexed<..>` (#1019, #1037).
-- **Breaking:** `ResourceUriError` variants are reworked and hold bounded payloads (#958, #1037).
-- **Breaking:** `ToolRouter::{resolve,catch_all_for,has_language}` take `&LanguageId` (#957, #1037).
-- **Breaking:** twelve public error and reason enums are `#[non_exhaustive]`, as are the new `InitializeOutcome`, `CoverageStatus` and `DiagnosticTagKind` (#962, #1037).
-- Declaring diagnostic tag support makes pyright report unused, unreachable and deprecated code as `hint` diagnostics (#979, #1037).
-- **Breaking:** a panic in blocking work is re-raised instead of returned as an error, and `BackgroundTask` gains variants (#956, #1037).
-- Merged `workspace_symbol_search` ranks in-workspace and exact-name matches before applying `limit` (#1004, #1037).
-- Tool descriptions are shorter, and the client declares diagnostic related information, tags and rule links (#979, #980, #1037).
 - **Breaking:** `rename_symbol` and code actions return create, rename and delete file operations; `changes` is `Vec<WorkspaceChange>`, `unsupported_file_operation` is removed and `shadowed_by_changes` is renamed `shadowed` (#971, #1027).
 - **Breaking:** the HTTP transport keeps one standalone GET stream per session; a newer one ends the previous one (#1008, #1027).
-- **Breaking:** formatting without options keeps the file's indentation; `tab_size` and `insert_spaces` are `Option` and the format handlers take `IndentationRequest` (#1007, #1027).
-- **Breaking:** `LogEntry` and `ServerMessage` gain `server` and use `jiff::Timestamp`; the log and message accessors take a server filter (#944, #1011, #1027).
-- **Breaking:** a workspace root that names a regular file is rejected at load (#1003, #1027).
-- **Breaking:** `Utf16Column::at_byte` is removed from the public API (#994, #1027).
-- `get_completions` and `get_signature_help` bound documentation and report `truncated` (#998, #1027).
-- **Breaking:** Resource URIs are spelled as the template expands (reserved characters percent-encoded); clients comparing URIs as strings must use that form (#988, #1027).
+- **Breaking:** formatting without options keeps the file's indentation; `tab_size` and `insert_spaces` are `Option` and format handlers take `IndentationRequest` (#1007, #1027).
 - **Breaking:** `get_server_logs` and `get_server_messages` return the newest `limit` entries, oldest first (#1011, #1027).
-- Since the rmcp 3.11 update, `prompts/list` and `completion/complete` answer `-32601` (#992, #1027).
-- Dependencies: `rmcp` 3.12, `rstest` 0.29, `process-wrap` 11; `chrono` and the RUSTSEC-2026-0543 ignore are removed (#944, #959, #960, #961, #1027).
+- **Breaking:** resource URIs are percent-encoded as the template expands; clients comparing URIs as strings must use that form (#988, #1027).
+- **Breaking:** a workspace root that names a regular file is rejected at load (#1003, #1027).
+- **Breaking:** public API fields: `LspServerConfig`, `LocationsResult`, `Diagnostic`, `McpConfig`, `LogEntry` and `ServerMessage` gain fields, the last two use `jiff::Timestamp`, and `Location.uri` is `LocationUri` (#889, #944, #975, #977, #979, #995, #1011, #1027, #1037, #1061).
+- **Breaking:** public API signatures: reference and hierarchy handlers return `Indexed<..>`, `diagnostics_from_cache_entry` takes workspace roots, log accessors take a server filter, `ToolRouter` lookups take `&LanguageId`, and `Utf16Column::at_byte` is removed (#957, #977, #994, #1011, #1019, #1027, #1037).
+- **Breaking:** public enums: error and reason enums are `#[non_exhaustive]`, `ResourceUriError` variants are reworked, and `NotStartedReason` and `BackgroundTask` gain variants (#956, #958, #962, #975, #1037, #1061).
+- **Breaking:** a panic in blocking work is re-raised instead of returned as an error (#956, #1037).
+- `workspace_symbol_search` ranks in-workspace and exact-name matches before applying `limit` (#1004, #1037).
+- `get_completions` and `get_signature_help` bound documentation and report `truncated` (#998, #1027).
+- Tool descriptions are shorter, and the added diagnostic tag support makes pyright report unused, unreachable and deprecated code as `hint` diagnostics (#979, #980, #1037).
+- `prompts/list` and `completion/complete` answer `-32601` since the rmcp 3.11 update (#992, #1027).
+- Cargo builds from a checkout deny warnings via `.cargo/config.toml` (#941, #1045).
+- Dependencies: `rmcp` 3.12, `process-wrap` 11, `rstest` 0.29; `notify` and `globset` added, `jiff` replaces `chrono` (#889, #944, #959, #960, #961, #1027, #1061).
 
 ### Fixed
 
-- Filtering file changes against large watcher registrations is fast and runs off the async workers (#1051, #1062).
-- The release semver gate runs on its pinned toolchain (#1041, #1062).
-- The Docker image contains the real `mcpls` binary, not the dummy dependency-cache build (#1039, #1045).
-- Rename and references wait until pyright reports the end of source enumeration (#1028, #1061).
-- Subscriptions on network-share files receive resource updates (#1034, #1061).
-- `skills/get` no longer echoes an unbounded invalid URI (#1033, #1061).
-- TypeScript 7 `get_references` without the declaration omits the other declarations of overloaded and merged symbols (#1029, #1061).
-- Rename and references right after server start wait for project enumeration instead of returning a partial result (#1016, #1037).
-- A load that keeps reporting past 60 s still fails rename retryably (#1018, #1037).
-- A request the server rejects during a load is resent after it or fails retryably (#1017, #1037).
-- Readiness signals read during startup, restart and respawn apply before the first request (#1017, #1037).
-- TypeScript 7 `get_references` without the declaration keeps imports, re-exports and implementations (#973, #1037).
-- Symbol and container names in ambiguity candidates and `resolved_symbol` are bounded (#1021, #1037).
-- `resources/list` no longer lists UNC files that cannot be read (#1020, #1037).
-- `mcpls-core` builds against `rmcp` 3.12 (#954, #1027).
-- Call hierarchy works with `typescript-language-server`, and a client capability is declared for every request mcpls sends (#969, #970, #1027).
-- Rename, references and hierarchy requests are re-sent when the server started loading meanwhile; rename fails retryably if it is still loading (#972, #1027).
-- `get_code_actions` sends the overlapping diagnostics, restoring TypeScript and clangd quick fixes (#1005, #1027).
-- `prepare_rename` reports TypeScript rejections as `not_renameable` (#1009, #1027).
+- Rename, references and hierarchy requests wait for or retry across server loading instead of returning partial results, including pyright enumeration (#972, #1016, #1017, #1018, #1028, #1027, #1037, #1061).
+- TypeScript: call hierarchy works with `typescript-language-server`, and TypeScript 7 `get_references` without the declaration omits every declaration but keeps imports, re-exports and implementations (#969, #973, #1029, #1027, #1037, #1061).
+- `get_code_actions` sends overlapping diagnostics, restoring TypeScript and clangd quick fixes (#1005, #1027).
 - Deleted or moved files are closed in language servers and their resource subscribers are notified (#1000, #1027).
-- Enclosing-symbol resolution is bounded, and symbol names and `name_path` in results are bounded (#978, #983, #1027).
+- Network-share files receive subscription updates, and unreadable UNC files are no longer listed (#1020, #1034, #1037, #1061).
+- Symbol names, enclosing-symbol resolution, ambiguity candidates and invalid-URI errors in results are bounded (#978, #983, #1021, #1033, #1027, #1037, #1061).
+- Error reporting: `prepare_rename` TypeScript rejections, directory `file_path` and name addressing of locals (#1009, #1012, #1013, #1027).
 - `resources/list` pagination no longer duplicates or skips entries (#955, #1027).
-- A directory passed as `file_path` is reported as not a regular file (#1012, #1027).
-- The name-addressing error no longer says a local or parameter is not defined (#1013, #1027).
-- `serverInfo.description` describes the server (#990, #1027).
-- Text logs carry no ANSI colours when stderr is not a terminal or `NO_COLOR` is set (#999, #1027).
-- `cargo deny` passes again: `deny.toml` ignores RUSTSEC-2026-0543 (`chrono`) and `url` is updated to 2.5.9 (#942, #945, #1037).
-- The `mcpls-bench` forced-kill process-tree test no longer races the `setsid` escapee on Linux (#943, #945, #1037).
+- `serverInfo.description` describes the server, and text logs omit ANSI colours without a terminal or with `NO_COLOR` (#990, #999, #1027).
+- Filtering file changes against large watcher registrations is fast and runs off the async workers (#1051, #1062).
+- The Docker image contains the real `mcpls` binary (#1039, #1045).
+- Build and CI: `mcpls-core` builds against `rmcp` 3.12, the release semver gate uses its pinned toolchain, `cargo deny` passes and a flaky process-tree test is fixed (#942, #943, #945, #954, #1027, #1037, #1041, #1062).
 
 ## [0.10.0] - 2026-11-15
 
@@ -1063,7 +1038,8 @@ Add to `~/.claude/mcp.json`:
 - Workspace auto-discovery
 - LSP server auto-detection and installation
 
-[Unreleased]: https://github.com/bug-ops/mcpls/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/bug-ops/mcpls/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/bug-ops/mcpls/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/bug-ops/mcpls/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/bug-ops/mcpls/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/bug-ops/mcpls/compare/v0.8.0...v0.9.0

@@ -10,7 +10,7 @@ tags:
   - lsp
   - lifecycle
 created: 2026-11-30
-status: approved
+status: implemented
 related:
   - "[[constitution]]"
   - "[[lsp/001-lsp-server-lifecycle-and-respawn/spec|lsp/001-lsp-server-lifecycle-and-respawn]]"
@@ -33,7 +33,8 @@ related:
 
 > [!success] Implementation status (2026-11-30)
 > Implemented. Verified on macOS (unit, acceptance and live runs over stdio and HTTP, real
-> pyright and rust-analyzer, doctor and untrusted mode). Linux and Windows rely on CI.
+> pyright and rust-analyzer, doctor and untrusted mode). Unit tests pass in CI on Linux, macOS and
+> Windows; the process-level acceptance tests are Unix only.
 
 ## 1. Overview
 

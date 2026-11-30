@@ -16,6 +16,12 @@ stdio needs no network, no authentication and no ports, which is why it is the d
 
 Each JSON-RPC message is one line, and mcpls accepts at most 4 MiB per line (the same cap as the HTTP request body), not counting the final newline. A larger request is skipped and answered with a `-32600` error that carries the request `id`, and the next line is read normally. mcpls logs a `WARN` naming the `id`, the line size and the limit. A request whose `id` is not an integer or a string, or is longer than 128 bytes, is answered with a `-32600` error without an `id`. Oversized notifications (no `id`) and client responses (no `method`) get no reply, and neither does a line whose `id` or `method` key is written with escape sequences, because mcpls does not recognize it. The limit is fixed and has no flag or config key. A line within the limit that does not decode is answered too: `-32700` for a request that is not JSON or nests too deeply, `-32600` for JSON that is not a message, both carrying the request `id`. See [Limits](limits.md#stdio-replies-to-requests-that-cannot-be-served).
 
+## What mcpls serves
+
+Over either transport, mcpls offers tools, [diagnostics resources](diagnostics.md#diagnostics-as-mcp-resources) with subscriptions, and the [tool-usage skill](../tools/overview.md#the-tool-usage-skill). It has no prompts and no argument completion, so `prompts/list` and `completion/complete` are answered with `-32601` (method not found).
+
+The tool list is fixed for the life of the process. On protocol version `2026-07-28` and later, `tools/list` and `server/discover` carry a `ttlMs` of one hour, so a client can cache them.
+
 ## HTTP (Streamable HTTP)
 
 With HTTP, mcpls binds a TCP address and serves MCP 2025-11-25 Streamable HTTP. Several clients can connect, and mcpls runs independently of them.

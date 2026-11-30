@@ -684,7 +684,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mcpls-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "dirs",
  "dunce",

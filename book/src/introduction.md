@@ -26,8 +26,9 @@ It starts the language servers it needs for your project, translates every quest
 - **Semantic navigation.** Jump to definitions, implementations, type definitions and declarations.
 - **Real diagnostics.** Read the errors and warnings the compiler or linter reports, not guesses.
 - **Safe refactoring.** Get a workspace-wide rename plan as a set of edits.
+- **Room to grow.** Start servers [only when they are needed](advanced/lifecycle.md#start-on-demand-and-stop-when-idle), [choose which tools](reference/config.md#tools) the assistant sees, and check a setup with [`mcpls doctor`](reference/cli.md#doctor).
 
-mcpls does not change your files. Tools such as `rename_symbol` and `format_document` return edits for the assistant to apply; every other tool is read-only.
+mcpls does not change your files. Tools such as `rename_symbol` and `format_document` return edits for the assistant to apply. Every tool is read-only except `restart_server`, which restarts language server processes.
 
 ## How this book is organized
 

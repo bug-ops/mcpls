@@ -57,7 +57,7 @@ Each file's diagnostics are also available as an MCP resource:
 lsp-diagnostics:///work/app/src/main.rs
 ```
 
-The URI uses an empty authority and the absolute path, percent-encoded. `resources/templates/list` offers the RFC 6570 template `lsp-diagnostics://{/path*}`: expand `path` as the list of the absolute path's segments (on Windows the first is the drive, such as `C:`), not as one string, so that `#`, `?` and `%` are encoded. Reading it returns JSON with the same fields as `get_cached_diagnostics`:
+The URI uses an empty authority and the absolute path, percent-encoded. `resources/templates/list` offers the RFC 6570 template `lsp-diagnostics://{/path*}`: expand `path` as the list of the absolute path's segments (on Windows the first is the drive, such as `C:`), not as one string, so that `#`, `?` and `%` are encoded. mcpls spells the URIs it sends the same way, with every reserved character percent-encoded (`/ws/@types/a+b.ts` becomes `lsp-diagnostics:///ws/%40types/a%2Bb.ts`), so a client that compares URIs as strings must use this form. Reading it returns JSON with the same fields as `get_cached_diagnostics`:
 
 | Field | Meaning |
 |-------|---------|
