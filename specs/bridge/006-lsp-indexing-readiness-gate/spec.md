@@ -219,7 +219,7 @@ Use EARS notation. Prefix with FR-NNN.
 | FR-013 | THE window SHALL answer whether work is open against one of two typed bases. Begun: a token counts while its `begin` is younger than 60 s, and a loading status while its status frame is younger than 60 s; reports do not refresh. Active: a token is refreshed by each `begin` or `report`, and a loading status counts while any status or `$/progress` frame is younger than 60 s. A `quiescent: true` reading ends the loading at once. The basis SHALL follow from the request class and SHALL NOT be chosen by the caller (#1018) | must |
 | FR-014 | FOR requests that answer and disclose, THE SYSTEM SHALL wait only while work is open on the Begun basis, and no longer than the call deadline (call start plus the indexing-ready timeout). The result is unsettled IF work is open on the Active basis at return, the deadline passed, the resend failed, the resend answered empty where the first answer was not (the first answer is kept), or the cold window of FR-016 had not elapsed (#1018, #1019) | must |
 | FR-015 | `rename_symbol` SHALL wait and decide on the Active basis: for the whole reporting load every call fails with the retryable `WorkspaceIndexing` at the deadline while work is open, and it succeeds only when no work is open at the final answer and the cold window has elapsed or a `quiescent: true` was read. A server silent for 60 s goes stale on both bases, so it never blocks rename forever (#1018). For every settled request, a server error answer received while load work is open (open on the request's basis at send, begun since the document was synced, or open now) is not returned: the request waits for idle on its basis and resends once. A server error while work is still open, or past the deadline, becomes the retryable `WorkspaceIndexing`; a server error with no work open, and operational errors (transport, timeout, cancellation), propagate (#1017) Rejections are classified on the Active basis while answer-and-disclose requests still wait on Begun, so references and hierarchy walks rejected during a long reporting load fail with `WorkspaceIndexing`. | must |
-| FR-016 | BEFORE the first send of a settled request THE SYSTEM SHALL wait until the earlier of the deadline and the end of the cold window, unless an authoritative `quiescent: true` was already read. The window is anchored at the moment the `initialized` notification has been written on the connection; the anchor is a typed value, pending or set, and the first set wins. WHILE it is pending the full window is waited from call start, so a missing anchor never means no wait. The rule applies to every server whose indexing policy is not disabled, whether or not it has sent a signal, and a respawned or restarted server is anchored by its own handshake. IF the deadline comes first the result is unsettled. This pre-send wait and the idle wait of FR-014 are separate bounds: the cold window SHALL NOT shorten the idle wait (#1016) | must |
+| FR-016 | BEFORE the first send of a settled request THE SYSTEM SHALL wait until the earlier of the deadline and the end of the cold window, unless an authoritative `quiescent: true` was already read. The window is anchored at the moment the `initialized` notification has been written on the connection; the anchor is a typed value, pending or set, and the first set wins. WHILE it is pending the full window is waited from call start, so a missing anchor never means no wait. The rule applies to every server whose indexing policy is not disabled, whether or not it has sent a signal, and a respawned or restarted server is anchored by its own handshake. IF the deadline comes first the result is unsettled. Amended by FR-020 to FR-023: the markers of a source enumeration can end this wait early or extend it. This pre-send wait and the idle wait of FR-014 are separate bounds: the cold window SHALL NOT shorten the idle wait (#1016) | must |
 | FR-017 | THE cold window (`COLD_WINDOW`) SHALL be 2 s. Measured through mcpls, pyright sends no `$/progress` during startup and rename (it does wrap each references request in its own begin and end pair), and its source enumeration ends at most 0.75 s after `initialized`, which leaves about 2.7 times headroom. Both figures were measured with a warm filesystem cache; a cold disk was not measured and falls under the residual limitations below. The anchor and the waits use the async runtime's clock, so paused-clock tests advance them. There is no configuration key; tests may set the window to zero through a crate-internal setting (#1016) | must |
 | FR-018 | WHEN a server's startup settles, lifecycle frames already read from it SHALL be applied to the indexing tracker before the server becomes visible to requests: the buffered frames are drained without blocking, through the same steps as the notification pump, under one cache lock that also sets the indexing policy. With no notification cache nothing is drained. The respawn and restart paths follow [[bridge/012-indexing-gate-after-restart/spec\|bridge/012]] FR-012 (#1017) | must |
 | FR-019 | WHEN a settled request that answers and discloses is unsettled THE SYSTEM SHALL set `indexing_in_progress` on its result ([[bridge/015-empty-result-index-coverage-caveat/spec\|bridge/015]] FR-015) and SHALL NOT turn it into an error, except as FR-015 states for a server error answer (#1019) | must |
@@ -228,8 +228,8 @@ Use EARS notation. Prefix with FR-NNN.
 > - A server that sends no readiness signal and takes longer than the cold window to enumerate its project can still return a partial answer.
 > - A server that is silent for 60 s while loading counts as having stopped reporting.
 > - A server that reports progress forever keeps `rename_symbol` failing; the escape hatch is `indexing = "disabled"` for that server, which also skips the cold window.
-> - There is no pyright-specific readiness marker; both limits of the time-based window remain for it (#1028).
-> - A `quiescent: true` that arrives during the pre-send sleep does not cut the cold window short, which can add up to 2 s to the first settled request (#1030).
+> - pyright's enumeration markers (FR-020) need its info-level log lines. When they are suppressed the fixed time-based window applies, with both of its limits.
+> - The pre-send wait wakes on load-window signals since #1028, so a `quiescent: true` read during it ends it (#1030; established from the code, with no dedicated test).
 
 #### Acceptance criteria (paused clock)
 
@@ -250,6 +250,43 @@ THEN get_references is not delayed and is flagged, and rename_symbol fails
 GIVEN a connection whose `initialized` was written at t = 0 and the default cold window
 WHEN a settled request is made at t = 0
 THEN nothing is sent before the earlier of t = 2 s and the deadline
+```
+
+### Source-enumeration markers (#1028)
+
+pyright reports no `$/progress` while it enumerates source files, so the load window also reads
+its `window/logMessage` lines. They affect only the pre-send wait of FR-016.
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-020 | THE load window SHALL read typed enumeration markers from `window/logMessage` of type info with at most 4 KiB: start (`Starting service instance "`), reload (`Reloading configuration file at `), level confirmation (lines printed while the configuration loads: `No include entries specified; assuming `, `Loading configuration file at `, `Loading pyproject.toml file at `, `Auto-excluding `, `Assuming Python version `) and end (exactly `No source files found.`, or `Found <1 to 20 digits> source file` or `source files`). Other levels and texts have no effect | must |
+| FR-021 | A start SHALL increment a count of open enumerations (at most 16, one per service instance) and an end SHALL decrement it. A reload SHALL set it to the larger of itself and 1, refresh the arm time and confirm the level, since a reload replaces an unfinished enumeration that then logs no end. An end before any start or reload changes nothing | must |
+| FR-022 | AN enumeration SHALL be pending only WHILE the count is above 0, the log level was confirmed since the first open start, and the last start or reload is younger than 60 s. The start line is printed before the log level setting applies, so a start alone is not pending and the fixed window applies | must |
+| FR-023 | THE pre-send wait SHALL end at once on `quiescent: true` or when every announced enumeration ended; WHILE an enumeration is pending it SHALL continue past the cold window until the end, staleness or the call deadline; otherwise it lasts the cold window. It never passes the deadline, and a result still pending there is unsettled | must |
+
+> [!warning] Residual limitations of FR-020 to FR-023
+> - Multi-root only: when a finished service reloads while another still enumerates, completion can be read one enumeration early, which behaves like the fixed window.
+> - A re-enumeration that logs no start or reload line is not detected.
+> - The markers are log text of one server and can change between its releases; the fixed window is the fallback.
+
+```
+GIVEN a start, a level confirmation and an end that arrives 5 s later
+WHEN rename_symbol is called at the start
+THEN it is sent after the end and settles
+
+GIVEN a start without any level confirmation (log level raised)
+WHEN rename_symbol is called
+THEN only the 2 s cold window is waited
+
+GIVEN a confirmed start and no end
+WHEN the deadline passes
+THEN the result is unsettled
+
+GIVEN one start, a confirmation, a reload and one end
+THEN the enumeration is complete
+
+GIVEN two starts and two ends
+THEN the enumeration is complete only after the second end
 ```
 
 ## 4. Non-Functional Requirements

@@ -45,7 +45,7 @@ Every diagnostics answer carries `availability`, because an empty list is ambigu
 | `pending` | Nothing has been published since the server started; unknown |
 | `evicted` | A publish was lost: dropped to bound the cache or the delivery buffer (a burst of more than 1000 files, or 64 MiB, from one server), or unreadable (oversized, malformed, failing the typed decode, or carrying a `uri` longer than 16 KiB, which is never cached or listed); what the server said is unknown |
 
-A server restart returns every file to `pending`.
+A server restart returns every file to `pending`. An [idle stop](lifecycle.md#start-on-demand-and-stop-when-idle) drops the server's cached diagnostics.
 
 When mcpls cannot resolve the file a server published for, it drops that publish and never retries or caches it. This covers a name the filesystem rejects (such as one that is too long), a NUL byte, a symlink loop and a permission-denied path. The refusal never delays the diagnostics of the server's other files.
 
@@ -67,15 +67,17 @@ The URI uses an empty authority and the absolute path, percent-encoded. `resourc
 | `availability` | As above |
 | `indexing_in_progress`, `push_notifications_degraded` | As for `get_diagnostics` |
 
-`resources/list` lists the currently open documents, 100 per page, sorted by URI, and after them, on the last page, the [tool-usage skill](../tools/overview.md#the-tool-usage-skill). Files on a network share are not listed ([below](#workspaces-on-a-network-drive)). The cursor is the last URI of the previous page, so documents opening or closing between pages cause neither duplicates nor skips. A server that is still starting, or that failed to start, makes a read fail with the same errors as `get_cached_diagnostics` instead of returning an empty list.
+`resources/list` lists the currently open documents, 100 per page, sorted by URI, and after them, on the last page, the [tool-usage skill](../tools/overview.md#the-tool-usage-skill). Files on a network share are not listed ([below](#workspaces-on-a-network-drive)). The cursor is the last URI of the previous page, so documents opening or closing between pages cause neither duplicates nor skips. A server that is still starting, that failed to start, or that [starts on demand](lifecycle.md#start-on-demand-and-stop-when-idle) and is not running makes a read fail with the same errors as `get_cached_diagnostics` instead of returning an empty list. A read or a subscription never starts a server.
 
 ### Workspaces on a network drive
 
 A diagnostics URI that names a host (`lsp-diagnostics://server/share/...`) is always refused. In a workspace reached through a mapped network drive on Windows:
 
 - `resources/read` and `resources/subscribe` work when you give the drive-letter URI;
-- `resources/list` does not show these files;
-- a subscription sends at most the diagnostics already cached, and no later updates. Call `get_diagnostics` or read the resource again to see changes.
+- a subscription made with the drive-letter URI receives `resources/updated`, also when the language server names the file by its share path (`file://server/share/...`);
+- `resources/list` does not show these files.
+
+mcpls accepts a share path from a language server only when it lies under a workspace root on that server and share. A workspace on a share addressed as `localhost` (`\\localhost\share`) gets no updates: call `get_diagnostics` or read the resource again to see changes.
 
 ### Subscriptions
 

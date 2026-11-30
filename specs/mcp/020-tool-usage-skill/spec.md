@@ -63,7 +63,7 @@ THEN every tool named in it is spelled with the prefix
 
 ## Known Limitations
 
-- A `skills/get` request whose URI does not name a `SKILL.md` is rejected by the MCP SDK before the mcpls handler runs, and the SDK's error echoes the whole URI, unbounded by [[mcp/017-bounded-client-string-echoes/spec|mcp/017]] (bounded only by the request size limit, with no amplification). Not intercepted here; tracked in #1033, preferably fixed in the SDK.
+- A `skills/get` request whose URI does not name a `SKILL.md` is rejected by the MCP SDK before the mcpls handler runs; the URI it echoes is bounded ahead of it ([[mcp/017-bounded-client-string-echoes/spec|mcp/017]] FR-019, FR-020, #1033).
 
 ## Agent Boundaries
 

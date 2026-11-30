@@ -103,11 +103,13 @@ pub async fn stop_disk_sweep(handle: DiskSweepHandle) {
     }
 }
 
-/// The diagnostics resource of the tracked file at `path`.
-fn resource_of(path: &Path) -> Option<DiagnosticsResourceUri> {
-    path_to_uri(path)
-        .ok()
-        .and_then(|uri| DiagnosticsResourceUri::for_canonical_file(&uri))
+/// The diagnostics resources of the tracked file at `path`: one, or for a file
+/// on a network share those subscribed to it.
+async fn resources_of(subs: &SubscriptionRegistry, path: &Path) -> Vec<DiagnosticsResourceUri> {
+    match path_to_uri(path) {
+        Ok(uri) => subs.keys_for_file(&uri).await,
+        Err(_) => Vec::new(),
+    }
 }
 
 struct DiskSweep {
@@ -199,12 +201,10 @@ impl DiskSweep {
     /// also for files a tool call dropped since the last tick.
     async fn drop_vanished(&self) {
         self.translator.prune_vanished_documents().await;
-        let gone: Vec<DiagnosticsResourceUri> = self
-            .translator
-            .take_vanished()
-            .iter()
-            .filter_map(|path| resource_of(path))
-            .collect();
+        let mut gone: Vec<DiagnosticsResourceUri> = Vec::new();
+        for path in self.translator.take_vanished() {
+            gone.extend(resources_of(&self.subscriptions, &path).await);
+        }
         if !gone.is_empty() {
             self.subscriptions
                 .publish_matching(|resource| gone.contains(resource))
@@ -253,16 +253,16 @@ impl DiskSweep {
     ) -> Vec<(PathBuf, ServerId)> {
         let mut tracked = tracked.to_vec();
         tracked.sort();
-        let resources = tracked
-            .into_iter()
-            .filter_map(|path| {
-                let resource = resource_of(&path)?;
-                Some((path, resource))
-            })
-            .collect();
-        self.subscriptions
-            .retain_subscribed(resources)
-            .await
+        let mut resources = Vec::new();
+        for path in tracked {
+            for resource in resources_of(&self.subscriptions, &path).await {
+                resources.push((path.clone(), resource));
+            }
+        }
+        let mut subscribed = self.subscriptions.retain_subscribed(resources).await;
+        // A share file may be subscribed under several spellings.
+        subscribed.dedup();
+        subscribed
             .into_iter()
             .filter_map(|path| {
                 let server = servers.get(&path)?.clone();

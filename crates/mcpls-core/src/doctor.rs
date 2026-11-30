@@ -347,7 +347,9 @@ fn coverage(snapshot: &ToolSupportSnapshot, id: &ServerId) -> Coverage {
                         capability: *capability,
                     })
                 }
-                MemberStatus::Initializing | MemberStatus::Unavailable => None,
+                MemberStatus::Initializing | MemberStatus::Unavailable | MemberStatus::OnDemand => {
+                    None
+                }
             })
     };
     Coverage {

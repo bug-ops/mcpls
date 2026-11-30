@@ -987,7 +987,7 @@ impl McplsServer {
 
     /// Search for symbols across the workspace.
     #[tool(
-        description = concat!("Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed; `restart_server` revives an `unavailable` one. ", positions_note_response!(), " ", out_of_workspace_note!(), " ", index_coverage_note!()),
+        description = concat!("Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed; `restart_server` revives an `unavailable` one. With several, a dormant on-demand server is not asked or started: outcome `not_started`. ", positions_note_response!(), " ", out_of_workspace_note!(), " ", index_coverage_note!()),
         title = "Workspace Symbol Search"
     )]
     async fn workspace_symbol_search(
@@ -1261,7 +1261,7 @@ impl McplsServer {
 
     /// Get cached diagnostics for a file.
     #[tool(
-        description = concat!("Cached diagnostics from server notifications. Faster than the pull-model diagnostics tool, no new analysis. Errors with a retryable `ServerInitializing` while the file's server is still starting, and with `ServerFailedToStart` if it failed to start, instead of returning an empty list. ", availability_note!(), " `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. ", positions_note_response!(), " ", out_of_workspace_note!()),
+        description = concat!("Cached diagnostics from server notifications. Faster than the pull-model diagnostics tool, no new analysis. Errors with a retryable `ServerInitializing` while the file's server is still starting, and with `ServerFailedToStart` if it failed to start, instead of returning an empty list. For a dormant on-demand server it errors without starting it. ", availability_note!(), " `indexing_in_progress: true` means the routed server was indexing at some point during this read, so results may be incomplete. `push_notifications_degraded: true` means the routed server crashed and was restarted, so push-only diagnostics (e.g. flycheck) are missing. ", positions_note_response!(), " ", out_of_workspace_note!()),
         title = "Cached Diagnostics"
     )]
     async fn get_cached_diagnostics(
@@ -1437,7 +1437,7 @@ impl McplsServer {
 
     /// Restart LSP servers.
     #[tool(
-        description = "Restart LSP servers: stop the old process (graceful shutdown, then a kill of its whole process group) and start a fresh one, discarding its in-memory state. Use it when a server is wedged or serves a stale index (such as after a manifest edit). Give `servers` (ids) or `all: true`. Per server, `status` is `restarted` (with `indexing_state`; `coalesced: true` if another restart of the same server just finished; `push_notifications_degraded: true` means call it again), `failed` (with a typed `reason`; the server stays registered; `refused` means nothing was stopped and the old process keeps serving, any other reason means it was stopped and the next tool call retries), `throttled` (retry after `retry_in_ms`), `initializing` or `not_running`. Requests in flight on the old process fail with a retryable error. Processes that detach into their own session may survive; shared daemons the server started (e.g. Gradle) are killed. Destructive (it kills processes the server started, which other clients may share), not read-only and not idempotent.",
+        description = "Restart LSP servers: stop the old process (graceful shutdown, then a kill of its whole process group) and start a fresh one, discarding its in-memory state. Use it when a server is wedged or serves a stale index (such as after a manifest edit). Give `servers` (ids) or `all: true`. Per server, `status` is `restarted` (with `indexing_state`; `coalesced: true` if another restart of the same server just finished; `push_notifications_degraded: true` means call it again), `failed` (with a typed `reason`; the server stays registered; `refused` means nothing was stopped and the old process keeps serving, any other reason means it was stopped and the next tool call retries), `throttled` (retry after `retry_in_ms`), `initializing` or `not_running`. `all` leaves dormant on-demand servers alone; naming one starts it. Requests in flight on the old process fail with a retryable error. Processes that detach into their own session may survive; shared daemons the server started (e.g. Gradle) are killed. Destructive (it kills processes the server started, which other clients may share), not read-only and not idempotent.",
         title = "Restart Server",
         annotations(
             title = "Restart Server",
@@ -1464,7 +1464,7 @@ impl McplsServer {
 
     /// Report which tools are usable for which languages.
     #[tool(
-        description = "Which tools are usable for which languages in this session, without making a failing call. Call it before using a tool on a new language. Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still initializing) or `always` (needs no language server); `routes` groups the languages (`languages`) sharing a `status`: `supported`, `push_only` (`get_diagnostics` answers from the push cache), `capability_not_advertised`, `initializing`, `unavailable` (failed to start or died) or `no_server`; a multi-server `workspace_symbol_search` lists one route per server, without `languages`. `file_path` restricts the report to that file's language. `supported` means the call will be dispatched to a capable server, not that it will succeed: indexing, push-only diagnostics and respawn backoff can still fail it.",
+        description = "Which tools are usable for which languages in this session, without making a failing call. Call it before using a tool on a new language. Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still initializing or starts on demand) or `always` (needs no language server); `routes` groups the languages (`languages`) sharing a `status`: `supported`, `push_only` (`get_diagnostics` answers from the push cache), `capability_not_advertised`, `initializing`, `unavailable` (failed to start or died), `not_started` (reason `on_demand`: starts on the first call) or `no_server`; a multi-server `workspace_symbol_search` lists one route per server, without `languages`. `file_path` restricts the report to that file's language. `supported` means the call will be dispatched to a capable server, not that it will succeed: indexing, push-only diagnostics and respawn backoff can still fail it.",
         title = "Tool Support"
     )]
     async fn get_tool_support(
@@ -5073,6 +5073,9 @@ sleep 0.3
                 name: Some(ServerId::from_static("rust")),
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             },
             WorkspaceRoots::default(),
             PositionEncodings::DEFAULT,

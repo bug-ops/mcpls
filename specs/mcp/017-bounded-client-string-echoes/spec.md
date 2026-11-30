@@ -201,6 +201,13 @@ message or `data`.
 | FR-016 | `CHANGELOG.md` SHALL record the change under `[Unreleased]` in one line ending with the PR link | must |
 | FR-017 | WHEN a session that already completed `initialize` receives a well-formed `initialize` THE SYSTEM SHALL answer `-32600` (invalid request) instead of renegotiating (issue #776). The handler overrides `initialize`; the SDK default never reaches `on_custom_request` for a well-formed request | must |
 | FR-018 | THE `initialize` override SHALL run in the order negotiate, claim, set peer info: `negotiate_initialize` first, so a failed negotiation leaves the session unclaimed and retryable; then an atomic per-session claim (`SessionState::claim_handshake`), so of concurrent attempts exactly one wins; only the winner records the peer info, holding the negotiated protocol version, so `context.protocol_version()` matches the reply | must |
+| FR-019 | WHEN a `skills/get` URI does not name a `SKILL.md` (by the predicate the protocol SDK itself applies) THE SYSTEM SHALL replace it, before the SDK reads it, with its escaped spelling bounded by `MAX_ECHOED_NAME_BYTES`, or with a fixed placeholder when that spelling would name a `SKILL.md`, so the SDK still refuses it with its own `-32602` and the same check order (#1033). A valid URI and every other request are unchanged | must |
+| FR-020 | THE rule of FR-019 SHALL hold on both transports: over stdio by a wrapper around the server that delegates everything else, and over HTTP by a body step that applies only to POST requests with a JSON content type and a body within the request body limit, reads nothing until the SDK reads the body (so a refusal from the headers alone is unchanged), recognizes escaped spellings of the method name, and forwards every other body byte for byte | must |
+
+> [!note] Consequences of FR-020
+> The HTTP step removes `Content-Length`, answers no error of its own (an over-limit or failed body
+> goes on as received) and passes batch arrays unchanged, since the SDK refuses them. A body that
+> repeats a key and names `skills/get` is re-serialized, so it is judged by the last value.
 
 ## 4. Non-Functional Requirements
 
@@ -287,6 +294,7 @@ No new persistent data. Entities touched:
 - **Repeated `initialize` (FR-017, issue #776).** A well-formed repeat is `-32600`; a malformed repeat still reaches `on_custom_request` and stays `-32602`, as before. The claim is per `SessionState`, so stateless per-request HTTP instances, which get fresh state for every request, are never "repeated". Residual: a 2026-07-28 session opened without `initialize` (by `server/discover` or inline `_meta`) is not claimed by the handshake, so a later `initialize` on it is the first claim and is answered by the SDK's own lifecycle rules, not by FR-017. With the SDK's default supported versions `negotiate_initialize` cannot fail (an unknown version is negotiated down), so the retry-after-failure guarantee of FR-018 is by construction and has no wire test; the single-winner guarantee is tested on the claim itself.
 - **Other `String` variants.** The remaining `String`-carrying variants are not audited here; only the variants of section 1 are bounded.
 - **Test coverage of FR-012 and FR-013.** Partial. The FR-012 table runs in process over a duplex pipe with 1 MiB values for the tool path, three resource methods, the cursor and an unknown method, asserting the code, the response length and the marker; the two `.fk` file-name rows use `a` runs of 5000 and 300000 bytes and skip the marker assertion because the OS error text differs. FR-013 (at the bound, one byte over, a straddling character, control characters) is covered for the debug-quoted path and the path variants, and the resource URI, cursor and method name are covered by the 1 MiB rows only. A hierarchy item `uri` echoed by `parse_file_uri` is bounded too and has its own test.
+- **`skills/get` (FR-019, FR-020, issue #1033).** The SDK echoes the URI before any mcpls handler runs, so the URI is shortened ahead of it. A 100,000-byte URI is answered in at most 1 KiB over stdio and HTTP.
 - **Final guard in `map_bridge_error`.** Not added; bounding each echo where it is rendered is enough, and the FR-012 table asserts the whole response.
 
 ## 10. Documentation Impact

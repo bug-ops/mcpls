@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -14,7 +15,8 @@ use tokio::sync::RwLock;
 use url::Url;
 
 use super::state::{file_url, uri_to_path};
-use super::{ClientPath, InvalidClientPath, WorkspaceRoots};
+use super::workspace_roots::share_components;
+use super::{ClientPath, DiagnosticsKey, InvalidClientPath, WorkspaceRoots};
 use crate::error::{EchoedPath, EchoedUri};
 use crate::lsp::BoundedUri;
 
@@ -194,7 +196,7 @@ fn spelling_key(raw: &str) -> String {
 ///
 /// A mapped network drive canonicalizes to a share, which no URI names. The
 /// client's own spelling, which has no authority, keys it then, so subscribing
-/// works as reading does; updates derived from the canonical path do not match.
+/// works as reading does; updates find it through its [`ShareFile`].
 fn subscription_key(canonical: Result<String, ResourceUriError>, raw: &str) -> Option<String> {
     match canonical {
         Ok(uri) => Some(uri),
@@ -243,17 +245,74 @@ pub fn parse_uri(uri: &str) -> Result<ClientPath, ResourceUriError> {
     ClientPath::try_from(path).map_err(ResourceUriError::ClientPath)
 }
 
+/// A file on a network share, as the `file://host/...` URIs of the pump and the
+/// disk sweep name it: lowercase host and decoded path, case-folded on Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ShareFile {
+    host: String,
+    path: String,
+}
+
+impl ShareFile {
+    /// The share file `file` names; `None` for a URI without a host.
+    pub(crate) fn of_uri(file: &lsp_types::Uri) -> Option<Self> {
+        let (host, components) = share_components(&Url::parse(file.as_ref()).ok()?)?;
+        let mut path = components.join("/");
+        if cfg!(windows) {
+            path.make_ascii_lowercase();
+        }
+        Some(Self { host, path })
+    }
+}
+
+/// What a subscription held under an authority-free spelling needs to be found
+/// again for the share file it stands for.
+#[derive(Debug, Clone)]
+struct ShareTarget {
+    file: ShareFile,
+    cache_key: DiagnosticsKey,
+}
+
+impl ShareTarget {
+    fn of_uri(file: &lsp_types::Uri) -> Option<Self> {
+        Some(Self {
+            file: ShareFile::of_uri(file)?,
+            cache_key: DiagnosticsKey::of(file),
+        })
+    }
+}
+
 /// A `lsp-diagnostics:///` resource URI in the form the diagnostics pump
 /// publishes under -- the only key subscription and delivery state uses.
 ///
-/// The field is private, so a value is either the result of
+/// The fields are private, so a value is either the result of
 /// [`Self::resolve`] (a client URI parsed, workspace-checked and re-encoded
-/// from its canonical path) or of [`Self::for_published`] (derived from a
-/// path an LSP server published diagnostics for). Raw client strings
+/// from its canonical path) or of [`Self::for_canonical_file`] (derived from a
+/// file an LSP server or the tracker named). Raw client strings
 /// therefore cannot reach the subscription set, the pending set or the
 /// delivery target without going through one of them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct DiagnosticsResourceUri(String);
+///
+/// Equality and hashing use the URI alone.
+#[derive(Debug, Clone)]
+pub(crate) struct DiagnosticsResourceUri {
+    uri: String,
+    /// Set when the file is on a network share, which `uri` cannot name.
+    share: Option<ShareTarget>,
+}
+
+impl PartialEq for DiagnosticsResourceUri {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri == other.uri
+    }
+}
+
+impl Eq for DiagnosticsResourceUri {}
+
+impl Hash for DiagnosticsResourceUri {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.uri.hash(state);
+    }
+}
 
 /// A URI an LSP server published diagnostics for, paired with the canonical
 /// URI of the same file.
@@ -304,11 +363,13 @@ impl PublishedDiagnosticsUri {
         roots: &WorkspaceRoots,
     ) -> Option<Self> {
         let canonical = BoundedUri::try_from(super::try_path_to_uri(canonical_path)?).ok()?;
+        // A share canonicalizes to a verbatim path, so equal URI text counts too.
+        let is_canonical = form == CanonicalForm::Resolved
+            && (same_path(published_path, canonical_path) || *published == canonical);
         roots.contains_canonical(canonical_path).then(|| Self {
             source: published.clone(),
             canonical,
-            is_canonical: form == CanonicalForm::Resolved
-                && same_path(published_path, canonical_path),
+            is_canonical,
             form,
         })
     }
@@ -399,7 +460,10 @@ impl DiagnosticsResourceUri {
         let validated = roots.validate_blocking(&parsed)?;
         let path = dunce::simplified(validated.as_path()).to_path_buf();
         let uri = subscription_key(make_uri(&path), raw)
-            .map(Self)
+            .map(|uri| Self {
+                uri,
+                share: super::try_path_to_uri(&path).and_then(|file| ShareTarget::of_uri(&file)),
+            })
             .ok_or_else(|| crate::Error::PathToUri(path.clone()))?;
         Ok(ResolvedResource { path, uri })
     }
@@ -407,35 +471,62 @@ impl DiagnosticsResourceUri {
     /// The key the pump derives for a file an LSP server published
     /// diagnostics for: the canonical form, so it matches the key
     /// [`Self::resolve`] derives from a client URI for the same file.
+    #[cfg(test)]
     pub(crate) fn for_published(published: &PublishedDiagnosticsUri) -> Option<Self> {
         Self::for_canonical_file(published.canonical())
     }
 
-    /// The key for a file the tracker holds, given its canonical LSP URI.
+    /// The key for a file the tracker holds, given its canonical LSP URI;
+    /// `None` for a file on a network share, whose keys are the subscriptions'.
     pub(crate) fn for_canonical_file(file: &lsp_types::Uri) -> Option<Self> {
-        make_uri(&uri_to_path(file)?).ok().map(Self)
+        let uri = make_uri(&uri_to_path(file)?).ok()?;
+        Some(Self { uri, share: None })
+    }
+
+    /// The share file this subscription stands for, if it is on a share.
+    pub(crate) fn share_file(&self) -> Option<&ShareFile> {
+        self.share.as_ref().map(|share| &share.file)
+    }
+
+    /// The diagnostics cache key of that share file, which the URI alone does
+    /// not give.
+    pub(crate) fn share_cache_key(&self) -> Option<&DiagnosticsKey> {
+        self.share.as_ref().map(|share| &share.cache_key)
     }
 
     /// The wire form of the URI.
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        &self.uri
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(uri: &str) -> Self {
-        Self(uri.to_owned())
+        Self {
+            uri: uri.to_owned(),
+            share: None,
+        }
+    }
+
+    /// What [`Self::resolve`] builds for `raw` when it canonicalizes to the
+    /// share `file`, which only Windows can produce from a real path.
+    #[cfg(test)]
+    pub(crate) fn share_for_test(raw: &str, file: &lsp_types::Uri) -> Self {
+        Self {
+            uri: spelling_key(raw),
+            share: ShareTarget::of_uri(file),
+        }
     }
 }
 
 impl fmt::Display for DiagnosticsResourceUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.uri)
     }
 }
 
 impl From<DiagnosticsResourceUri> for String {
     fn from(uri: DiagnosticsResourceUri) -> Self {
-        uri.0
+        uri.uri
     }
 }
 
@@ -499,7 +590,8 @@ impl ResourceSubscriptions {
         if !state.canonical.contains(&uri) && state.canonical.len() >= MAX_SUBSCRIPTIONS {
             return Err(SubscriptionError::LimitReached);
         }
-        Ok(state.canonical.insert(uri))
+        // Replaced, not just inserted: a remapped drive keeps the spelling and moves the share.
+        Ok(state.canonical.replace(uri).is_none())
     }
 
     /// Record that `raw_uri` (the client-supplied URI, before
@@ -576,12 +668,29 @@ impl ResourceSubscriptions {
             .and_then(|aliased| state.canonical.take(&aliased))
             .or_else(|| canonical.and_then(|c| state.canonical.take(c)))
             // Lookup key only: `take` returns the stored entry, never this value.
-            .or_else(|| state.canonical.take(&DiagnosticsResourceUri(raw)));
+            .or_else(|| {
+                state.canonical.take(&DiagnosticsResourceUri {
+                    uri: raw,
+                    share: None,
+                })
+            });
         if let Some(removed) = &removed {
             state.aliases.retain(|_, c| c != removed);
         }
         drop(state);
         removed
+    }
+
+    /// The subscriptions that stand for the share file `file`.
+    pub(crate) async fn keys_for_share(&self, file: &ShareFile) -> Vec<DiagnosticsResourceUri> {
+        self.0
+            .read()
+            .await
+            .canonical
+            .iter()
+            .filter(|uri| uri.share_file() == Some(file))
+            .cloned()
+            .collect()
     }
 
     /// A copy of the canonical subscription set, so a caller can evaluate a

@@ -22,6 +22,7 @@ use super::routing::{
     WorkspaceRouteLookup, configured_failure, is_untrusted_refusal, lookup_route,
     lookup_workspace_route, workspace_fan_out_members,
 };
+use super::servers::IdleState;
 use crate::bridge::ClientPath;
 use crate::config::{LanguageId, LanguageMap, ServerId, ToolKind, ToolRouter};
 use crate::error::{Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure};
@@ -87,12 +88,16 @@ pub enum NotStartedReason {
     FailedToStart,
     /// Untrusted-workspace mode refused to start it.
     Refused,
+    /// It starts on the first call that needs it.
+    OnDemand,
 }
 
 impl From<&StartupFailure> for NotStartedReason {
     fn from(failure: &StartupFailure) -> Self {
         match failure {
-            StartupFailure::Spawn(_) | StartupFailure::InitTaskPanicked => Self::FailedToStart,
+            StartupFailure::Spawn(_)
+            | StartupFailure::InitTaskPanicked
+            | StartupFailure::OnDemandStartFailed(_) => Self::FailedToStart,
             StartupFailure::RefusedUntrustedWorkspace(_) => Self::Refused,
         }
     }
@@ -143,6 +148,8 @@ pub enum MemberStatus {
     Initializing,
     /// Failed to start or died; this check does not restart it.
     Unavailable,
+    /// Starts on demand and is not running; a fanned-out call does not ask it.
+    OnDemand,
 }
 
 /// Whether a registered server can serve a capability, before the route or
@@ -194,6 +201,8 @@ pub struct ToolSupportSnapshot {
     dead: HashSet<ServerId>,
     running: HashMap<ServerId, RunningSupport>,
     registered: HashSet<ServerId>,
+    /// Servers that start on demand and do not run.
+    idle: HashMap<ServerId, IdleState>,
 }
 
 /// What a running server's capabilities and pull behavior allow, read in one
@@ -248,6 +257,7 @@ impl ToolSupportSnapshot {
             |lang| self.router.resolve(lang, tool).cloned(),
             |id| self.registered.contains(id).then_some(()),
             |id| self.expected.contains(id),
+            |id| self.idle.get(id).copied(),
             |lang| {
                 self.router
                     .catch_all_for(lang)
@@ -267,7 +277,12 @@ impl ToolSupportSnapshot {
                     (_, readiness) => Self::route(server, readiness),
                 }
             }
-            RouteLookup::Initializing(_) => RouteSupport::Initializing,
+            RouteLookup::Initializing(_) | RouteLookup::Dormant(_, IdleState::Starting) => {
+                RouteSupport::Initializing
+            }
+            RouteLookup::Dormant(server, IdleState::Dormant | IdleState::Stopping) => {
+                Self::on_demand(server)
+            }
             RouteLookup::Failed(failure) => Self::not_started(&failure),
             RouteLookup::Unrouted => configured_failure(
                 &self.configured_router,
@@ -293,6 +308,7 @@ impl ToolSupportSnapshot {
             || self.router.resolve_any(tool).cloned(),
             |id| self.registered.contains(id),
             |id| self.expected.contains(id),
+            |id| self.idle.get(id).copied(),
             || self.expected.is_empty(),
         );
         match lookup {
@@ -303,6 +319,10 @@ impl ToolSupportSnapshot {
             WorkspaceRouteLookup::Initializing(_) | WorkspaceRouteLookup::AllInitializing => {
                 RouteSupport::Initializing
             }
+            WorkspaceRouteLookup::Dormant(server) => match self.idle.get(&server) {
+                Some(IdleState::Starting) => RouteSupport::Initializing,
+                _ => Self::on_demand(server),
+            },
             WorkspaceRouteLookup::Dangling(_) => RouteSupport::NoServer,
             WorkspaceRouteLookup::NothingConfigured => self.nothing_started(tool),
             WorkspaceRouteLookup::NoClaimant => self
@@ -367,7 +387,21 @@ impl ToolSupportSnapshot {
             |id| self.failure(id).is_some_and(is_untrusted_refusal),
             |id| self.registered.contains(id),
             |id| self.expected.contains(id),
+            |id| self.idle.get(id).copied(),
         )
+    }
+
+    /// The report of a server that starts on the first call that needs it.
+    fn on_demand(server: ServerId) -> RouteSupport {
+        let message = ErrorChain(&Error::ServerNotStarted {
+            server_id: server.clone(),
+        })
+        .to_string();
+        RouteSupport::NotStarted {
+            server,
+            reason: NotStartedReason::OnDemand,
+            message,
+        }
     }
 
     fn member_supports(&self, tool: ToolKind, members: &FanOutMembers) -> Vec<MemberSupport> {
@@ -388,6 +422,7 @@ impl ToolSupportSnapshot {
                     },
                     MemberPresence::Initializing => MemberStatus::Initializing,
                     MemberPresence::Absent => MemberStatus::Unavailable,
+                    MemberPresence::Dormant => MemberStatus::OnDemand,
                 };
                 MemberSupport::new(server.clone(), status)
             })
@@ -410,6 +445,10 @@ impl ToolSupportSnapshot {
         if first(|status| matches!(status, MemberStatus::Initializing)).is_some() {
             return RouteSupport::Initializing;
         }
+        // A dormant member may well have the capability others lack.
+        if let Some(member) = first(|status| matches!(status, MemberStatus::OnDemand)) {
+            return Self::on_demand(member.server().clone());
+        }
         members
             .iter()
             .find_map(|member| match member.status() {
@@ -421,7 +460,8 @@ impl ToolSupportSnapshot {
                 }
                 MemberStatus::Supported
                 | MemberStatus::Initializing
-                | MemberStatus::Unavailable => None,
+                | MemberStatus::Unavailable
+                | MemberStatus::OnDemand => None,
             })
             .unwrap_or(RouteSupport::NoServer)
     }
@@ -492,6 +532,10 @@ impl Translator {
             .cloned()
             .collect();
         let failures = servers.failures();
+        let idle = servers
+            .ids()
+            .filter_map(|id| Some((id.clone(), servers.idle_state(id)?)))
+            .collect();
         drop(servers);
         // Read after the registry: a settlement writes the registry first and
         // the router after, so a router that is newer than the registry only
@@ -506,6 +550,7 @@ impl Translator {
             dead,
             running,
             registered,
+            idle,
         }
     }
 
@@ -579,6 +624,7 @@ mod tests {
                 })
                 .collect(),
             registered: ids(registered),
+            idle: HashMap::new(),
         }
     }
 
@@ -844,6 +890,7 @@ mod tests {
             dead: HashSet::new(),
             running: HashMap::new(),
             registered: HashSet::new(),
+            idle: HashMap::new(),
         };
         assert_eq!(snap.languages(), ["rust"]);
         assert_eq!(
@@ -894,6 +941,7 @@ mod tests {
             dead: HashSet::new(),
             running: HashMap::new(),
             registered: HashSet::new(),
+            idle: HashMap::new(),
         };
         assert_eq!(snap.languages(), ["make", "typescript", "typescriptreact"]);
     }
@@ -909,6 +957,7 @@ mod tests {
             dead: HashSet::new(),
             running: HashMap::new(),
             registered: HashSet::new(),
+            idle: HashMap::new(),
         };
         assert_eq!(snap.languages().len(), 0);
         assert_eq!(
@@ -1106,6 +1155,7 @@ mod tests {
                 })
                 .collect(),
             registered: ids(&registered.iter().map(|(id, _)| *id).collect::<Vec<_>>()),
+            idle: HashMap::new(),
         }
     }
 

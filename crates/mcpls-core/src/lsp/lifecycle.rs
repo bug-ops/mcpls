@@ -13,10 +13,11 @@ use std::sync::Arc;
 
 use lsp_types::{
     ClientCapabilities, ClientInfo, CompletionItemKind, DidChangeConfigurationNotification,
-    DidChangeConfigurationParams, ExitNotification, GeneralClientCapabilities, InitializeParams,
-    InitializeRequest, InitializeResult, InitializedNotification, InitializedParams,
-    PositionEncodingKind, Request, ResourceOperationKind, ServerCapabilities, ShutdownRequest,
-    StaleRequestSupportOptions, SymbolKind, WorkspaceFolder,
+    DidChangeConfigurationParams, DidChangeWatchedFilesClientCapabilities, ExitNotification,
+    GeneralClientCapabilities, InitializeParams, InitializeRequest, InitializeResult,
+    InitializedNotification, InitializedParams, PositionEncodingKind, Request,
+    ResourceOperationKind, ServerCapabilities, ShutdownRequest, StaleRequestSupportOptions,
+    SymbolKind, WorkspaceFolder,
 };
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -25,8 +26,8 @@ use tracing::{debug, info, warn};
 
 use crate::bridge::{WorkspaceRoots, try_path_to_uri};
 use crate::config::{
-    InitializationOptions, LspServerConfig, LspSettings, PositionEncodings, ServerCommand,
-    launch_defaults,
+    CommandStem, InitializationOptions, LspServerConfig, LspSettings, PositionEncodings,
+    ServerCommand, launch_defaults,
 };
 use crate::error::{
     BackgroundTask, Error, ErrorChain, InitFailureHint, InitPhase, Result, ServerSpawnFailure,
@@ -42,6 +43,7 @@ use crate::lsp::stderr::{EofWait, StderrCapture};
 use crate::lsp::transport::LspTransport;
 use crate::lsp::types::LspNotification;
 use crate::lsp::vetting::UntrustedVetting;
+use crate::lsp::watched_files::{FileWatching, WatchRegistry, WatchSignal};
 use crate::lsp::{
     CONTENT_MODIFIED_RETRY_METHODS, ManagedEnvVar, NotificationInbox, NotificationSink, ParentEnv,
     process_env, tsserver_pin,
@@ -341,6 +343,9 @@ pub struct ServerInitConfig {
     /// user's own `tsserver.path`, which is never second-guessed.
     auto_pin: Option<PathBuf>,
     trust: SpawnTrust,
+    /// Wakes the file watcher when this server's registrations change; unset
+    /// while no watcher listens.
+    watch_signal: Option<WatchSignal>,
 }
 
 impl ServerInitConfig {
@@ -392,7 +397,34 @@ impl ServerInitConfig {
             child_working_dir: ChildWorkingDir::Inherit,
             auto_pin: None,
             trust: SpawnTrust::Trusted,
+            watch_signal: None,
         }
+    }
+
+    /// This config with the signal its connections raise when their watched
+    /// files change.
+    #[must_use]
+    pub(crate) fn with_watch_signal(mut self, signal: WatchSignal) -> Self {
+        self.watch_signal = Some(signal);
+        self
+    }
+
+    /// The registry of a new connection, when it is offered file watching and
+    /// a watcher listens for it.
+    fn watch_registry(&self) -> Option<Arc<WatchRegistry>> {
+        let signal = self.watch_signal.clone()?;
+        (self.file_watching() == FileWatching::Enabled)
+            .then(|| Arc::new(WatchRegistry::new(self.workspace_roots().clone(), signal)))
+    }
+
+    /// Whether a connection of this server is offered
+    /// `workspace/didChangeWatchedFiles`.
+    pub(crate) fn file_watching(&self) -> FileWatching {
+        FileWatching::resolve(
+            &self.trust,
+            self.server_config.client_file_watching,
+            &CommandStem::of(self.server_config.command.server_command().as_str()),
+        )
     }
 
     /// This config with the given trust; an untrusted server's arguments must
@@ -773,6 +805,7 @@ impl LspServer {
             notification_sink,
             lifecycle_tx,
             Arc::clone(&redactions),
+            config.watch_registry(),
         );
         #[cfg(unix)]
         let process_id = initialize_process_id(child.binding());
@@ -1186,6 +1219,28 @@ impl LspServer {
         }
     }
 
+    /// [`Self::client_capabilities`] of `config`, offering file watching when
+    /// the connection of `client` records registrations.
+    fn connection_capabilities(
+        client: &LspClient,
+        config: &ServerInitConfig,
+    ) -> ClientCapabilities {
+        let mut capabilities = Self::client_capabilities(
+            &config.position_encodings,
+            config.server_config.settings.as_ref(),
+        );
+        if let (Some(workspace), true) = (
+            capabilities.workspace.as_mut(),
+            client.watch_registry().is_some(),
+        ) {
+            workspace.did_change_watched_files = Some(DidChangeWatchedFilesClientCapabilities {
+                dynamic_registration: Some(true),
+                relative_pattern_support: Some(true),
+            });
+        }
+        capabilities
+    }
+
     /// Perform LSP initialization handshake.
     ///
     /// Sends initialize request and waits for response, then sends the
@@ -1234,6 +1289,8 @@ impl LspServer {
             .map(|root| workspace_folder(root))
             .collect::<Result<Vec<_>>>()?;
 
+        let capabilities = Self::connection_capabilities(client, config);
+
         let params = InitializeParams {
             process_id,
             #[expect(
@@ -1246,10 +1303,7 @@ impl LspServer {
                 .initialization_options
                 .clone()
                 .map(InitializationOptions::into_value),
-            capabilities: Self::client_capabilities(
-                &config.position_encodings,
-                config.server_config.settings.as_ref(),
-            ),
+            capabilities,
             client_info: Some(ClientInfo {
                 name: "mcpls".to_string(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -1859,6 +1913,27 @@ mod tests {
         );
     }
 
+    /// Without a watcher, as in `doctor`, nothing records registrations, so
+    /// no file watching is offered.
+    #[test]
+    fn test_a_connection_without_a_watch_signal_records_no_registrations() {
+        let config = ServerInitConfig::new(
+            LspServerConfig::pyright(),
+            WorkspaceRoots::default(),
+            PositionEncodings::DEFAULT,
+            Arc::default(),
+        );
+
+        assert!(config.watch_registry().is_none());
+        let wired = config.with_watch_signal(WatchSignal::default());
+        let supported = cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        ));
+        assert_eq!(wired.watch_registry().is_some(), supported);
+    }
+
     #[test]
     fn test_client_capabilities_offer_configured_encodings_in_order() {
         let encodings =
@@ -2323,6 +2398,9 @@ mod tests {
                 name: None,
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             },
             WorkspaceRoots::for_test(vec![PathBuf::from("/workspace")], vec![]),
             PositionEncodings::DEFAULT,
@@ -3395,6 +3473,9 @@ sleep 5
             name: None,
             handles: None,
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         }
     }
 
@@ -3827,6 +3908,9 @@ settings = { "tool.apiToken" = "SETTINGSSECRET123" }
                 name: Some(ServerId::from_static("pyright-diag")),
                 handles: Some(ToolSet::new(vec![ToolKind::Diagnostics]).unwrap()),
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             },
             LspServerConfig {
                 language_id: LanguageId::from_static("python"),
@@ -3842,6 +3926,9 @@ settings = { "tool.apiToken" = "SETTINGSSECRET123" }
                 name: Some(ServerId::from_static("pylsp")),
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             },
         ];
         let router = ToolRouter::from_configs(&configs).unwrap();

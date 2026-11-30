@@ -3,6 +3,8 @@
 //!
 //! - [`disk_sweep`] tells subscribers about on-disk edits no tool call
 //!   observes.
+//! - [`file_watch`] reports on-disk changes to the servers that watch files.
+//! - [`idle_stop`] stops servers that have been idle too long.
 //! - [`pump`] drains each LSP server's notifications into the shared cache and
 //!   the subscribed MCP sessions.
 //! - [`startup`] starts the configured servers in the background, registers
@@ -16,6 +18,8 @@
 //! [`NotificationWiring`](crate::bridge::NotificationWiring).
 
 pub mod disk_sweep;
+pub mod file_watch;
+pub mod idle_stop;
 pub mod pump;
 pub mod shutdown;
 pub mod startup;

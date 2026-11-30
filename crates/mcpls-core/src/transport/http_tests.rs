@@ -1033,6 +1033,31 @@ async fn test_run_http_undecodable_requests_answer_json_rpc_codes_with_http_200(
     server_task.abort();
 }
 
+/// #1033: a `\u`-spelled `skills/get` is bounded like the plain spelling.
+#[tokio::test]
+async fn test_run_http_bounds_an_escaped_skills_get_refusal() {
+    let (addr, server_task) = spawn_http_server(test_server(), |cfg| cfg).await;
+    let session_id = initialize_legacy_session(addr).await;
+    post_in_session(
+        addr,
+        &session_id,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .await;
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"skills/get","params":{{"uri":"skill://x/{}"}}}}"#,
+        "a".repeat(100_000)
+    );
+
+    let response = post_in_session(addr, &session_id, &body).await;
+
+    assert!(response.contains("-32602"), "got: {response:.2048}");
+    assert!(response.contains("SKILL.md"), "got: {response:.2048}");
+    assert!(response.len() <= 1024, "{} bytes", response.len());
+
+    server_task.abort();
+}
+
 /// S1 non-regression: a non-`initialize` request carrying SEP-2575
 /// per-request `_meta` protocol-version metadata
 /// (`io.modelcontextprotocol/protocolVersion` = `2026-07-28` plus the

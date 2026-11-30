@@ -6,7 +6,9 @@
 //! behind a channel.
 //!
 //! It watches `$/progress` work and `experimental/serverStatus`; once a status
-//! reading was seen, progress frames only keep that reading fresh.
+//! reading was seen, progress frames only keep that reading fresh. It also
+//! reads the enumeration markers a server writes to `window/logMessage`, which
+//! only end the cold window of the connection.
 
 use std::collections::HashMap;
 use std::pin::pin;
@@ -14,11 +16,12 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 
 use lsp_types::{ProgressParams, ProgressToken};
 use tokio::sync::Notify;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::bridge::INDEXING_STALENESS_BOUND;
 use crate::lsp::types::{
-    LspNotification, PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind, ServerStatusReading,
+    EnumerationMarker, LspNotification, PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind,
+    ServerStatusReading,
 };
 use crate::util::lock_std;
 
@@ -46,6 +49,21 @@ pub enum ColdAnchor {
     Since(Instant),
 }
 
+/// Most enumerations counted as open at once.
+const ENUMERATION_OPEN_CAP: u8 = 16;
+
+/// What the enumeration markers of a connection say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumerationReading {
+    /// No marker vouches for anything: none was read, or the open
+    /// enumeration was not confirmed to be logged to its end, or went stale.
+    Unannounced,
+    /// An enumeration is open, recent and confirmed to be logged to its end.
+    Pending,
+    /// Every enumeration begun on this connection has ended.
+    Complete,
+}
+
 /// The load activity of one connection.
 #[derive(Debug, Default)]
 pub struct LoadWindow {
@@ -61,6 +79,17 @@ struct State {
     status: Option<Status>,
     /// When the last status or `$/progress` frame was read.
     last_activity: Option<Instant>,
+    enumeration: Option<Enumeration>,
+}
+
+/// The enumerations announced on this connection, once one was.
+#[derive(Debug, Clone, Copy)]
+struct Enumeration {
+    open: u8,
+    armed: Instant,
+    /// Whether the log level let a configuration line through since the first
+    /// of the open starts, so the end will be logged as well.
+    confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -146,6 +175,72 @@ impl State {
         }
     }
 
+    fn observe_enumeration(&mut self, marker: EnumerationMarker) {
+        match marker {
+            EnumerationMarker::Started => {
+                let (open, confirmed) = self.open_enumerations();
+                self.arm(open.saturating_add(1), confirmed);
+            }
+            // A reload replaces that service's unfinished enumeration, which
+            // then logs no end of its own.
+            EnumerationMarker::Reloaded => {
+                let (open, _) = self.open_enumerations();
+                self.arm(open.max(1), true);
+            }
+            EnumerationMarker::LevelConfirmed => {
+                if let Some(enumeration) = &mut self.enumeration {
+                    enumeration.confirmed |= enumeration.open > 0;
+                }
+            }
+            EnumerationMarker::Finished => {
+                if let Some(enumeration) = &mut self.enumeration {
+                    enumeration.open = enumeration.open.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// How many enumerations are open, and whether their ends will be logged.
+    fn open_enumerations(&self) -> (u8, bool) {
+        self.enumeration
+            .map_or((0, false), |e| (e.open, e.confirmed && e.open > 0))
+    }
+
+    fn arm(&mut self, open: u8, confirmed: bool) {
+        self.enumeration = Some(Enumeration {
+            open: open.min(ENUMERATION_OPEN_CAP),
+            armed: Instant::now(),
+            confirmed,
+        });
+    }
+
+    fn enumeration(&self) -> EnumerationReading {
+        match self.enumeration {
+            Some(Enumeration { open: 0, .. }) => EnumerationReading::Complete,
+            Some(Enumeration {
+                armed,
+                confirmed: true,
+                ..
+            }) if is_live(armed) => EnumerationReading::Pending,
+            Some(_) | None => EnumerationReading::Unannounced,
+        }
+    }
+
+    /// When the pending enumeration stops counting; `None` when none is pending.
+    fn enumeration_stale_at(&self) -> Option<Instant> {
+        if self.enumeration() != EnumerationReading::Pending {
+            return None;
+        }
+        self.enumeration?
+            .armed
+            .checked_add(INDEXING_STALENESS_BOUND)
+    }
+
+    fn reported_ready(&self) -> bool {
+        self.status
+            .is_some_and(|status| status.reading == ServerStatusReading::Ready)
+    }
+
     /// Records a status reading; returns whether open work may have ended.
     fn observe_status(&mut self, reading: ServerStatusReading) -> bool {
         let now = Instant::now();
@@ -164,20 +259,26 @@ impl State {
 impl LoadWindow {
     /// Records one notification the reader decoded. A `$/progress` frame with
     /// an oversized token has no effect; a `begin` past [`PROGRESS_OPEN_CAP`]
-    /// is counted but not stored.
+    /// is counted but not stored. A log line counts only as an
+    /// [`EnumerationMarker`].
     pub fn observe(&self, notification: &LspNotification) {
-        let ended = match notification {
+        let changed = match notification {
             LspNotification::Progress(params) => lock_std(&self.state).observe_progress(params),
             LspNotification::Other { method, params } => {
                 ServerStatusReading::from_notification(method, params.as_ref())
                     .is_some_and(|reading| lock_std(&self.state).observe_status(reading))
             }
+            LspNotification::LogMessage(params) => {
+                EnumerationMarker::from_log(params).is_some_and(|marker| {
+                    lock_std(&self.state).observe_enumeration(marker);
+                    true
+                })
+            }
             LspNotification::PublishDiagnostics(_)
             | LspNotification::LostPublish(_)
-            | LspNotification::LogMessage(_)
             | LspNotification::ShowMessage(_) => false,
         };
-        if ended {
+        if changed {
             self.ended.notify_waiters();
         }
     }
@@ -195,10 +296,45 @@ impl LoadWindow {
     }
 
     /// Whether the latest status reading says the server finished loading.
+    #[cfg(test)]
     pub fn reported_ready(&self) -> bool {
-        lock_std(&self.state)
-            .status
-            .is_some_and(|status| status.reading == ServerStatusReading::Ready)
+        lock_std(&self.state).reported_ready()
+    }
+
+    /// What the enumeration markers say.
+    #[cfg(test)]
+    pub fn enumeration(&self) -> EnumerationReading {
+        lock_std(&self.state).enumeration()
+    }
+
+    /// Waits until the server is warm: it reported ready, its enumeration
+    /// completed, or `window_ends` passed with no enumeration pending. A
+    /// pending enumeration holds past `window_ends` until it ends or goes
+    /// stale. Returns whether that happened by `deadline`.
+    pub async fn wait_warm(&self, window_ends: Instant, deadline: Instant) -> bool {
+        loop {
+            // Registered before the check, so a marker in between still wakes it.
+            let mut changed = pin!(self.ended.notified());
+            changed.as_mut().enable();
+            let (vouched, stale_at) = {
+                let state = lock_std(&self.state);
+                (
+                    state.reported_ready() || state.enumeration() == EnumerationReading::Complete,
+                    state.enumeration_stale_at(),
+                )
+            };
+            let now = Instant::now();
+            if vouched || (stale_at.is_none() && now >= window_ends) {
+                return true;
+            }
+            if now >= deadline {
+                return false;
+            }
+            tokio::select! {
+                () = changed => {}
+                () = sleep_until(stale_at.unwrap_or(window_ends).min(deadline)) => {}
+            }
+        }
     }
 
     /// The point after every load begun so far.
@@ -383,6 +519,157 @@ mod tests {
 
         assert!(!window.is_open(LoadBasis::Begun));
         assert!(window.is_open(LoadBasis::Active));
+    }
+
+    const ARM: &str = "Starting service instance \"ws\"";
+    const CONFIRM: &str = "Assuming Python version 3.12";
+
+    fn log(message: &str) -> LspNotification {
+        LspNotification::LogMessage(lsp_types::LogMessageParams::new(
+            lsp_types::MessageType::Info,
+            message.to_owned(),
+        ))
+    }
+
+    #[test]
+    fn the_open_enumeration_counter_saturates() {
+        let window = LoadWindow::default();
+        for _ in 0..40 {
+            window.observe(&log(ARM));
+        }
+        window.observe(&log(CONFIRM));
+        for _ in 0..ENUMERATION_OPEN_CAP - 1 {
+            window.observe(&log("Found 1 source file"));
+        }
+        assert_eq!(window.enumeration(), EnumerationReading::Pending);
+
+        window.observe(&log("No source files found."));
+
+        assert_eq!(window.enumeration(), EnumerationReading::Complete);
+    }
+
+    /// With a quiet log level only the start is printed, so nothing may wait
+    /// for an end that never comes.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_start_holds_nothing_past_the_window() {
+        let window = LoadWindow::default();
+        window.observe(&log(CONFIRM));
+        window.observe(&log(ARM));
+        assert_eq!(window.enumeration(), EnumerationReading::Unannounced);
+        let started = Instant::now();
+
+        let window_ends = started + Duration::from_secs(2);
+        assert!(
+            window
+                .wait_warm(window_ends, started + Duration::from_secs(30))
+                .await
+        );
+
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+    }
+
+    const RELOAD: &str = "Reloading configuration file at /ws/pyrightconfig.json";
+
+    /// pyright 1.1.408 logs one count for a start whose enumeration a reload
+    /// replaced.
+    #[test]
+    fn a_reload_replaces_the_unfinished_enumeration() {
+        let window = LoadWindow::default();
+        window.observe(&log(ARM));
+        window.observe(&log(CONFIRM));
+        window.observe(&log(RELOAD));
+        assert_eq!(window.enumeration(), EnumerationReading::Pending);
+
+        window.observe(&log("Found 300000 source files"));
+
+        assert_eq!(window.enumeration(), EnumerationReading::Complete);
+    }
+
+    #[test]
+    fn two_roots_complete_after_both_counts() {
+        let window = LoadWindow::default();
+        window.observe(&log(ARM));
+        window.observe(&log("Starting service instance \"other\""));
+        window.observe(&log(CONFIRM));
+
+        window.observe(&log("Found 1 source file"));
+        assert_eq!(window.enumeration(), EnumerationReading::Pending);
+        window.observe(&log("No source files found."));
+
+        assert_eq!(window.enumeration(), EnumerationReading::Complete);
+    }
+
+    #[test]
+    fn a_reload_after_completion_is_pending_until_its_count() {
+        let window = LoadWindow::default();
+        window.observe(&log(ARM));
+        window.observe(&log("Found 3 source files"));
+        assert_eq!(window.enumeration(), EnumerationReading::Complete);
+
+        window.observe(&log(RELOAD));
+        assert_eq!(window.enumeration(), EnumerationReading::Pending);
+        window.observe(&log("Found 3 source files"));
+
+        assert_eq!(window.enumeration(), EnumerationReading::Complete);
+    }
+
+    #[test]
+    fn an_end_without_an_arm_changes_nothing() {
+        let window = LoadWindow::default();
+
+        window.observe(&log("Found 3 source files"));
+
+        assert_eq!(window.enumeration(), EnumerationReading::Unannounced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_enumeration_goes_stale() {
+        let window = LoadWindow::default();
+        window.observe(&log(ARM));
+        window.observe(&log(CONFIRM));
+        assert_eq!(window.enumeration(), EnumerationReading::Pending);
+
+        tokio::time::advance(INDEXING_STALENESS_BOUND).await;
+
+        assert_eq!(window.enumeration(), EnumerationReading::Unannounced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_warm_follows_the_markers() {
+        let window = Arc::new(LoadWindow::default());
+        let started = Instant::now();
+        let window_ends = started + Duration::from_secs(2);
+
+        assert!(
+            window
+                .wait_warm(window_ends, started + Duration::from_secs(30))
+                .await
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+
+        window.observe(&log(ARM));
+        window.observe(&log(CONFIRM));
+        let ender = Arc::clone(&window);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            ender.observe(&log("Found 3 source files"));
+        });
+        let asked = Instant::now();
+        assert!(
+            window
+                .wait_warm(asked, asked + Duration::from_secs(30))
+                .await
+        );
+        assert_eq!(asked.elapsed(), Duration::from_secs(5));
+
+        window.observe(&log(RELOAD));
+        let asked = Instant::now();
+        assert!(
+            !window
+                .wait_warm(asked, asked + Duration::from_secs(4))
+                .await
+        );
+        assert_eq!(asked.elapsed(), Duration::from_secs(4));
     }
 
     #[test]

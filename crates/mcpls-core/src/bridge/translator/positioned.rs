@@ -15,7 +15,7 @@ use lsp_types::{
     TypeHierarchyPrepareParams, TypeHierarchySubtypesParams, TypeHierarchySupertypesParams,
     WorkDoneProgressParams,
 };
-use tokio::time::{Instant, sleep_until};
+use tokio::time::Instant;
 use tracing::debug;
 
 use super::Translator;
@@ -898,28 +898,23 @@ impl Translator {
         }
     }
 
-    /// Waits until the cold window of the connection or `deadline`; returns
-    /// whether the window is over or the server already reported itself ready.
+    /// Waits until the server is warm or `deadline`; returns whether it is.
+    ///
+    /// See [`LoadWindow::wait_warm`]; the cold window runs from `initialized`.
     async fn wait_out_cold_window(
         &self,
         window: &LoadWindow,
         started: Instant,
         deadline: Instant,
     ) -> bool {
-        if window.reported_ready() {
-            return true;
-        }
         let from = match window.cold_anchor() {
             ColdAnchor::Pending => started,
             ColdAnchor::Since(at) => at,
         };
-        let Some(until) = from.checked_add(self.cold_window) else {
+        let Some(window_ends) = from.checked_add(self.cold_window) else {
             return false;
         };
-        if Instant::now() < until {
-            sleep_until(until.min(deadline)).await;
-        }
-        Instant::now() >= until || window.reported_ready()
+        window.wait_warm(window_ends, deadline).await
     }
 
     async fn settles(&self, server_id: &ServerId) -> bool {

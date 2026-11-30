@@ -12,7 +12,7 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | # | Slug | Type | Priority | Status | Issue |
 |---|------|------|----------|--------|-------|
 | 001 | [[config/001-config-discovery-and-heuristics/spec\|config-discovery-and-heuristics]] | enhancement | P1 | implemented (retroactive) | #1003 |
-| 002 | [[config/002-typescript-7-native-server-support/spec\|typescript-7-native-server-support]] | bug | P1 | implemented (FR-014..FR-017: #973) | #615, #634; #973 |
+| 002 | [[config/002-typescript-7-native-server-support/spec\|typescript-7-native-server-support]] | bug | P1 | implemented (FR-014..FR-017: #973, #1029) | #615, #634; #973; #1029 |
 | 003 | [[config/003-unsupported-file-pattern-forms/spec\|unsupported-file-pattern-forms]] | bug | P3 | implemented (#669) | #669 |
 | 004 | [[config/004-clangd-launch-defaults-result-limits/spec\|clangd-launch-defaults-result-limits]] | enhancement | P3 | implemented | #845 |
 
@@ -34,8 +34,9 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 012 | [[lsp/012-client-publish-diagnostics-capability/spec\|client-publish-diagnostics-capability]] | bug | P1 | implemented (FR-013..FR-015: #979) | #665; #969, #970, #971 (declared capabilities); #1005; #979 |
 | 013 | [[lsp/013-diagnostics-publish-burst-drops/spec\|diagnostics-publish-burst-drops]] | bug | P2 | implemented (per-client publish mailbox, lost files read evicted) | #704 |
 | 014 | [[lsp/014-dropped-publish-diagnostics-frame-stale-cache/spec\|dropped-publish-diagnostics-frame-stale-cache]] | bug | P2 | implemented (lost publish evicts its file or the server's files; marks bounded per server, #869; `BoundedUri` 16 KiB, #874; bound checked once at construction via `TryFrom<Uri>` and `DecodedPublish`, FR-020, #908) | #863; #868; #869; #874; #908 |
-| 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | draft | #889 |
+| 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | approved; implemented (Linux and Windows pending CI; Linux 50,000-directory criterion verified in a Linux VM) | #889 |
 | 016 | [[lsp/016-doctor-command/spec\|doctor-command]] | enhancement | P3 | implemented (Windows pending CI) | #976 |
+| 017 | [[lsp/017-on-demand-server-start-and-idle-stop/spec\|on-demand-server-start-and-idle-stop]] | enhancement | P3 | implemented (Windows pending CI) | #975 |
 
 ## mcp
 
@@ -57,7 +58,7 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 014 | [[mcp/014-tools-list-payload-size/spec\|tools-list-payload-size]] | enhancement | P3 | implemented (150,500 B total and 9,500 B per-tool tools/list budgets, #654 kind filter schemas, #705 closed input schemas); FR-019..FR-023 done | #630; #654; #909, #919, #934; #979, #977, #980, #995, #1019 |
 | 015 | [[mcp/015-request-cancellation-propagation/spec\|request-cancellation-propagation]] | enhancement | P3 | implemented | #687 |
 | 016 | [[mcp/016-reject-unknown-tool-arguments/spec\|reject-unknown-tool-arguments]] | enhancement | P3 | implemented | #705 |
-| 017 | [[mcp/017-bounded-client-string-echoes/spec\|bounded-client-string-echoes]] | enhancement (hardening) | P3 | implemented (`ResourceUriError` variants: #958) | #749; #958 |
+| 017 | [[mcp/017-bounded-client-string-echoes/spec\|bounded-client-string-echoes]] | enhancement (hardening) | P3 | implemented (`ResourceUriError` variants: #958) | #749; #958; #1033 (FR-019, FR-020) |
 | 018 | [[mcp/018-bounded-tool-inputs-and-results/spec\|bounded-tool-inputs-and-results]] | enhancement (retroactive) | P3 | implemented | #519, #606, #607, #730; #845 (FR-013), #848 (FR-014..FR-016); #857 (FR-017, undecodable stdio requests); #930, #932 (FR-018, `WorkspaceQuery` and typed input errors); #971, #998, #1007 |
 | 019 | [[mcp/019-mcp-registry-listing/spec\|mcp-registry-listing]] | research (competitor-gap) | P4 | implemented (publish-registry job disabled until first publication is confirmed) | #813; #843; #990 (FR-022) |
 | 020 | [[mcp/020-tool-usage-skill/spec\|tool-usage-skill]] | enhancement | P3 | implemented | #980 |
@@ -73,10 +74,10 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 003 | [[bridge/003-rwlock-translator/spec\|rwlock-translator]] | enhancement | P2 | superseded | #114 |
 | 004 | [[bridge/004-get-diagnostics-flycheck-gap/spec\|get-diagnostics-flycheck-gap]] | bug | P1 | implemented | — |
 | 005 | [[bridge/005-expose-document-tracker-limits/spec\|expose-document-tracker-limits]] | enhancement | P2 | implemented (#324) | — |
-| 006 | [[bridge/006-lsp-indexing-readiness-gate/spec\|lsp-indexing-readiness-gate]] | bug | P1 | implemented (#421; FR-012..FR-019) | #420; #972 (FR-009..FR-011; limits #1016-#1019, #1023); #1016-#1019 (FR-012..FR-019) |
+| 006 | [[bridge/006-lsp-indexing-readiness-gate/spec\|lsp-indexing-readiness-gate]] | bug | P1 | implemented (#421; FR-012..FR-019; enumeration markers FR-020..FR-023) | #420; #972 (FR-009..FR-011; limits #1016-#1019, #1023); #1016-#1019 (FR-012..FR-019); #1028 |
 | 007 | [[bridge/007-enclosing-symbol-context/spec\|enclosing-symbol-context]] | research | P4 | implemented | #565; #978, #983 (FR-019..FR-021) |
 | 008 | [[bridge/008-workspace-root-configured-spelling/spec\|workspace-root-configured-spelling]] | bug (regression of #533/#552) | P1 | implemented (#580); root-level system symlink aliases (#579) | #571, #579 |
-| 009 | [[bridge/009-diagnostics-subscription-staleness/spec\|diagnostics-subscription-staleness]] | enhancement | P3 | implemented | #574; #648 (FR-017..FR-021, option E); #649 (follow-up) |
+| 009 | [[bridge/009-diagnostics-subscription-staleness/spec\|diagnostics-subscription-staleness]] | enhancement | P3 | implemented | #574; #648 (FR-017..FR-021, option E); #649 (follow-up); #1034 (FR-024..FR-026) |
 | 010 | [[bridge/010-workspace-containment-single-predicate/spec\|workspace-containment-single-predicate]] | refactor | P2 | implemented (#580; open-then-verify #783, no-follow Unix open #788, #826; Windows long paths #817; Windows final-entry symlink #825) | #558; #783, #788 |
 | 011 | [[bridge/011-push-only-server-diagnostics/spec\|push-only-server-diagnostics]] | bug | P2 | implemented (#666, #670) | #666; #670 |
 | 012 | [[bridge/012-indexing-gate-after-restart/spec\|indexing-gate-after-restart]] | bug | P1 | implemented (#667; FR-012) | #667; #1017 |

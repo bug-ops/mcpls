@@ -16,7 +16,7 @@ use super::pump::{PumpShared, PumpWiring, supervised_pump};
 use crate::bridge::{
     DiagnosticsRole, NotificationCache, NotificationReceivers, Translator, WorkspaceRoots,
 };
-use crate::config::{LanguageId, ServerId, ServerStartConcurrency};
+use crate::config::{LanguageId, ServerId, ServerStartConcurrency, StartPolicy};
 use crate::error::ServerSpawnFailure;
 use crate::lsp::{LspServer, ServerInitConfig, ServerStartOutcome, SpawnedServer};
 use crate::mcp::SubscriptionRegistry;
@@ -142,7 +142,8 @@ async fn next_start(pending: &mut Option<StartStream<'_>>) -> Option<ServerStart
     }
 }
 
-/// Starts `configs` with at most `max_concurrent_starts` in flight, registers
+/// Starts the eager `configs` with at most `max_concurrent_starts` in flight,
+/// registers the others as dormant, registers
 /// each server the moment its own `initialize` settles, and runs their
 /// diagnostics pumps until shutdown.
 ///
@@ -178,6 +179,14 @@ async fn init_lsp_servers(
         pump_shared.clone(),
         cancel.clone(),
     )));
+    // After the wiring, so a call that finds a dormant server can start it.
+    let (on_demand, eager): (Vec<_>, Vec<_>) = configs
+        .iter()
+        .cloned()
+        .partition(|config| config.server_config().start == StartPolicy::OnDemand);
+    for config in on_demand {
+        translator.register_dormant(config).await;
+    }
     let mut settler = StartupSettler {
         translator,
         notification_cache,
@@ -198,7 +207,7 @@ async fn init_lsp_servers(
     };
 
     let mut cancelled = cancel.is_cancelled();
-    let mut pending = (!cancelled).then(|| start_servers(configs, max_concurrent_starts));
+    let mut pending = (!cancelled).then(|| start_servers(&eager, max_concurrent_starts));
     loop {
         if pending.is_none() {
             drop(startup.take());
@@ -217,7 +226,8 @@ async fn init_lsp_servers(
                     settler.settle(outcome).await;
                 } else {
                     pending = None;
-                    if !cancelled {
+                    // Nothing to sum up when every server starts on demand.
+                    if !cancelled && !eager.is_empty() {
                         settler.tally.log_summary();
                     }
                 }

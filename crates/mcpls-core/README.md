@@ -42,7 +42,8 @@ async fn main() {
 ## Features
 
 - Protocol translation between MCP tools and LSP requests, with 1-based to 0-based position and encoding conversion
-- Language server lifecycle management: spawn, initialize, restart, shutdown
+- Language server lifecycle management: spawn (at startup or on demand), initialize, restart, idle stop, shutdown
+- File-change reports (`workspace/didChangeWatchedFiles`) in trusted workspaces
 - Non-blocking startup: the MCP server accepts connections while language servers initialize
 - Lazy document tracking and a diagnostics cache for push-based notifications, refreshed from disk edits for subscribed resources; files of dropped or undecodable publishes are marked `evicted`, with per-server bounds
 - TOML configuration, server discovery by project markers, and trust controls (untrusted launcher, open-then-verify file access)

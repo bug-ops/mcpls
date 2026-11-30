@@ -30,6 +30,14 @@ confidence-threshold = 0.8
 [licenses.private]
 ignore = true
 
+[[licenses.exceptions]]
+crate = "notify"
+allow = ["CC0-1.0"]
+
+[[licenses.exceptions]]
+crate = "xxhash-rust"
+allow = ["BSL-1.0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"

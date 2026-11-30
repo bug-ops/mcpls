@@ -825,6 +825,9 @@ mod tests {
             name: name.map(|id| ServerId::new(id).unwrap()),
             handles: handles.map(|tools| ToolSet::new(tools).unwrap()),
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         }
     }
 
@@ -920,6 +923,9 @@ mod tests {
                 name: None,
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             },
             LspServerConfig {
                 language_id: LanguageId::from_static("rust"),
@@ -938,6 +944,9 @@ mod tests {
                 name: None,
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             },
         ];
         let err = ToolRouter::from_configs(&configs).unwrap_err();

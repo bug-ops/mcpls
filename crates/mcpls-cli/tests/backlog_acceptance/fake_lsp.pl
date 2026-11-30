@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use IO::Handle;
 use JSON::PP;
+use POSIX ();
 
 my ($dir) = @ARGV;
 my $json = JSON::PP->new->utf8->canonical->allow_nonref;
@@ -16,6 +17,7 @@ my $script = do {
     $json->decode(<$file>);
 };
 my %seen;
+$SIG{CHLD} = 'IGNORE';
 
 sub send_message {
     my ($message, $uri) = @_;
@@ -42,13 +44,41 @@ sub read_message {
     return $json->decode($body);
 }
 
-sub notify {
-    my ($messages, $uri) = @_;
-    send_message({ jsonrpc => '2.0', %$_ }, $uri) for @{ $messages // [] };
-}
-
 open my $log, '>>', "$dir/received.jsonl" or die "log: $!";
 $log->autoflush(1);
+
+# A message with `after_ms` is sent later by a child, without blocking reads;
+# the child first logs {"sent": <method>} so tests can order requests against it.
+sub notify {
+    my ($messages, $uri) = @_;
+    for my $message (@{ $messages // [] }) {
+        my %copy = %$message;
+        my $delay = delete $copy{after_ms};
+        if (defined $delay) {
+            next if fork;
+            select(undef, undef, undef, $delay / 1000);
+            print $log $json->encode({ sent => $copy{method} }), "\n";
+            send_message({ jsonrpc => '2.0', %copy }, $uri);
+            POSIX::_exit(0);
+        }
+        send_message({ jsonrpc => '2.0', %copy }, $uri);
+    }
+}
+
+# `lookup` answers by "method|file:line:character|includeDeclaration"; with
+# `barrier`, those replies are held until that many requests are pending.
+my @held;
+
+sub lookup_key {
+    my ($method, $params, $uri) = @_;
+    return undef unless ref $params eq 'HASH' && ref $params->{position} eq 'HASH';
+    my ($file) = $uri =~ m{([^/]+)$};
+    my $include = ref $params->{context} eq 'HASH' && exists $params->{context}{includeDeclaration}
+        ? ($params->{context}{includeDeclaration} ? 'true' : 'false')
+        : '';
+    return join '|', $method,
+        join(':', $file // '', $params->{position}{line}, $params->{position}{character}), $include;
+}
 
 while (defined(my $message = read_message())) {
     print $log $json->encode($message), "\n";
@@ -64,8 +94,24 @@ while (defined(my $message = read_message())) {
         next;
     }
     if ($method eq 'initialize') {
-        send_message({ jsonrpc => '2.0', id => $id,
-            result => { capabilities => $script->{capabilities} } }, $uri);
+        if ($script->{fail_first_initialize} && !-e "$dir/failed") {
+            open my $flag, '>', "$dir/failed" or die "flag: $!";
+            exit 1;
+        }
+        select(undef, undef, undef, ($script->{initialize_delay_ms} // 0) / 1000);
+        my %result = (capabilities => $script->{capabilities});
+        $result{serverInfo} = $script->{server_info} if $script->{server_info};
+        send_message({ jsonrpc => '2.0', id => $id, result => \%result }, $uri);
+        next;
+    }
+    my $key = lookup_key($method, $params, $uri);
+    if (defined $key && exists $script->{lookup}{$key}) {
+        my $answer = $script->{lookup}{$key};
+        push @held, [ { jsonrpc => '2.0', id => $id, %$answer }, $uri ];
+        if (@held >= ($script->{barrier} // 1)) {
+            send_message(@$_) for @held;
+            @held = ();
+        }
         next;
     }
     my $steps = $script->{replies}{$method} // [ { result => undef } ];

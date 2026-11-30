@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
-use super::bounded_secs::TimeoutSecs;
+use super::bounded_secs::{IdleStopSecs, TimeoutSecs};
 use super::command_stem::CommandStem;
 use super::host_os::HostOs;
 use super::language_id::LanguageId;
@@ -480,6 +480,56 @@ impl PartialEq<&str> for LaunchCommand {
     }
 }
 
+/// When mcpls starts a server.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::config::StartPolicy;
+///
+/// assert_eq!(StartPolicy::default(), StartPolicy::Eager);
+/// assert_eq!(serde_json::to_string(&StartPolicy::OnDemand).unwrap(), "\"on_demand\"");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartPolicy {
+    /// Start with mcpls.
+    #[default]
+    Eager,
+    /// Start on the first request that needs the server.
+    OnDemand,
+}
+
+impl StartPolicy {
+    /// Whether this is the default [`Self::Eager`] policy.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `skip_serializing_if` requires `fn(&T) -> bool`"
+    )]
+    const fn is_eager(&self) -> bool {
+        matches!(self, Self::Eager)
+    }
+}
+
+/// The configured answer to whether mcpls watches files for a server.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::config::ClientFileWatching;
+///
+/// let value: ClientFileWatching = serde_json::from_str("\"disabled\"").unwrap();
+/// assert_eq!(value, ClientFileWatching::Disabled);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientFileWatching {
+    /// Offer `workspace/didChangeWatchedFiles`.
+    Enabled,
+    /// Do not offer it.
+    Disabled,
+}
+
 /// Configuration for a single LSP server.
 ///
 /// Serialization goes through a raw mirror of this struct, which reports an
@@ -570,6 +620,19 @@ pub struct LspServerConfig {
     /// Set to `"disabled"` for a server whose signal shape doesn't fit this
     /// tracker's assumptions -- see [`IndexingPolicy::Disabled`].
     pub indexing: IndexingPolicy,
+
+    /// When the server is started: with mcpls, or on the first request that
+    /// needs it. Defaults to [`StartPolicy::Eager`].
+    pub start: StartPolicy,
+
+    /// Stop the server after this long without a request; it starts again on
+    /// the next one. `None` never stops it.
+    pub idle_stop_seconds: Option<IdleStopSecs>,
+
+    /// Whether mcpls offers the server `workspace/didChangeWatchedFiles`.
+    /// `None` offers it to every server but rust-analyzer, which watches the
+    /// files itself. Without effect in an untrusted workspace.
+    pub client_file_watching: Option<ClientFileWatching>,
 }
 
 /// The deserialized form of [`LspServerConfig`], before the entry-level checks.
@@ -606,6 +669,12 @@ struct RawLspServerConfig {
     indexing: IndexingPolicy,
     #[serde(default, skip_serializing_if = "ServerSelection::is_explicit")]
     selection: ServerSelection,
+    #[serde(default, skip_serializing_if = "StartPolicy::is_eager")]
+    start: StartPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idle_stop_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_file_watching: Option<ClientFileWatching>,
 }
 
 impl From<LspServerConfig> for RawLspServerConfig {
@@ -624,6 +693,9 @@ impl From<LspServerConfig> for RawLspServerConfig {
             name,
             handles,
             indexing,
+            start,
+            idle_stop_seconds,
+            client_file_watching,
         } = config;
         let (command, selection) = command.into_parts();
         Self {
@@ -641,6 +713,9 @@ impl From<LspServerConfig> for RawLspServerConfig {
             handles,
             indexing,
             selection,
+            start,
+            idle_stop_seconds: idle_stop_seconds.map(IdleStopSecs::get),
+            client_file_watching,
         }
     }
 }
@@ -664,6 +739,9 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
             handles,
             indexing,
             selection,
+            start,
+            idle_stop_seconds,
+            client_file_watching,
         } = raw;
         let entry = entry_id(name.as_ref(), &language_id);
         let command = LaunchCommand::new(command, selection).map_err(|InvalidAutoSelection| {
@@ -692,6 +770,13 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
                 error,
             },
         })?;
+        let idle_stop_seconds = idle_stop_seconds
+            .map(IdleStopSecs::new)
+            .transpose()
+            .map_err(|error| ConfigError::InvalidIdleStop {
+                server: entry.clone(),
+                error,
+            })?;
         let args = ServerArgs::try_from(args).map_err(|error| ConfigError::ArgContainsNul {
             server: entry.clone(),
             error,
@@ -719,6 +804,9 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
             name,
             handles,
             indexing,
+            start,
+            idle_stop_seconds,
+            client_file_watching,
         })
     }
 }
@@ -885,6 +973,9 @@ impl LspServerConfig {
             name: None,
             handles: None,
             indexing: IndexingPolicy::Auto,
+            start: StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         }
     }
 
@@ -1166,6 +1257,9 @@ mod tests {
             name: None,
             handles: None,
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         };
 
         assert_eq!(config.language_id, "custom");
@@ -1409,6 +1503,9 @@ mod tests {
             name: None,
             handles: None,
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         };
 
         let tmp = TempDir::new().unwrap();

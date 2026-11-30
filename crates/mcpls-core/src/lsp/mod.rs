@@ -15,6 +15,7 @@ mod transport;
 pub(crate) mod tsserver_pin;
 pub(crate) mod types;
 pub(crate) mod vetting;
+pub(crate) mod watched_files;
 
 pub(crate) use client::{
     CONTENT_MODIFIED_RETRY_METHODS, ColdAnchor, ConnectionId, LoadBasis, LoadWindow, ProgressMark,

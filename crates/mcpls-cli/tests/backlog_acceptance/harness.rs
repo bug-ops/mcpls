@@ -120,11 +120,18 @@ impl Workspace {
 
     /// Messages server `id` has received with method `method`.
     pub fn received(&self, id: &str, method: &str) -> Vec<Value> {
+        self.log(id)
+            .into_iter()
+            .filter(|message| message["method"] == method)
+            .collect()
+    }
+
+    /// Everything server `id` has received or logged, in order.
+    pub fn log(&self, id: &str) -> Vec<Value> {
         std::fs::read_to_string(self.state.join(id).join("received.jsonl"))
             .unwrap_or_default()
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|message| message["method"] == method)
             .collect()
     }
 
@@ -171,14 +178,21 @@ pub struct Mcp {
     stdin: ChildStdin,
     lines: Receiver<String>,
     next_id: i64,
+    unclaimed: Vec<Value>,
     pub initialize_result: Value,
 }
 
 impl Mcp {
     fn start(config: &Path) -> Self {
+        Self::start_with(config, &[])
+    }
+
+    /// Starts `mcpls` with `config` and extra command-line `args`.
+    pub fn start_with(config: &Path, args: &[&str]) -> Self {
         let mut child = mcpls()
             .arg("--config")
             .arg(config)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -199,6 +213,7 @@ impl Mcp {
             stdin,
             lines,
             next_id: 0,
+            unclaimed: Vec::new(),
             initialize_result: Value::Null,
         };
         let response = mcp.request(
@@ -221,18 +236,36 @@ impl Mcp {
 
     /// Sends a request and returns the whole JSON-RPC response.
     pub fn request(&mut self, method: &str, params: &Value) -> Value {
+        let id = self.post(method, params);
+        self.response(id)
+    }
+
+    /// Sends a request without waiting; returns its id for [`Self::response`].
+    pub fn post(&mut self, method: &str, params: &Value) -> i64 {
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    /// Waits for the response to request `id`, in any arrival order.
+    pub fn response(&mut self, id: i64) -> Value {
+        if let Some(index) = self.unclaimed.iter().position(|seen| seen["id"] == id) {
+            return self.unclaimed.swap_remove(index);
+        }
         loop {
             let line = self
                 .lines
                 .recv_timeout(CEILING)
-                .unwrap_or_else(|error| panic!("no response to {method}: {error}"));
+                .unwrap_or_else(|error| panic!("no response to request {id}: {error}"));
             let message: Value = serde_json::from_str(&line).expect("JSON-RPC line");
-            if message["id"] == id && message.get("method").is_none() {
+            if message.get("method").is_some() {
+                continue;
+            }
+            if message["id"] == id {
                 return message;
             }
+            self.unclaimed.push(message);
         }
     }
 

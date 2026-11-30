@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
-use crate::bridge::resources::{DiagnosticsResourceUri, PublishedDiagnosticsUri};
+use crate::bridge::resources::PublishedDiagnosticsUri;
 use crate::bridge::{
     self, DiagnosticsRole, IndexingReset, NotificationCache, Publication, PublicationKind,
     PublishedPathResolver, PushWrite, WorkspaceRoots,
@@ -457,7 +457,7 @@ impl Pump {
         let uris: Vec<&crate::lsp::BoundedUri> = lost
             .uris()
             .iter()
-            .filter(|uri| self.workspace_roots.admits_uri(uri.uri()))
+            .filter(|uri| self.workspace_roots.admits_publication(uri.uri()))
             .collect();
         let publications: Vec<Publication<'_>> = uris
             .iter()
@@ -522,7 +522,7 @@ fn publication_admitted(
     role: DiagnosticsRole,
     workspace_roots: &WorkspaceRoots,
 ) -> bool {
-    role.caches() && workspace_roots.admits_uri(uri)
+    role.caches() && workspace_roots.admits_publication(uri)
 }
 
 /// Applies one drained publication; `published` is the resolution of one that
@@ -558,28 +558,26 @@ async fn apply_publish(
     );
 
     if matches!(write, PushWrite::Stored { .. }) {
-        publish_to_subscribers(subs, || DiagnosticsResourceUri::for_published(&published)).await;
+        publish_to_subscribers(subs, published.canonical()).await;
     }
     publish_invalidated(subs, write.evicted()).await;
 }
 
-/// Queues the resource `make_uri` builds on every session subscribed to it.
+/// Queues the resources of the canonical `file` on every session subscribed to
+/// them.
 ///
-/// `make_uri` is only called when some session has a subscription at all, so
+/// They are only derived when some session has a subscription at all, so
 /// the common case of nobody subscribed costs no URI construction.
-async fn publish_to_subscribers(
-    subs: &SubscriptionRegistry,
-    make_uri: impl FnOnce() -> Option<DiagnosticsResourceUri>,
-) {
+async fn publish_to_subscribers(subs: &SubscriptionRegistry, file: &lsp_types::Uri) {
     if !subs.any_subscription().await {
         return;
     }
 
-    let Some(mcp_uri) = make_uri() else {
-        return;
-    };
+    let keys = subs.keys_for_file(file).await;
     for session in &subs.live_sessions() {
-        session.publish_if_subscribed(&mcp_uri).await;
+        for key in &keys {
+            session.publish_if_subscribed(key).await;
+        }
     }
 }
 
@@ -591,7 +589,10 @@ async fn publish_invalidated(subs: &SubscriptionRegistry, files: &[bridge::Diagn
     }
     let files: HashSet<&bridge::DiagnosticsKey> = files.iter().collect();
     subs.publish_matching(|uri| {
-        bridge::diagnostics_cache_key(uri).is_some_and(|key| files.contains(&key))
+        uri.share_cache_key().map_or_else(
+            || bridge::diagnostics_cache_key(uri).is_some_and(|key| files.contains(&key)),
+            |key| files.contains(key),
+        )
     })
     .await;
 }
@@ -700,9 +701,7 @@ impl bridge::NotificationWiring for PumpWiring {
         &'a self,
         file: &'a lsp_types::Uri,
     ) -> futures::future::BoxFuture<'a, ()> {
-        Box::pin(publish_to_subscribers(&self.shared.subs, || {
-            DiagnosticsResourceUri::for_canonical_file(file)
-        }))
+        Box::pin(publish_to_subscribers(&self.shared.subs, file))
     }
 }
 
@@ -715,6 +714,7 @@ mod pump_tests {
     use tokio::sync::{mpsc, watch};
 
     use super::*;
+    use crate::bridge::resources::DiagnosticsResourceUri;
     use crate::bridge::{IndexingState, Translator};
     use crate::config::LanguageId;
     use crate::runtime::startup::publish_startup_failures;
@@ -1717,6 +1717,64 @@ mod pump_tests {
         assert_eq!(recv_within(&mut rx_x).await, x.as_str());
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_matches!(rx_y.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    /// #1034: a file on a share notifies the authority-free spelling it was
+    /// subscribed under, for a publish, a changed pull and an eviction.
+    #[tokio::test]
+    async fn test_a_share_file_notifies_its_drive_letter_subscription() {
+        use crate::mcp::{SessionHandle, Target};
+
+        let file = Uri::from("file://server/share/ws/a.rs");
+        let key = DiagnosticsResourceUri::share_for_test("lsp-diagnostics:///Z:/ws/a.rs", &file);
+        let subs = make_subs();
+        let session = SessionHandle::new(subs.clone());
+        let (tx, mut rx) = mpsc::channel(8);
+        session
+            .subscribe_for_test(&key, Target::Channel(tx))
+            .await
+            .unwrap();
+        let cache = make_cache();
+        let wiring = PumpWiring {
+            shared: PumpShared {
+                roles: DiagnosticsRoles::default(),
+                notification_cache: Arc::clone(&cache),
+                subs: subs.clone(),
+                workspace_roots: test_workspace_roots(),
+            },
+            cancel: CancellationToken::new(),
+        };
+
+        let published = PublishedDiagnosticsUri::for_test(file.clone(), file.clone());
+        let (feed, mut inbox) = pump_feed();
+        feed.send(LspNotification::publish_for_test(
+            PublishDiagnosticsParams {
+                uri: file.clone(),
+                diagnostics: vec![],
+                version: None,
+            },
+        ))
+        .await
+        .unwrap();
+        let Some(PublishDelivery::Publish(publish)) = inbox.publishes.recv().await else {
+            panic!("no publish in the mailbox");
+        };
+        apply_publish(
+            &ServerId::from_static("rust"),
+            publish,
+            Some(published),
+            DiagnosticsRole::Authoritative,
+            &cache,
+            &subs,
+        )
+        .await;
+        assert_eq!(recv_within(&mut rx).await, key.as_str());
+
+        bridge::NotificationWiring::publish_changed(&wiring, &file).await;
+        assert_eq!(recv_within(&mut rx).await, key.as_str());
+
+        publish_invalidated(&subs, &[bridge::DiagnosticsKey::of(&file)]).await;
+        assert_eq!(recv_within(&mut rx).await, key.as_str());
     }
 
     /// With nobody subscribed a changed pull builds no URI and queues nothing.

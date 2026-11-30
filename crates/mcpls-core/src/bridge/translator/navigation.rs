@@ -2,7 +2,7 @@
 //! handlers.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lsp_types::ReferenceContext;
@@ -15,7 +15,9 @@ use super::dto::{
 };
 use super::enclosing::{Contextualized, LocationContext};
 use super::encoding_ctx::EncodingCtx;
-use super::positioned::{FromPosition, GotoRequest, Positioned, PositionedCall, Settled};
+use super::positioned::{
+    FromPosition, GotoRequest, Positioned, PositionedCall, Settled, SettledRequest, Unsettled,
+};
 use super::routing::{Capability, IndexingGate, PreparedDocument};
 use super::source::SpanRule;
 use crate::bridge::indexing::{
@@ -272,33 +274,53 @@ async fn normalize_locations(
     }
 }
 
-/// Removes from `all` every location that contains `queried` in the document at
-/// `path` and that `without` lacks: the declarations the caller asked about.
+/// Removes from `all` the declarations of the queried symbol that `without`
+/// lacks.
 ///
-/// Containment compares decoded file paths, since a server may escape a URI
-/// differently from the request; presence in `without` compares the server's
-/// own spelling.
+/// A location containing `queried` in the document at `path` is a declaration
+/// the caller asked about. When one of `definitions` contains it too, the
+/// caller asked about a declaration and every definition target is one of the
+/// symbol's declarations as well.
 ///
-/// Both lists are the server's raw answers, so the work is bounded here:
-/// `without` is read up to [`MAX_NORMALIZED_LOCATIONS`], and `all` keeps one
-/// entry more than that so the caller still sees it was cut.
+/// Containment and definition targets compare decoded file paths, since a
+/// server may escape a URI differently from the request; presence in `without`
+/// compares the server's own spelling.
+///
+/// The lists are the server's raw answers, so the work is bounded here:
+/// `without` and `definitions` are read up to [`MAX_NORMALIZED_LOCATIONS`], and
+/// `all` keeps one entry more than that so the caller still sees it was cut.
 fn drop_queried_declarations(
     all: &mut Vec<lsp_types::Location>,
     without: &[lsp_types::Location],
+    definitions: &[lsp_types::Location],
     path: &Path,
     queried: lsp_types::Position,
 ) {
     let without: HashSet<&lsp_types::Location> =
         without.iter().take(MAX_NORMALIZED_LOCATIONS).collect();
+    let targets: HashSet<(PathBuf, lsp_types::Range)> = definitions
+        .iter()
+        .take(MAX_NORMALIZED_LOCATIONS)
+        .filter_map(|target| Some((uri_to_path(&target.uri)?, target.range)))
+        .collect();
+    let holds_queried = |found: &Path, range: lsp_types::Range| {
+        range.start <= queried && queried <= range.end && same_file_lexical(found, path)
+    };
+    let on_declaration = targets
+        .iter()
+        .any(|(found, range)| holds_queried(found, *range));
+    let is_declaration = |location: &lsp_types::Location| {
+        uri_to_path(&location.uri).is_some_and(|found| {
+            holds_queried(&found, location.range)
+                || (on_declaration && targets.contains(&(found, location.range)))
+        })
+    };
     let mut kept = 0_usize;
     all.retain(|location| {
         if kept > MAX_NORMALIZED_LOCATIONS {
             return false;
         }
-        let contains = location.range.start <= queried
-            && queried <= location.range.end
-            && uri_to_path(&location.uri).is_some_and(|found| same_file_lexical(&found, path));
-        let keep = !contains || without.contains(location);
+        let keep = without.contains(location) || !is_declaration(location);
         kept = kept.saturating_add(usize::from(keep));
         keep
     });
@@ -387,6 +409,34 @@ impl GotoResponse for lsp_types::DeclarationResponse {
             }
             Self::DeclarationLinkList(links) => GotoKind::Links(links),
         }
+    }
+}
+
+/// A definition answer is partial during a load like a references answer, and
+/// is asked alongside one.
+impl SettledRequest for lsp_types::DefinitionRequest {
+    const UNSETTLED: Unsettled = Unsettled::Answer;
+
+    fn is_empty(result: &Self::Result) -> bool {
+        match result {
+            None => true,
+            Some(lsp_types::DefinitionResponse::Definition(
+                lsp_types::Definition::LocationList(locations),
+            )) => locations.is_empty(),
+            Some(lsp_types::DefinitionResponse::DefinitionLinkList(links)) => links.is_empty(),
+            Some(lsp_types::DefinitionResponse::Definition(lsp_types::Definition::Location(_))) => {
+                false
+            }
+        }
+    }
+}
+
+/// The locations a go-to-X response names, a link standing for its
+/// `targetSelectionRange`.
+fn goto_targets(response: impl GotoResponse) -> Vec<lsp_types::Location> {
+    match response.into_kind() {
+        GotoKind::Locations(locations) => locations,
+        GotoKind::Links(links) => links.into_iter().map(definition_link_to_location).collect(),
     }
 }
 
@@ -713,9 +763,11 @@ impl Translator {
     }
 
     /// Sends the references request, working around a server that drops more
-    /// than the declaration when told to exclude it: it is asked both ways and
-    /// only the queried declarations are removed. Both asks share the deadline
-    /// counted from `started`.
+    /// than the declaration when told to exclude it: it is asked both ways,
+    /// and for the definition, and only the queried declarations are removed.
+    /// The three requests run concurrently and share the deadline counted from
+    /// `started`; without a definition answer only the queried location can be
+    /// recognized as a declaration.
     async fn references_answer(
         &self,
         doc: &PreparedDocument,
@@ -732,23 +784,43 @@ impl Translator {
 
         let mut including = params.clone();
         including.context.include_declaration = true;
-        let queried = params.text_document_position_params.position;
-        let all = self
-            .settled_request::<lsp_types::ReferencesRequest>(doc, including, started)
-            .await?;
-        let without = self
-            .settled_request::<lsp_types::ReferencesRequest>(doc, params, started)
-            .await?;
+        let position = params.text_document_position_params.clone();
+        let queried = position.position;
+        let references = async {
+            tokio::try_join!(
+                self.settled_request::<lsp_types::ReferencesRequest>(doc, including, started),
+                self.settled_request::<lsp_types::ReferencesRequest>(doc, params, started),
+            )
+        };
+        let definition = self.settled_request::<lsp_types::DefinitionRequest>(
+            doc,
+            lsp_types::DefinitionParams::from_position(position, ()),
+            started,
+        );
+        let (references, definition) = tokio::join!(references, definition);
+        let (all, without) = references?;
+
+        let mut settlement = all.settlement.max(without.settlement);
+        let definitions = match definition {
+            Ok(definition) => {
+                settlement = settlement.max(definition.settlement);
+                definition.result.map_or_default(goto_targets)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "definition request failed, excluding only the queried declaration"
+                );
+                Vec::new()
+            }
+        };
 
         let mut result = all.result;
         if let Some(locations) = &mut result {
             let kept = without.result.unwrap_or_default();
-            drop_queried_declarations(locations, &kept, doc.path(), queried);
+            drop_queried_declarations(locations, &kept, &definitions, doc.path(), queried);
         }
-        Ok(Settled {
-            result,
-            settlement: all.settlement.max(without.settlement),
-        })
+        Ok(Settled { result, settlement })
     }
 
     /// What an empty answer from `server` covers, from tracker state alone.
@@ -863,7 +935,7 @@ mod tests {
     use crate::bridge::translator::testing::*;
     use crate::bridge::{NotificationCache, path_to_uri};
     use crate::config::{IndexingReadyTimeoutSecs, ServerId, ToolKind};
-    use crate::test_lsp::client_path;
+    use crate::test_lsp::{client_path, write_error_response};
     use crate::util::lock_std;
 
     // -----------------------------------------------------------------
@@ -1766,6 +1838,7 @@ mod tests {
             drop_queried_declarations(
                 &mut locations,
                 &without,
+                &[],
                 &tracked_path(file),
                 lsp_types::Position { line, character },
             );
@@ -1793,6 +1866,7 @@ mod tests {
         drop_queried_declarations(
             &mut all,
             &without,
+            &[],
             &tracked_path("a.ts"),
             lsp_types::Position {
                 line: 0,
@@ -1843,7 +1917,7 @@ mod tests {
         };
         let mut locations = vec![escaped.clone(), not_a_file.clone(), escaped];
 
-        drop_queried_declarations(&mut locations, &[], &path, position);
+        drop_queried_declarations(&mut locations, &[], &[], &path, position);
 
         assert_eq!(locations, [not_a_file]);
     }
@@ -1857,6 +1931,7 @@ mod tests {
         drop_queried_declarations(
             &mut locations,
             &[],
+            &[],
             std::path::Path::new(r"C:\test\a.ts"),
             position,
         );
@@ -1864,57 +1939,155 @@ mod tests {
         assert_eq!(locations, []);
     }
 
-    /// #973: a server that treats declarations as references is asked both
-    /// ways, with the declaration first, and only for the caller's exclusion.
+    /// #1029: on a declaration, every definition target leaves the list unless
+    /// the server still reports it without declarations; elsewhere only the
+    /// queried location does.
+    #[test]
+    fn test_drop_queried_declarations_removes_every_declaration_of_the_symbol() {
+        let overload: Spot = ("target.ts", 1, 16, 18);
+        let all = [FUNCTION, overload, CONSUMER_CALL, MAIN_IMPORT];
+        let definitions = [FUNCTION, overload, CONSUMER_CALL].map(located);
+
+        for (file, line, character, expected) in [
+            ("target.ts", 0, 16, vec![CONSUMER_CALL, MAIN_IMPORT]),
+            ("main.ts", 0, 9, vec![FUNCTION, overload, CONSUMER_CALL]),
+        ] {
+            let mut locations = all.map(located).to_vec();
+
+            drop_queried_declarations(
+                &mut locations,
+                &[located(CONSUMER_CALL)],
+                &definitions,
+                &tracked_path(file),
+                lsp_types::Position { line, character },
+            );
+
+            let expected: Vec<_> = expected.into_iter().map(located).collect();
+            assert_eq!(locations, expected, "{file}:{line}:{character}");
+        }
+    }
+
+    /// #1029: the queried declaration leaves the list even when its definition
+    /// range, wider or narrower, differs from its reference range.
+    #[test]
+    fn test_drop_queried_declarations_removes_the_queried_one_with_another_definition_range() {
+        for definition in [("target.ts", 0, 0, 40), ("target.ts", 0, 16, 17)] {
+            let mut locations = [FUNCTION, CONSUMER_CALL].map(located).to_vec();
+
+            drop_queried_declarations(
+                &mut locations,
+                &[located(CONSUMER_CALL)],
+                &[located(definition)],
+                &tracked_path("target.ts"),
+                lsp_types::Position {
+                    line: 0,
+                    character: 16,
+                },
+            );
+
+            assert_eq!(locations, [located(CONSUMER_CALL)], "{definition:?}");
+        }
+    }
+
+    /// A references call on `main.rs` at 1:4 against a server with `quirk`.
+    fn spawn_references(
+        dir: &TempDir,
+        quirk: ReferencesQuirk,
+        include_declaration: bool,
+    ) -> (
+        tokio::task::JoinHandle<Result<Indexed<ReferencesResult>>>,
+        crate::test_lsp::FakeServer,
+        lsp_types::Uri,
+    ) {
+        let server_id = ServerId::from_static("rust");
+        let caps = lsp_types::ServerCapabilities {
+            references_provider: Some(lsp_types::ReferencesProvider::Bool(true)),
+            ..Default::default()
+        };
+        let (translator, server) = translator_with_capabilities(dir, &server_id, caps);
+        let path = dir.path().join("main.rs");
+        fs::write(&path, "fn main() {}\nfn other() {}").unwrap();
+        let (_, client) = translator
+            .client_for_file(&path, ToolKind::References)
+            .unwrap();
+        client.set_references_quirk(quirk);
+        let uri = path_to_uri(&path.canonicalize().unwrap()).unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let handle = tokio::spawn(async move {
+            translator
+                .handle_references(
+                    client_path(path),
+                    pos(1, 4),
+                    include_declaration,
+                    LocationContext::None,
+                )
+                .await
+        });
+        (handle, server, uri)
+    }
+
+    /// Reads `count` requests before any of them is answered, so a request
+    /// that waits for an earlier reply times out here.
+    async fn read_pending(
+        wire: &mut BufReader<&mut tokio::io::DuplexStream>,
+        count: usize,
+    ) -> Vec<serde_json::Value> {
+        let opened = read_framed_message(wire).await;
+        assert_eq!(opened["method"], "textDocument/didOpen");
+        let mut requests = Vec::new();
+        for _ in 0..count {
+            let request = timeout(Duration::from_secs(5), read_framed_message(wire))
+                .await
+                .expect("every request is sent before any reply");
+            requests.push(request);
+        }
+        requests
+    }
+
+    /// What a request asks for: its method and, for references, the flag.
+    fn asked(request: &serde_json::Value) -> (&str, Option<bool>) {
+        (
+            request["method"].as_str().unwrap(),
+            request["params"]["context"]["includeDeclaration"].as_bool(),
+        )
+    }
+
+    /// #973, #1029: a server that treats declarations as references is asked
+    /// both ways and for the definition at once, only for the caller's
+    /// exclusion.
     #[tokio::test]
     async fn test_handle_references_asks_a_quirked_server_both_ways() {
+        const REFERENCES: &str = "textDocument/references";
         for (quirk, include_declaration, sent) in [
             (
                 ReferencesQuirk::DeclarationsAsReferences,
                 false,
-                vec![true, false],
+                vec![
+                    ("textDocument/definition", None),
+                    (REFERENCES, Some(false)),
+                    (REFERENCES, Some(true)),
+                ],
             ),
-            (ReferencesQuirk::DeclarationsAsReferences, true, vec![true]),
-            (ReferencesQuirk::Standard, false, vec![false]),
+            (
+                ReferencesQuirk::DeclarationsAsReferences,
+                true,
+                vec![(REFERENCES, Some(true))],
+            ),
+            (
+                ReferencesQuirk::Standard,
+                false,
+                vec![(REFERENCES, Some(false))],
+            ),
         ] {
             let dir = TempDir::new().unwrap();
-            let server_id = ServerId::from_static("rust");
-            let caps = lsp_types::ServerCapabilities {
-                references_provider: Some(lsp_types::ReferencesProvider::Bool(true)),
-                ..Default::default()
-            };
-            let (translator, mut server) = translator_with_capabilities(&dir, &server_id, caps);
-            let path = dir.path().join("main.rs");
-            fs::write(&path, "fn main() {}").unwrap();
-            let (_, client) = translator
-                .client_for_file(&path, ToolKind::References)
-                .unwrap();
-            client.set_references_quirk(quirk);
-            let translator = Arc::new(translator);
-
-            let handle = {
-                let translator = Arc::clone(&translator);
-                let path = path.to_string_lossy().into_owned();
-                tokio::spawn(async move {
-                    translator
-                        .handle_references(
-                            client_path(path),
-                            pos(1, 4),
-                            include_declaration,
-                            LocationContext::None,
-                        )
-                        .await
-                })
-            };
+            let (handle, mut server, _) = spawn_references(&dir, quirk, include_declaration);
             let mut wire = BufReader::new(&mut server.write_stdout);
-            let opened = read_framed_message(&mut wire).await;
-            assert_eq!(opened["method"], "textDocument/didOpen");
-            for expected in &sent {
-                let request = read_framed_message(&mut wire).await;
-                assert_eq!(
-                    request["params"]["context"]["includeDeclaration"],
-                    serde_json::json!(expected)
-                );
+
+            let requests = read_pending(&mut wire, sent.len()).await;
+            let mut got: Vec<_> = requests.iter().map(asked).collect();
+            got.sort_unstable();
+            assert_eq!(got, sent);
+            for request in &requests {
                 write_response(
                     &mut server.read_half_stdin,
                     &request["id"],
@@ -1925,6 +2098,69 @@ mod tests {
 
             let result = handle.await.unwrap().unwrap();
             assert!(result.result.result.locations.is_empty());
+        }
+    }
+
+    /// #1029: a link names its declaration by `targetSelectionRange`, not by
+    /// the wider `targetRange`; a failed definition leaves only the queried
+    /// location recognizable.
+    #[tokio::test]
+    async fn test_handle_references_reads_link_targets_and_survives_a_failed_definition() {
+        let range = |line: u32, end: u32| {
+            serde_json::json!({
+                "start": {"line": line, "character": 3},
+                "end": {"line": line, "character": end},
+            })
+        };
+        for (definition_fails, expected_lines) in [(false, vec![]), (true, vec![2])] {
+            let dir = TempDir::new().unwrap();
+            let (handle, mut server, uri) =
+                spawn_references(&dir, ReferencesQuirk::DeclarationsAsReferences, false);
+            let mut wire = BufReader::new(&mut server.write_stdout);
+            let uri = uri.as_ref();
+
+            for request in read_pending(&mut wire, 3).await {
+                let id = &request["id"];
+                let writer = &mut server.read_half_stdin;
+                match asked(&request) {
+                    (_, Some(true)) => {
+                        let all = serde_json::json!([
+                            {"uri": uri, "range": range(0, 7)},
+                            {"uri": uri, "range": range(1, 8)},
+                        ]);
+                        write_response(writer, id, all).await;
+                    }
+                    (_, Some(false)) => write_response(writer, id, serde_json::json!([])).await,
+                    _ if definition_fails => {
+                        write_error_response(writer, id, -32603, "no definition").await;
+                    }
+                    _ => {
+                        let links: Vec<_> = [(0, 7), (1, 8)]
+                            .map(|(line, end)| {
+                                serde_json::json!({
+                                    "targetUri": uri,
+                                    "targetRange": range(line, 12),
+                                    "targetSelectionRange": range(line, end),
+                                })
+                            })
+                            .into();
+                        write_response(writer, id, serde_json::json!(links)).await;
+                    }
+                }
+            }
+
+            let result = handle.await.unwrap().unwrap();
+            let lines: Vec<_> = result
+                .result
+                .result
+                .locations
+                .iter()
+                .map(|location| location.inner.location.range.start.line().get())
+                .collect();
+            assert_eq!(
+                lines, expected_lines,
+                "definition fails: {definition_fails}"
+            );
         }
     }
 

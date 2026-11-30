@@ -90,6 +90,8 @@ Rust projects need no configuration. Other languages and clients are covered in 
 - **Workspace symbol search across every language server** of a polyglot project, with each symbol tagged by its server
 - **Address code by symbol name** as well as by position, and restart language servers on demand
 - **Several language servers at once**, started concurrently and stopped with mcpls, with graceful degradation when one fails
+- **Light on polyglot repositories**: optionally start a server on its first request and stop it when idle
+- **Keeps up with changes on disk**: reports them to the language servers that ask for it (trusted workspaces)
 - **stdio by default**, optional HTTP transport with Host and Origin allowlists and resource subscriptions
 - **Untrusted-workspace mode** for analyzing code you do not trust
 - **`mcpls doctor`** checks your language servers without an MCP client

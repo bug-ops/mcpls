@@ -126,7 +126,7 @@ impl Translator {
     /// [`Self::respawn_if_dead`] before this) into either a failure (died
     /// again too soon) or removed entirely (proven stable), so by the time
     /// this runs, a lingering "succeeded" entry never reaches here.
-    fn respawn_backoff_remaining(&self, id: &ServerId) -> Option<Duration> {
+    pub(super) fn respawn_backoff_remaining(&self, id: &ServerId) -> Option<Duration> {
         let (consecutive_failures, last_attempt) = {
             let entry = self.backoff_of(id)?;
             (entry.consecutive_failures, entry.last.at())
@@ -160,7 +160,7 @@ impl Translator {
     }
 
     /// Records a failed respawn attempt for `id`, extending its backoff.
-    fn record_respawn_failure(&self, id: &ServerId) {
+    pub(super) fn record_respawn_failure(&self, id: &ServerId) {
         self.update_backoff(id, RespawnBackoff::after_failure);
     }
 
@@ -191,7 +191,7 @@ impl Translator {
     ///   bypass backoff entirely -- every such cycle would look like a
     ///   fresh, unbacked-off start, spawning one child process per tool
     ///   call forever.
-    fn reconcile_respawn_stability(&self, id: &ServerId) {
+    pub(super) fn reconcile_respawn_stability(&self, id: &ServerId) {
         let now = self.clock.now();
         if let Some(slot) = lock_std(&self.servers).get_mut(id)
             && let Some(RespawnBackoff {
@@ -440,6 +440,7 @@ impl Translator {
         };
         let old_client = self.swap_in(id, new_server, &consumer);
         self.document_tracker.forget_server(id);
+        self.raise_watch_signal();
         (old_client, cleared)
     }
 
@@ -1495,6 +1496,9 @@ sleep 1
                     name: Some(ServerId::from_static("hover-only")),
                     handles: Some(ToolSet::new(vec![ToolKind::Hover]).unwrap()),
                     indexing: crate::bridge::IndexingPolicy::Auto,
+                    start: crate::config::StartPolicy::Eager,
+                    idle_stop_seconds: None,
+                    client_file_watching: None,
                 },
                 LspServerConfig {
                     language_id: LanguageId::from_static("rust"),
@@ -1510,6 +1514,9 @@ sleep 1
                     name: Some(ServerId::from_static("diag-catchall")),
                     handles: None,
                     indexing: crate::bridge::IndexingPolicy::Auto,
+                    start: crate::config::StartPolicy::Eager,
+                    idle_stop_seconds: None,
+                    client_file_watching: None,
                 },
             ];
             let router = ToolRouter::from_configs(configs.iter()).unwrap();

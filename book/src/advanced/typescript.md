@@ -108,11 +108,11 @@ The native server reports diagnostics through pull requests only, does not suppo
 
 ### References without the declaration
 
-Asked to leave out the declaration, the native server also drops imports, re-exports and implementing members, so a symbol that is only re-exported looks unused. mcpls recognizes the server by the name it reports at startup (`typescript-go`). For `get_references` with `include_declaration: false` it asks both ways and removes only the declaration at the queried position.
+Asked to leave out the declaration, the native server also drops imports, re-exports and implementing members, so a symbol that is only re-exported looks unused. mcpls recognizes the server by the name it reports at startup (`typescript-go`). For `get_references` with `include_declaration: false` it asks both ways, and also asks for the definition. When you query from a declaration, it removes the symbol's declarations that the server leaves out of the answer without the declaration. A symbol with several declarations (overloads, merged interfaces or namespaces, module augmentations) loses all of them, as with `typescript-language-server`.
 
 As with `typescript-language-server`, a query from a use removes nothing: query from the declaration (or use `symbol_name`) to leave it out.
 
-One difference remains. For a symbol with several declarations (overloads, merged interfaces or namespaces, module augmentations), `typescript-language-server` removes all of them, while here only the queried one is removed and the others stay listed.
+If the definition request fails, only the declaration at the queried position is removed.
 
 ## What's Next
 

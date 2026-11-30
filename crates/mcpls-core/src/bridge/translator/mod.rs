@@ -8,9 +8,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use self::clock::{Clock, SystemClock};
 use self::encoding_ctx::EncodingCtx;
@@ -48,6 +50,7 @@ mod highlights;
 mod indentation;
 mod kind_filter;
 mod navigation;
+mod on_demand;
 pub use navigation::MAX_NORMALIZED_LOCATIONS;
 mod positioned;
 #[cfg(test)]
@@ -72,6 +75,7 @@ mod symbols;
 #[cfg(test)]
 mod testing;
 mod type_hierarchy;
+mod watching;
 
 pub use addressing::{
     AddressableTool, Addressed, MAX_SYMBOL_NAME_BYTES, PositionSource, ResolvedSymbol,
@@ -105,6 +109,7 @@ pub use source::{ItemIndex, NavigationLocation, SourceOutcome, SourceSkipReason}
 pub use support::{
     MemberStatus, MemberSupport, NotStartedReason, RouteSupport, ToolSupportSnapshot,
 };
+pub use watching::ChangeFlush;
 
 /// Translator handles MCP tool calls by converting them to LSP requests.
 ///
@@ -178,6 +183,17 @@ pub struct Translator {
     /// once initialization has registered the initial pumps; until then a
     /// manual restart reports the server as still initializing.
     wiring: OnceLock<Arc<dyn NotificationWiring>>,
+    /// Raised when the set of connections wanting file changes changes;
+    /// unset while file watching is off.
+    watch_signal: OnceLock<crate::lsp::watched_files::WatchSignal>,
+    /// This translator, for the tasks that start and stop servers.
+    myself: OnceLock<Weak<Self>>,
+    /// On-demand starts and idle stops in flight.
+    transitions: TaskTracker,
+    /// Cancels the transitions that outlive the shutdown grace.
+    abort_transitions: CancellationToken,
+    /// How a request flushes pending file changes before it is sent.
+    change_flush: OnceLock<Arc<dyn ChangeFlush>>,
     /// Time source for respawn-backoff bookkeeping ([`respawn`](self::respawn)).
     /// Always [`SystemClock`] in production; overridden via
     /// [`Self::with_clock`] in tests so backoff-window tests can advance
@@ -226,6 +242,11 @@ impl Translator {
             configured_router: Arc::new(ToolRouter::default()),
             notification_cache: None,
             wiring: OnceLock::new(),
+            watch_signal: OnceLock::new(),
+            change_flush: OnceLock::new(),
+            myself: OnceLock::new(),
+            transitions: TaskTracker::new(),
+            abort_transitions: CancellationToken::new(),
             clock: Arc::new(SystemClock),
             indexing_ready_timeout: navigation::INDEXING_READY_TIMEOUT,
             cold_window: positioned::COLD_WINDOW,
@@ -471,6 +492,7 @@ impl Translator {
             tracing::error!(%id, "LSP server settled twice or was never expected");
         }
         self.rebind_router_to_settled();
+        self.raise_watch_signal();
         (id, language)
     }
 
@@ -675,6 +697,7 @@ impl Translator {
         let id = server.init_config().server_config().id();
         let registered = lock_std(&self.servers).register(id, Backend::Process(server));
         drop(registered.displaced);
+        self.raise_watch_signal();
     }
 
     /// Number of currently registered LSP servers.
@@ -743,6 +766,7 @@ impl Translator {
     /// resolve to a client whose server is gone.
     pub(crate) async fn shutdown_servers(&self) {
         self.begin_shutdown();
+        self.finish_transitions().await;
         let servers: Vec<(ServerId, LspServer)> = lock_std(&self.servers).drain_servers();
         if servers.is_empty() {
             return;
@@ -817,7 +841,9 @@ impl<'a> RouteLoss<'a> {
     const fn of(failure: &'a ServerSpawnFailure) -> Self {
         match &failure.reason {
             StartupFailure::RefusedUntrustedWorkspace(refusal) => Self::Refused(refusal),
-            StartupFailure::Spawn(_) | StartupFailure::InitTaskPanicked => Self::FailedToStart,
+            StartupFailure::Spawn(_)
+            | StartupFailure::InitTaskPanicked
+            | StartupFailure::OnDemandStartFailed(_) => Self::FailedToStart,
         }
     }
 }

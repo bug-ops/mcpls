@@ -3,6 +3,7 @@
 //! This module defines the MCP tools that expose LSP capabilities
 //! to AI agents.
 
+mod bounded_service;
 mod cancel;
 mod custom_request;
 mod handlers;
@@ -14,6 +15,9 @@ mod tool_support;
 mod tools;
 mod usage_skill;
 
+pub(crate) use bounded_service::BoundedEchoService;
+#[cfg(feature = "transport-http")]
+pub(crate) use bounded_service::bounded_skill_uri;
 pub use server::McplsServer;
 pub use session::SubscriptionRegistry;
 #[cfg(test)]

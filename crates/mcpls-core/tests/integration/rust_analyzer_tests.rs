@@ -128,6 +128,9 @@ async fn spawn_rust_analyzer() -> SpawnedServer {
         name: None,
         handles: None,
         indexing: mcpls_core::bridge::IndexingPolicy::Auto,
+        start: mcpls_core::config::StartPolicy::Eager,
+        idle_stop_seconds: None,
+        client_file_watching: None,
     };
 
     let server_init_config = ServerInitConfig::new(
@@ -1107,6 +1110,9 @@ async fn test_progress_notifications_arrive_on_lifecycle_lane() {
         name: None,
         handles: None,
         indexing: mcpls_core::bridge::IndexingPolicy::Auto,
+        start: mcpls_core::config::StartPolicy::Eager,
+        idle_stop_seconds: None,
+        client_file_watching: None,
     };
 
     let server_init_config = ServerInitConfig::new(

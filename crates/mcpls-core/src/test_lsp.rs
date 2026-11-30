@@ -104,6 +104,7 @@ pub fn fake_lsp_client_with_redactions(
         notification_sink,
         lifecycle_tx,
         std::sync::Arc::new(redactions),
+        None,
     );
     (
         client,

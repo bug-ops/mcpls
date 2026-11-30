@@ -32,7 +32,7 @@ use tracing::{debug, warn};
 use crate::bridge::WorkspaceRoots;
 use crate::bridge::resources::{
     DiagnosticsResourceUri, MAX_LISTEN_STREAMS, MAX_SUBSCRIPTIONS, ResourceSubscriptions,
-    SubscriptionError, parse_uri,
+    ShareFile, SubscriptionError, parse_uri,
 };
 use crate::error::BackgroundTask;
 use crate::util::{RestartDelays, lock_std, supervise};
@@ -716,6 +716,25 @@ impl SubscriptionRegistry {
             }
         }
         false
+    }
+
+    /// The resource URIs that stand for `file`.
+    ///
+    /// A local file has the one URI its path encodes. A file on a network
+    /// share has none, so these are the authority-free spellings live sessions
+    /// and listen streams subscribed under after validation. Touches no
+    /// filesystem.
+    pub(crate) async fn keys_for_file(&self, file: &lsp_types::Uri) -> Vec<DiagnosticsResourceUri> {
+        let Some(share) = ShareFile::of_uri(file) else {
+            return DiagnosticsResourceUri::for_canonical_file(file)
+                .into_iter()
+                .collect();
+        };
+        let mut keys = HashSet::new();
+        for session in self.live_sessions() {
+            keys.extend(session.subs.keys_for_share(&share).await);
+        }
+        keys.into_iter().collect()
     }
 
     /// The items whose resource some live session, or `subscriptions/listen`
@@ -1675,5 +1694,39 @@ mod tests {
         state.publish_if_subscribed(&uris[2]).await;
 
         assert!(lock_std(&delivery.pending).is_empty());
+    }
+
+    /// #1034: a share file is found under every spelling some session holds,
+    /// and under none once the last holder is gone.
+    #[tokio::test]
+    async fn test_keys_for_share_file_follow_subscriptions() {
+        let file = lsp_types::Uri::from("file://server/share/ws/a.rs");
+        let raw = "lsp-diagnostics:///Z:/ws/a.rs";
+        let key = DiagnosticsResourceUri::share_for_test(raw, &file);
+        let registry = SubscriptionRegistry::new();
+        let first = SessionHandle::new(registry.clone());
+        let second = SessionHandle::new(registry.clone());
+        for handle in [&first, &second] {
+            let (tx, _rx) = mpsc::channel(8);
+            handle
+                .subscribe_for_test(&key, Target::Channel(tx))
+                .await
+                .unwrap();
+        }
+
+        let spelled = lsp_types::Uri::from("file://SERVER/share/ws/%61.rs");
+        assert_eq!(
+            registry.keys_for_file(&spelled).await,
+            std::slice::from_ref(&key)
+        );
+        for other in ["file://server/share/ws/b.rs", "file://other/share/ws/a.rs"] {
+            let other = lsp_types::Uri::from(other);
+            assert_eq!(registry.keys_for_file(&other).await, [], "{other:?}");
+        }
+
+        assert!(first.state.unsubscribe(None, raw).await);
+        assert_eq!(registry.keys_for_file(&file).await, [key]);
+        drop(second);
+        assert_eq!(registry.keys_for_file(&file).await, []);
     }
 }

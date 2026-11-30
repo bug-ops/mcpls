@@ -293,7 +293,8 @@ pub(super) enum ToolCoverage {
     /// Supported for no listed language (or nothing is configured).
     #[serde(rename = "none")]
     Unsupported,
-    /// Not supported anywhere yet, but at least one server is still initializing.
+    /// Not supported anywhere yet, but a server is still initializing or
+    /// starts on demand.
     Unknown,
     /// Answered by mcpls itself; independent of language servers.
     Always,
@@ -308,9 +309,17 @@ impl ToolCoverage {
                 RouteSupport::Supported { .. } | RouteSupport::PushOnly { .. } => {
                     supported = supported.saturating_add(1);
                 }
-                RouteSupport::Initializing => initializing = true,
+                // A server that has not started has no known capabilities yet.
+                RouteSupport::Initializing
+                | RouteSupport::NotStarted {
+                    reason: NotStartedReason::OnDemand,
+                    ..
+                } => initializing = true,
                 RouteSupport::CapabilityNotAdvertised { .. }
-                | RouteSupport::NotStarted { .. }
+                | RouteSupport::NotStarted {
+                    reason: NotStartedReason::FailedToStart | NotStartedReason::Refused,
+                    ..
+                }
                 | RouteSupport::NoServer => {}
             }
         }
@@ -419,6 +428,14 @@ impl From<&MemberSupport> for RouteStatus {
                 server: Some(server),
             },
             MemberStatus::Unavailable => Self::Unavailable { server },
+            MemberStatus::OnDemand => Self::NotStarted {
+                message: crate::error::Error::ServerNotStarted {
+                    server_id: server.clone(),
+                }
+                .to_string(),
+                server,
+                reason: NotStartedReason::OnDemand,
+            },
         }
     }
 }
@@ -658,10 +675,17 @@ impl ServerText for ToolRoutes {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
     use super::*;
-    use crate::bridge::Translator;
-    use crate::config::{ServerCommand, ServerId, ToolRouter};
+    use crate::bridge::{Translator, WorkspaceRoots};
+    use crate::config::{
+        FileExtension, LspServerConfig, PositionEncodings, ServerCommand, ServerId, StartPolicy,
+        ToolRouter,
+    };
     use crate::error::{Error, ServerSpawnFailure, StartupFailure, UntrustedRefusal};
+    use crate::lsp::ServerInitConfig;
 
     fn supported() -> RouteSupport {
         RouteSupport::Supported {
@@ -695,6 +719,128 @@ mod tests {
         assert_eq!(
             ToolCoverage::from_routes([missing, RouteSupport::NoServer].iter()),
             ToolCoverage::Unsupported
+        );
+    }
+
+    fn lazy_config(name: &'static str) -> LspServerConfig {
+        let mut config = LspServerConfig::rust_analyzer();
+        config.name = Some(ServerId::from_static(name));
+        config.start = StartPolicy::OnDemand;
+        config
+    }
+
+    fn translator_for(configs: &[&LspServerConfig]) -> Translator {
+        Translator::new()
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_router(ToolRouter::from_configs(configs.iter().copied()).unwrap())
+    }
+
+    async fn make_dormant(translator: &Translator, config: &LspServerConfig) {
+        translator
+            .register_dormant(ServerInitConfig::new(
+                config.clone(),
+                WorkspaceRoots::default(),
+                PositionEncodings::DEFAULT,
+                Arc::default(),
+            ))
+            .await;
+    }
+
+    fn report_of(translator: &Translator) -> serde_json::Value {
+        let snapshot = translator.tool_support_snapshot();
+        let report =
+            ToolSupportReport::build(&snapshot, &snapshot.languages(), &McpConfig::default());
+        serde_json::to_value(report).unwrap()["tools"].clone()
+    }
+
+    fn entries(report: &serde_json::Value, document: bool) -> Vec<&serde_json::Value> {
+        report
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                let tool = McpTool::ALL
+                    .into_iter()
+                    .find(|tool| entry["name"] == tool.name())
+                    .unwrap();
+                match tool.spec().backend {
+                    ToolBackend::Document(_) => document,
+                    ToolBackend::Workspace(_) => !document,
+                    ToolBackend::Local => false,
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_language_served_only_by_a_dormant_server_is_unknown_not_none() {
+        let config = lazy_config("lazy");
+        let translator = translator_for(&[&config]);
+        make_dormant(&translator, &config).await;
+
+        let report = report_of(&translator);
+
+        for entry in entries(&report, true)
+            .into_iter()
+            .chain(entries(&report, false))
+        {
+            assert_eq!(entry["coverage"], "unknown", "{entry}");
+            let route = &entry["routes"][0];
+            assert_eq!(route["status"], "not_started", "{entry}");
+            assert_eq!(route["reason"], "on_demand", "{entry}");
+            assert_eq!(route["server"], "lazy", "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_language_whose_only_server_failed_stays_none() {
+        let config = lazy_config("broken");
+        let translator = translator_for(&[&config]);
+        translator.set_expected_servers(HashSet::from([config.id()]));
+        translator.settle_failed(&ServerSpawnFailure {
+            server_id: config.id(),
+            language_id: config.language_id.clone(),
+            command: config.command.server_command().clone(),
+            reason: StartupFailure::InitTaskPanicked,
+        });
+
+        let report = report_of(&translator);
+
+        for entry in entries(&report, true) {
+            assert_eq!(entry["coverage"], "none", "{entry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_workspace_tool_fanned_out_over_dormant_servers_is_unknown() {
+        let first = lazy_config("first");
+        let mut second = lazy_config("second");
+        second.language_id = LanguageId::from_static("python");
+        let translator = translator_for(&[&first, &second]);
+        make_dormant(&translator, &first).await;
+        make_dormant(&translator, &second).await;
+
+        let report = report_of(&translator);
+
+        let [search] = entries(&report, false).try_into().unwrap();
+        assert_eq!(search["coverage"], "unknown", "{search}");
+        assert_eq!(search["routes"].as_array().unwrap().len(), 2, "{search}");
+    }
+
+    #[test]
+    fn a_supported_route_beside_a_dormant_one_is_partial() {
+        let dormant = RouteSupport::NotStarted {
+            server: ServerId::from_static("lazy"),
+            reason: NotStartedReason::OnDemand,
+            message: String::new(),
+        };
+
+        assert_eq!(
+            ToolCoverage::from_routes([supported(), dormant].iter()),
+            ToolCoverage::Partial
         );
     }
 

@@ -1460,7 +1460,7 @@ impl Translator {
         let limit = client.request_timeout();
         match timeout(
             limit,
-            self.open_prepared(server_id, client, &validated, access),
+            self.open_prepared(server_id, client, &validated, access, None),
         )
         .await
         {
@@ -1545,7 +1545,10 @@ impl Translator {
     /// `path` validated as a tool call would, when that leaves it unchanged:
     /// a tracked file that became a symlink out of the workspace roots, or
     /// into another file, is not the document the sweep tracks.
-    async fn revalidated(&self, path: &Path) -> Option<WorkspacePath> {
+    pub(in crate::bridge::translator) async fn revalidated(
+        &self,
+        path: &Path,
+    ) -> Option<WorkspacePath> {
         let client_path = ClientPath::try_from(path.to_path_buf()).ok()?;
         match self.validate_path(&client_path).await {
             Ok(validated) if validated.as_path() == path => Some(validated),

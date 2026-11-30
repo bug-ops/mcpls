@@ -1127,6 +1127,8 @@ pub enum ServerStatus {
     Failed,
     /// The server does not advertise workspace symbol support.
     CapabilityNotAdvertised,
+    /// Starts on demand and is not running; a search never starts it.
+    NotStarted,
 }
 
 /// Result of workspace symbol search.

@@ -88,6 +88,21 @@ pub const LISTEN_STREAMS_EXHAUSTED_ERROR_CODE: i32 = -32053;
 /// ```
 pub const SERVER_RESTARTED_ERROR_CODE: i32 = -32054;
 
+/// Bespoke JSON-RPC code for [`Error::ServerNotStarted`].
+///
+/// Same convention range as [`WORKSPACE_INDEXING_ERROR_CODE`], next unused
+/// slot after [`SERVER_RESTARTED_ERROR_CODE`].
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::error::{SERVER_NOT_STARTED_ERROR_CODE, SERVER_RESTARTED_ERROR_CODE};
+///
+/// assert_eq!(SERVER_NOT_STARTED_ERROR_CODE, -32055);
+/// assert_ne!(SERVER_NOT_STARTED_ERROR_CODE, SERVER_RESTARTED_ERROR_CODE);
+/// ```
+pub const SERVER_NOT_STARTED_ERROR_CODE: i32 = -32055;
+
 /// Structured `data` payload of a retryable JSON-RPC error.
 ///
 /// Each variant pairs a bespoke error code ([`Self::code`]) with its own
@@ -140,6 +155,11 @@ pub enum RetryableErrorData {
         /// Server that was restarted.
         server_id: ServerId,
     },
+    /// The routed server starts on demand and is not running.
+    ServerNotStarted {
+        /// Server that is not running.
+        server_id: ServerId,
+    },
 }
 
 impl RetryableErrorData {
@@ -153,6 +173,7 @@ impl RetryableErrorData {
             }
             Self::ListenStreamsExhausted { .. } => LISTEN_STREAMS_EXHAUSTED_ERROR_CODE,
             Self::ServerRestarted { .. } => SERVER_RESTARTED_ERROR_CODE,
+            Self::ServerNotStarted { .. } => SERVER_NOT_STARTED_ERROR_CODE,
         }
     }
 }

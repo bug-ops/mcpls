@@ -186,3 +186,33 @@ fn test_http_a_second_standalone_stream_ends_the_first() {
         assert!(Instant::now() < deadline, "the first stream is still open");
     }
 }
+
+// #1033
+#[test]
+fn test_http_skills_get_of_a_long_non_skill_uri_has_a_bounded_error() {
+    let server = Server::start();
+    let session = server.session();
+    let headers = format!(
+        "{}Mcp-Session-Id: {session}\r\nMCP-Protocol-Version: 2025-11-25\r\n",
+        server.host()
+    );
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"skills/get","params":{{"uri":"skill://x/{}"}}}}"#,
+        "a".repeat(100_000)
+    );
+
+    let mut stream = server.post("/mcp", &headers, &body);
+    read_head(&mut stream);
+    let mut received = Vec::new();
+    let mut buffer = [0; 4096];
+    while !String::from_utf8_lossy(&received).contains("SKILL.md") {
+        let read = stream.read(&mut buffer).expect("response body");
+        assert!(read > 0, "closed without an answer");
+        received.extend_from_slice(&buffer[..read]);
+        assert!(
+            received.len() <= 2048,
+            "the answer holds more than {} bytes",
+            received.len()
+        );
+    }
+}
