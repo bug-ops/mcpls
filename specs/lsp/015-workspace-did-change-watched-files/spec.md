@@ -47,8 +47,8 @@ related:
 
 > [!success] Implementation status (2026-11-30)
 > Implemented for #889. Verified on macOS, including live runs against real servers (SC-001).
-> The Linux (per-directory) and Windows backends were not run locally and rely on CI. One
-> performance criterion is **not verified** (SC-010). Section 1 describes the state before the
+> The Linux (per-directory) performance criterion (SC-010) was verified in a Linux VM; the
+> Windows backend was not run locally and relies on CI. Section 1 describes the state before the
 > change.
 
 ## 1. Overview
@@ -333,8 +333,13 @@ THEN memory held for pending events never exceeds the bound
 ### Open verification
 
 - [ ] SC-008: passed locally on macOS; Linux and Windows are left to CI
-- [ ] SC-010: **not verified**. It was not measured on a Linux host. A walk alone of about 50,000
-  directories on macOS took 1.4 to 2.6 s, which says nothing about Linux watch installation
+- [x] SC-010: passed. 50,101 of 50,101 directories watched in 0.60, 1.28 and 1.23 s (three runs,
+  from registration to the full inotify watch count, 0.1 s polling), with neither the 65,536 cap
+  nor the system limits reached. Hover during enumeration was served at p50 1.4 to 7.1 ms, p95 100
+  to 172 ms, max 209 ms, higher than after coverage (p50 about 0.5 ms, max 4.2 ms); the first call
+  of each run, baseline included, was answered "still initializing". Environment: release build
+  with a fake server registering `**/*`, in a Linux VM (Docker Desktop on a macOS host, arm64,
+  12 CPUs, 8 GB, overlayfs), not a dedicated host, warm dentry cache; a cold cache was not measured
 
 ### SC-001 results
 
