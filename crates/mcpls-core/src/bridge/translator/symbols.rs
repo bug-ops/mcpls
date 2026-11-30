@@ -18,6 +18,7 @@ use super::encoding_ctx::EncodingCtx;
 use super::kind_filter::SymbolKindFilter;
 use super::navigation::MAX_NORMALIZED_LOCATIONS;
 use super::positioned::{budgeted, document_request};
+use super::respawn::BackoffPolicy;
 use super::routing::{
     Capability, FanOutMembers, FileLocalCapability, IndexingGate, MemberPresence, PreparedDocument,
     WorkspaceRouteLookup, is_untrusted_refusal, lookup_workspace_route, workspace_fan_out_members,
@@ -247,12 +248,17 @@ impl Translator {
         }
 
         let server_id = self.workspace_symbol_server()?;
+        if lock_std(&self.servers).idle_state(&server_id).is_some() {
+            let deadline = self.on_demand_deadline();
+            self.start_on_demand(&server_id, deadline, BackoffPolicy::Honor)
+                .await?;
+        }
         self.respawn_if_dead(&server_id).await?;
-        let (client, expected) = {
+        let (leased, expected) = {
             let servers = lock_std(&self.servers);
-            (servers.client(&server_id), servers.is_expected(&server_id))
+            (servers.lease(&server_id), servers.is_expected(&server_id))
         };
-        let client = client.ok_or_else(|| {
+        let (client, _lease) = leased.ok_or_else(|| {
             if expected {
                 Error::ServerInitializing {
                     server_id: server_id.clone(),
@@ -262,6 +268,7 @@ impl Translator {
             }
         })?;
         self.require_capability(&server_id, Capability::WorkspaceSymbols)?;
+        self.flush_changes(&client).await;
 
         let response =
             budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, workspace_symbol_params(query))
@@ -310,6 +317,7 @@ impl Translator {
             |id| servers.failure(id).is_some_and(is_untrusted_refusal),
             |id| servers.client(id).is_some(),
             |id| servers.is_expected(id),
+            |id| servers.idle_state(id),
         )
     }
 
@@ -428,6 +436,11 @@ impl Translator {
     ) -> Answer {
         match presence {
             MemberPresence::Registered => {}
+            MemberPresence::Dormant => {
+                return Err(MemberFailure::NotStarted(Error::ServerNotStarted {
+                    server_id: id.clone(),
+                }));
+            }
             MemberPresence::Initializing => {
                 return Err(MemberFailure::Initializing {
                     server_id: id.clone(),
@@ -443,13 +456,23 @@ impl Translator {
         if self.dead_server_config(id).is_some() {
             return Err(MemberFailure::Unavailable(Error::ServerTerminated));
         }
-        let client = lock_std(&self.servers).client(id);
-        let Some(client) = client else {
-            return Err(MemberFailure::Unavailable(Error::NoServerConfigured));
+        let (leased, idle) = {
+            let servers = lock_std(&self.servers);
+            (servers.lease(id), servers.idle_state(id).is_some())
+        };
+        let Some((client, _lease)) = leased else {
+            return Err(if idle {
+                MemberFailure::NotStarted(Error::ServerNotStarted {
+                    server_id: id.clone(),
+                })
+            } else {
+                MemberFailure::Unavailable(Error::NoServerConfigured)
+            });
         };
         if let Err(error) = self.require_capability(id, Capability::WorkspaceSymbols) {
             return Err(MemberFailure::CapabilityNotAdvertised(error));
         }
+        self.flush_changes(&client).await;
         let before = self.sample_indexing(id).await;
         let response = budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, params)
             .await
@@ -472,11 +495,12 @@ impl Translator {
                 || router.resolve_any(ToolKind::WorkspaceSymbols).cloned(),
                 |id| servers.client(id).is_some(),
                 |id| servers.is_expected(id),
+                |id| servers.idle_state(id),
                 || !servers.any_expected(),
             )
         };
         let server_id = match lookup {
-            WorkspaceRouteLookup::Registered(id) => id,
+            WorkspaceRouteLookup::Registered(id) | WorkspaceRouteLookup::Dormant(id) => id,
             WorkspaceRouteLookup::Initializing(server_id) => {
                 return Err(Error::ServerInitializing { server_id });
             }
@@ -526,6 +550,7 @@ enum MemberFailure {
     TimedOut(Error),
     Failed(Error),
     CapabilityNotAdvertised(Error),
+    NotStarted(Error),
 }
 
 impl MemberFailure {
@@ -547,6 +572,7 @@ impl MemberFailure {
             Self::TimedOut(_) => ServerStatus::TimedOut,
             Self::Failed(_) => ServerStatus::Failed,
             Self::CapabilityNotAdvertised(_) => ServerStatus::CapabilityNotAdvertised,
+            Self::NotStarted(_) => ServerStatus::NotStarted,
         }
     }
 
@@ -576,7 +602,8 @@ impl MemberFailure {
             Self::Unavailable(error)
             | Self::TimedOut(error)
             | Self::Failed(error)
-            | Self::CapabilityNotAdvertised(error) => error,
+            | Self::CapabilityNotAdvertised(error)
+            | Self::NotStarted(error) => error,
         }
     }
 }
@@ -589,7 +616,8 @@ impl std::fmt::Display for MemberFailure {
             Self::Unavailable(error)
             | Self::TimedOut(error)
             | Self::Failed(error)
-            | Self::CapabilityNotAdvertised(error) => write!(f, "{error}"),
+            | Self::CapabilityNotAdvertised(error)
+            | Self::NotStarted(error) => write!(f, "{error}"),
         }
     }
 }
@@ -1100,6 +1128,9 @@ mod tests {
             name: Some(ServerId::from_static("pyright")),
             handles: Some(ToolSet::new(vec![ToolKind::Hover]).unwrap()),
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         }];
         let router = ToolRouter::from_configs(&configs).unwrap();
         let translator = Translator::new().with_router(router);

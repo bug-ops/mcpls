@@ -104,6 +104,9 @@ pub fn mcpls_config(scenario: &Scenario, repo: &Path, server_path: &Path) -> Res
         name: None,
         handles: None,
         indexing: IndexingPolicy::Auto,
+        start: mcpls_core::config::StartPolicy::Eager,
+        idle_stop_seconds: None,
+        client_file_watching: None,
     }];
     Ok(config)
 }

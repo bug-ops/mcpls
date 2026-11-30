@@ -53,7 +53,9 @@ flowchart TD
     D -- yes --> E["Spawn with cleared environment, sanitized PATH, safe working directory"]
 ```
 
-Every applicable server that is not allowed is refused before it can spawn, restart or respawn. A tool call routed to it returns an error naming the server and the flag that would start it.
+Every applicable server that is not allowed is refused before it can spawn, restart or respawn, also when it is configured to [start on demand](lifecycle.md#start-on-demand-and-stop-when-idle). A tool call routed to it returns an error naming the server and the flag that would start it.
+
+[File watching](lifecycle.md#file-watching) is off in this mode: no server is offered it and mcpls watches no files, even with `client_file_watching = "enabled"`. The `start` and `idle_stop_seconds` keys relax none of these checks.
 
 For the servers you allow, mcpls also checks:
 

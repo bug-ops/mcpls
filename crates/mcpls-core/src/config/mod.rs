@@ -27,7 +27,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
 
-pub use bounded_secs::{BoundedSecs, IndexingReadyTimeoutSecs, InvalidSecs, TimeoutSecs};
+pub use bounded_secs::{
+    BoundedSecs, IdleStopSecs, IndexingReadyTimeoutSecs, InvalidSecs, TimeoutSecs,
+};
 pub use command_stem::CommandStem;
 pub use host_os::HostOs;
 pub use language::{base_language_id, react_variant_language_id};
@@ -50,8 +52,8 @@ pub use routing::{
 use serde::{Deserialize, Serialize};
 pub(crate) use server::MarkerScan;
 pub use server::{
-    BuiltinServer, InvalidAutoSelection, InvalidServerCommand, LaunchCommand, LspServerConfig,
-    ServerCommand, ServerHeuristics, ServerSelection,
+    BuiltinServer, ClientFileWatching, InvalidAutoSelection, InvalidServerCommand, LaunchCommand,
+    LspServerConfig, ServerCommand, ServerHeuristics, ServerSelection, StartPolicy,
 };
 pub use server_args::{InvalidServerArgs, ServerArgs};
 pub use server_env::{
@@ -2571,6 +2573,9 @@ mod tests {
                 name: None,
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             }],
             project_config_status: ProjectConfigStatus::NotIgnored,
             workspace_trust: crate::config::WorkspaceTrust::default(),
@@ -2607,6 +2612,9 @@ mod tests {
                 name: None,
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             }],
             project_config_status: ProjectConfigStatus::NotIgnored,
             workspace_trust: crate::config::WorkspaceTrust::default(),
@@ -2639,6 +2647,9 @@ mod tests {
                 name: None,
                 handles: None,
                 indexing: crate::bridge::IndexingPolicy::Auto,
+                start: crate::config::StartPolicy::Eager,
+                idle_stop_seconds: None,
+                client_file_watching: None,
             }],
             project_config_status: ProjectConfigStatus::NotIgnored,
             workspace_trust: crate::config::WorkspaceTrust::default(),

@@ -7,9 +7,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::AbortHandle;
 
 use super::pull_support::{PullProbe, PullSupport};
@@ -18,7 +19,7 @@ use super::restart::RestartGeneration;
 use super::save_support::SaveSupport;
 use crate::config::ServerId;
 use crate::error::ServerSpawnFailure;
-use crate::lsp::{ConnectionId, LspClient, LspServer};
+use crate::lsp::{ConnectionId, LspClient, LspServer, ServerInitConfig};
 
 /// What a running slot holds.
 ///
@@ -120,6 +121,71 @@ pub(super) enum ServerStatus {
     /// Shut down; its client is kept so late callers fail with
     /// `ServerTerminated` from the dead connection.
     Stopped(LspClient),
+    /// Starts on demand and is not running; keeps what a start needs.
+    Dormant {
+        init: Box<ServerInitConfig>,
+        cause: DormantCause,
+    },
+    /// Being started on demand or stopped for idleness.
+    Transition {
+        kind: TransitionKind,
+        init: Box<ServerInitConfig>,
+        done: watch::Receiver<TransitionState>,
+    },
+}
+
+/// Why a dormant server is not running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DormantCause {
+    /// It was never started, or its last start failed.
+    NotStarted,
+    /// It was stopped after being idle.
+    IdleStopped,
+}
+
+/// What a server in transition is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TransitionKind {
+    Starting,
+    Stopping,
+}
+
+/// Where a transition stands, as its waiters see it.
+#[derive(Debug, Clone)]
+pub(super) enum TransitionState {
+    InProgress,
+    /// The server runs.
+    Started,
+    /// The server was stopped; a waiter may start it again.
+    Stopped,
+    /// The start failed.
+    Failed(Box<ServerSpawnFailure>),
+}
+
+/// How a server that is not running can be brought up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleState {
+    Dormant,
+    Starting,
+    Stopping,
+}
+
+/// Marks one routed request on a server, so it is not stopped for idleness
+/// while the request runs.
+#[derive(Debug)]
+pub(super) struct RouteLease(Arc<AtomicUsize>);
+
+impl RouteLease {
+    fn take(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for RouteLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Manual-restart bookkeeping of one server.
@@ -142,6 +208,8 @@ pub(super) struct ServerSlot {
     pub(super) restart: RestartState,
     /// The task consuming this server's notification lanes.
     pub(super) notification_task: Option<AbortHandle>,
+    /// Routed requests in progress, see [`RouteLease`].
+    leases: Arc<AtomicUsize>,
     /// What a pull request showed about the process behind the connection;
     /// read back only while that connection is the running one.
     pull_probe: Option<(ConnectionId, PullProbe)>,
@@ -155,6 +223,43 @@ impl ServerStatus {
 }
 
 impl ServerSlot {
+    /// Takes the server of an idle slot out to stop it, when nothing uses it:
+    /// running, no lease, `is_idle` for its client, and no respawn or restart
+    /// in flight.
+    fn begin_stop(&mut self, is_idle: impl FnOnce(&LspServer) -> bool) -> Option<Stopping> {
+        if self.leases.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let ServerStatus::Running(backend) = &self.status else {
+            return None;
+        };
+        if !backend.server().is_some_and(is_idle) {
+            return None;
+        }
+        // Held until the status reads `Transition`.
+        let respawn_idle = Arc::clone(&self.respawn_lock).try_lock_owned().ok()?;
+        let init = Box::new(backend.server()?.init_config().clone());
+        let (sender, done) = watch::channel(TransitionState::InProgress);
+        let previous = std::mem::replace(
+            &mut self.status,
+            ServerStatus::Transition {
+                kind: TransitionKind::Stopping,
+                init: init.clone(),
+                done,
+            },
+        );
+        drop(respawn_idle);
+        let ServerStatus::Running(Backend::Process(server)) = previous else {
+            self.status = previous;
+            return None;
+        };
+        Some(Stopping {
+            server,
+            init,
+            sender,
+        })
+    }
+
     fn new(status: ServerStatus) -> Self {
         Self {
             status,
@@ -162,6 +267,7 @@ impl ServerSlot {
             backoff: None,
             restart: RestartState::default(),
             notification_task: None,
+            leases: Arc::default(),
             pull_probe: None,
         }
     }
@@ -226,9 +332,11 @@ impl Servers {
         match &self.0.get(id)?.status {
             ServerStatus::Running(backend) => Some(backend.client()),
             ServerStatus::Stopped(client) => Some(client),
-            ServerStatus::Expected { .. } | ServerStatus::Restarting | ServerStatus::Failed(_) => {
-                None
-            }
+            ServerStatus::Expected { .. }
+            | ServerStatus::Restarting
+            | ServerStatus::Failed(_)
+            | ServerStatus::Dormant { .. }
+            | ServerStatus::Transition { .. } => None,
         }
     }
 
@@ -237,9 +345,11 @@ impl Servers {
         self.0.values().filter_map(|slot| match &slot.status {
             ServerStatus::Running(backend) => Some(backend.client()),
             ServerStatus::Stopped(client) => Some(client),
-            ServerStatus::Expected { .. } | ServerStatus::Restarting | ServerStatus::Failed(_) => {
-                None
-            }
+            ServerStatus::Expected { .. }
+            | ServerStatus::Restarting
+            | ServerStatus::Failed(_)
+            | ServerStatus::Dormant { .. }
+            | ServerStatus::Transition { .. } => None,
         })
     }
 
@@ -414,7 +524,11 @@ impl Servers {
                     slot.status = ServerStatus::Failed(failure.clone());
                     false
                 }
-                ServerStatus::Running(_) | ServerStatus::Restarting | ServerStatus::Stopped(_) => {
+                ServerStatus::Running(_)
+                | ServerStatus::Restarting
+                | ServerStatus::Stopped(_)
+                | ServerStatus::Dormant { .. }
+                | ServerStatus::Transition { .. } => {
                     tracing::debug!(
                         id = %failure.server_id,
                         "startup failure ignored: the server is registered"
@@ -435,6 +549,8 @@ impl Servers {
                     ServerStatus::Running(_)
                         | ServerStatus::Restarting
                         | ServerStatus::Stopped(_)
+                        | ServerStatus::Dormant { .. }
+                        | ServerStatus::Transition { .. }
                         | ServerStatus::Failed(_)
                         | ServerStatus::Expected {
                             prior_failure: Some(_)
@@ -562,9 +678,10 @@ impl Servers {
             .iter()
             .map(|(id, slot)| {
                 let settlement = match &slot.status {
-                    ServerStatus::Running(_) | ServerStatus::Stopped(_) => {
-                        ServerSettlement::Registered
-                    }
+                    ServerStatus::Running(_)
+                    | ServerStatus::Stopped(_)
+                    | ServerStatus::Dormant { .. }
+                    | ServerStatus::Transition { .. } => ServerSettlement::Registered,
                     ServerStatus::Failed(_)
                     | ServerStatus::Expected {
                         prior_failure: Some(_),
@@ -577,6 +694,105 @@ impl Servers {
                 (id.clone(), settlement)
             })
             .collect()
+    }
+
+    /// The config of a dormant or transitioning server.
+    pub(super) fn dormant_config(&self, id: &ServerId) -> Option<ServerInitConfig> {
+        match &self.0.get(id)?.status {
+            ServerStatus::Dormant { init, .. } | ServerStatus::Transition { init, .. } => {
+                Some((**init).clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Marks `init`'s server as one that starts on demand, unless it runs.
+    pub(super) fn register_dormant(&mut self, id: ServerId, init: ServerInitConfig) {
+        let status = ServerStatus::Dormant {
+            init: Box::new(init),
+            cause: DormantCause::NotStarted,
+        };
+        match self.0.get_mut(&id) {
+            Some(slot) if matches!(slot.status, ServerStatus::Running(_)) => {}
+            Some(slot) => slot.status = status,
+            None => {
+                self.0.insert(id, ServerSlot::new(status));
+            }
+        }
+    }
+
+    /// Where a server that is not running stands; `None` otherwise.
+    pub(super) fn idle_state(&self, id: &ServerId) -> Option<IdleState> {
+        match &self.0.get(id)?.status {
+            ServerStatus::Dormant { .. } => Some(IdleState::Dormant),
+            ServerStatus::Transition {
+                kind: TransitionKind::Starting,
+                ..
+            } => Some(IdleState::Starting),
+            ServerStatus::Transition {
+                kind: TransitionKind::Stopping,
+                ..
+            } => Some(IdleState::Stopping),
+            _ => None,
+        }
+    }
+
+    /// The client of `id` with a lease on its slot, taken under this guard.
+    pub(super) fn lease(&self, id: &ServerId) -> Option<(LspClient, RouteLease)> {
+        let client = self.client(id)?;
+        Some((client, RouteLease::take(&self.0.get(id)?.leases)))
+    }
+
+    /// Starts a transition of a dormant `id` towards running, or says what
+    /// there is to wait for.
+    pub(super) fn begin_start(&mut self, id: &ServerId) -> BeginStart {
+        let Some(slot) = self.0.get_mut(id) else {
+            return BeginStart::Unavailable;
+        };
+        match &slot.status {
+            ServerStatus::Running(_) | ServerStatus::Stopped(_) => BeginStart::Running,
+            ServerStatus::Transition { done, .. } => BeginStart::Wait(done.clone()),
+            ServerStatus::Failed(failure) => BeginStart::Failed(Box::new(failure.clone())),
+            ServerStatus::Expected { .. } | ServerStatus::Restarting => BeginStart::Unavailable,
+            ServerStatus::Dormant { init, cause } => {
+                tracing::debug!(%id, ?cause, "starting a server on demand");
+                let init = init.clone();
+                let (sender, done) = watch::channel(TransitionState::InProgress);
+                slot.status = ServerStatus::Transition {
+                    kind: TransitionKind::Starting,
+                    init: init.clone(),
+                    done: done.clone(),
+                };
+                BeginStart::Spawn { init, sender, done }
+            }
+        }
+    }
+
+    /// [`ServerSlot::begin_stop`] for every server.
+    pub(super) fn begin_stops(
+        &mut self,
+        is_idle: impl Fn(&LspServer) -> bool,
+    ) -> Vec<(ServerId, Stopping)> {
+        self.0
+            .iter_mut()
+            .filter_map(|(id, slot)| Some((id.clone(), slot.begin_stop(&is_idle)?)))
+            .collect()
+    }
+
+    /// Makes a slot still in transition dormant again; does nothing for any
+    /// other. Returns whether it did.
+    pub(super) fn restore_dormant(&mut self, id: &ServerId, cause: DormantCause) -> bool {
+        let Some(slot) = self.0.get_mut(id) else {
+            return false;
+        };
+        let ServerStatus::Transition { init, .. } = &slot.status else {
+            return false;
+        };
+        slot.status = ServerStatus::Dormant {
+            init: init.clone(),
+            cause,
+        };
+        true
     }
 
     /// The respawn lock of `id`, or a detached one for an unknown id (nobody
@@ -650,6 +866,31 @@ impl Servers {
         };
         self.register(id, backend);
     }
+}
+
+/// What [`Servers::begin_start`] found.
+pub(super) enum BeginStart {
+    /// The server runs.
+    Running,
+    /// A transition is under way.
+    Wait(watch::Receiver<TransitionState>),
+    /// The caller has to start it and report into `sender`.
+    Spawn {
+        init: Box<ServerInitConfig>,
+        sender: watch::Sender<TransitionState>,
+        done: watch::Receiver<TransitionState>,
+    },
+    /// The server failed at startup.
+    Failed(Box<ServerSpawnFailure>),
+    /// Not a server that can be started now.
+    Unavailable,
+}
+
+/// A server taken out by [`Servers::begin_stop`].
+pub(super) struct Stopping {
+    pub(super) server: LspServer,
+    pub(super) init: Box<ServerInitConfig>,
+    pub(super) sender: watch::Sender<TransitionState>,
 }
 
 /// What [`Servers::register`] found in the slot it overwrote.

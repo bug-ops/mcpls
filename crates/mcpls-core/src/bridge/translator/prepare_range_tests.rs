@@ -630,6 +630,9 @@ fn handles_config(name: &str, handles: Vec<ToolKind>) -> LspServerConfig {
         name: Some(ServerId::new(name).unwrap()),
         handles: Some(ToolSet::new(handles).unwrap()),
         indexing: IndexingPolicy::Auto,
+        start: crate::config::StartPolicy::Eager,
+        idle_stop_seconds: None,
+        client_file_watching: None,
     }
 }
 

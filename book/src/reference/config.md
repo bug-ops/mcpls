@@ -177,6 +177,9 @@ One table per language server.
 | `handles` | array of strings | unset (catch-all) | Routing values this server serves |
 | `indexing` | `"disabled"` | unset | Opt out of indexing gating |
 | `selection` | `"explicit"` or `"auto"` | `"explicit"` | Native TypeScript 7 selection |
+| `start` | `"eager"` or `"on_demand"` | `"eager"` | When the server starts ([details](#start-and-idle_stop_seconds)) |
+| `idle_stop_seconds` | integer, 60 to 86400 | unset (never) | Stop an idle server ([details](#start-and-idle_stop_seconds)) |
+| `client_file_watching` | `"enabled"` or `"disabled"` | by server | Report file changes to the server ([details](#client_file_watching)) |
 
 ### `file_patterns`
 
@@ -280,6 +283,25 @@ Set to `"disabled"` to exempt this server from indexing-readiness gating, for a 
 ### `selection`
 
 Valid only on a `typescript-language-server` command, and written on the generated default `typescript` entry. `"auto"` lets mcpls replace `command` and `args` with the native TypeScript 7 server. See [TypeScript](../advanced/typescript.md#option-2-let-mcpls-choose).
+
+### `start` and `idle_stop_seconds`
+
+`start = "on_demand"` leaves the server stopped until a request needs it. `idle_stop_seconds` stops a server, eager or on-demand, that has had no request for that long; the next request starts it again. An unknown `start` value or a number outside 60 to 86400 is a startup error.
+
+```toml
+[[lsp_servers]]
+language_id = "go"
+command = "gopls"
+file_patterns = ["**/*.go"]
+start = "on_demand"
+idle_stop_seconds = 900
+```
+
+Which calls start a server, and what a stop discards, is in [Start on demand and stop when idle](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle).
+
+### `client_file_watching`
+
+Whether mcpls offers the server `workspace/didChangeWatchedFiles` and reports on-disk changes to it. Unset, every server gets the offer except one whose program is `rust-analyzer`, which watches files itself. `"enabled"` or `"disabled"` overrides that. The key has no effect in an [untrusted workspace](../advanced/untrusted-mode.md), where file watching is always off, or on platforms other than Linux, macOS and Windows. See [File watching](../advanced/lifecycle.md#file-watching).
 
 ## Complete examples
 

@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Language servers are told about files created, changed and deleted on disk (`workspace/didChangeWatchedFiles`), except rust-analyzer by default and untrusted mode; `client_file_watching` overrides the default (#889).
+- `[[lsp_servers]] start = "on_demand"` starts a server on first use and `idle_stop_seconds` stops an idle one (#975).
 - `mcpls doctor` checks that configured language servers resolve, start and support the tools, as a JSON report (#976, #1037).
 - `[mcp] tools` enables or disables tools by name (#995, #1037).
 - `[mcp] location_format = "relative"` returns location URIs relative to a stated workspace root (#977, #1037).
@@ -33,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** the minimum supported Rust version is 1.100 (#968, #1045).
 - Cargo builds from a checkout deny lint warnings via `.cargo/config.toml` (#941, #1045).
+- **Breaking:** `LspServerConfig` gains `start`, `idle_stop_seconds` and `client_file_watching`, and `NotStartedReason` gains `OnDemand` (#889, #975).
+- Dependencies: `notify` 9 (native file events) and `globset` (watcher globs); `deny.toml` excepts CC0-1.0 for `notify` and BSL-1.0 for `xxhash-rust` (#889).
 - **Breaking:** `Location.uri` is `LocationUri`; `LocationsResult`, `Diagnostic` and `McpConfig` gain fields, and `diagnostics_from_cache_entry` takes the workspace roots (#977, #979, #995, #1037).
 - **Breaking:** `handle_references` and the hierarchy handlers return `Indexed<..>` (#1019, #1037).
 - **Breaking:** `ResourceUriError` variants are reworked and hold bounded payloads (#958, #1037).
@@ -57,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Docker image contains the real `mcpls` binary, not the dummy dependency-cache build (#1039, #1045).
+- Rename and references wait until pyright reports the end of source enumeration (#1028).
+- Subscriptions on network-share files receive resource updates (#1034).
+- `skills/get` no longer echoes an unbounded invalid URI (#1033).
+- TypeScript 7 `get_references` without the declaration omits the other declarations of overloaded and merged symbols (#1029).
 - Rename and references right after server start wait for project enumeration instead of returning a partial result (#1016, #1037).
 - A load that keeps reporting past 60 s still fails rename retryably (#1018, #1037).
 - A request the server rejects during a load is resent after it or fails retryably (#1017, #1037).

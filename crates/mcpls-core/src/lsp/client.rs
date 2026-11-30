@@ -1,9 +1,12 @@
 //! LSP client implementation with async request/response handling.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 
-use lsp_types::{ErrorCodes, LspErrorCodes, LspRequestMethod};
+use lsp_types::{
+    DidChangeWatchedFilesNotification, DidChangeWatchedFilesParams, ErrorCodes, FileEvent,
+    LspErrorCodes, LspRequestMethod,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -20,9 +23,10 @@ use crate::lsp::types::{
     JsonRpcOutcome, JsonRpcReply, JsonRpcRequest, JsonRpcResponse, JsonRpcVersion, LostPublish,
     LspNotification, ProgressKind, RequestId, UndecodableReason,
 };
+use crate::lsp::watched_files::WatchRegistry;
 use crate::lsp::{DropLog, Lane, NotificationSink, ReferencesQuirk, ServerMessage};
 use crate::redaction::{RedactedText, Redactions};
-use crate::util::{DropCounter, MAX_ERROR_MESSAGE_CALLER_BYTES};
+use crate::util::{DropCounter, MAX_ERROR_MESSAGE_CALLER_BYTES, lock_std};
 
 mod cancel;
 mod load_window;
@@ -303,8 +307,56 @@ pub struct LspClient {
     /// Load activity as read by the message loop, shared by every clone.
     load: Arc<LoadWindow>,
 
+    /// The server's file watchers; `None` when it was not offered any.
+    watches: Option<Arc<WatchRegistry>>,
+
+    /// Requests in progress and when the last one ended, shared by every clone.
+    activity: Arc<Activity>,
+
     /// Set once from the `initialize` answer, shared by every clone.
     references_quirk: Arc<OnceLock<ReferencesQuirk>>,
+}
+
+/// The requests a connection has in progress.
+#[derive(Debug)]
+struct Activity {
+    in_progress: AtomicUsize,
+    last: StdMutex<Instant>,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            in_progress: AtomicUsize::new(0),
+            last: StdMutex::new(Instant::now()),
+        }
+    }
+}
+
+impl Activity {
+    fn touch(&self) {
+        *lock_std(&self.last) = Instant::now();
+    }
+
+    fn busy(&self) -> Busy<'_> {
+        self.in_progress.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        Busy(self)
+    }
+
+    fn idle_for(&self) -> Option<Duration> {
+        (self.in_progress.load(Ordering::Acquire) == 0).then(|| lock_std(&self.last).elapsed())
+    }
+}
+
+/// One request in progress; ends on drop.
+struct Busy<'a>(&'a Activity);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.in_progress.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Identity of one client connection, and so of one server process.
@@ -312,11 +364,11 @@ pub struct LspClient {
 /// Clones of a client share it; every client built by this process gets a
 /// distinct one, so a result tied to a replaced process is told apart from the
 /// running one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionId(u64);
 
 impl ConnectionId {
-    fn next() -> Self {
+    pub(crate) fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
@@ -340,6 +392,8 @@ impl Clone for LspClient {
             redactions: Arc::clone(&self.redactions),
             connection_id: self.connection_id,
             load: Arc::clone(&self.load),
+            watches: self.watches.clone(),
+            activity: Arc::clone(&self.activity),
             references_quirk: Arc::clone(&self.references_quirk),
         }
     }
@@ -361,6 +415,7 @@ struct InboundState {
     redactions: Arc<Redactions>,
     settings: Option<Arc<LspSettings>>,
     load: Arc<LoadWindow>,
+    watches: Option<Arc<WatchRegistry>>,
 }
 
 /// Where an inbound notification goes, with the sender that takes it; see
@@ -443,6 +498,8 @@ impl LspClient {
             redactions: Arc::default(),
             connection_id: ConnectionId::next(),
             load: Arc::default(),
+            watches: None,
+            activity: Arc::default(),
             references_quirk: Arc::default(),
         }
     }
@@ -472,7 +529,7 @@ impl LspClient {
         config: LspServerConfig,
         transport: (LspTransport, LspTransportReader),
     ) -> Self {
-        Self::spawn(config, transport, None, Arc::default())
+        Self::spawn(config, transport, None, Arc::default(), None)
     }
 
     /// Create client from transport with notification forwarding.
@@ -489,12 +546,13 @@ impl LspClient {
         notification_tx: NotificationSink,
         lifecycle_tx: mpsc::Sender<LspNotification>,
         redactions: Arc<Redactions>,
+        watches: Option<Arc<WatchRegistry>>,
     ) -> Self {
         let lanes = Lanes {
             notifications: notification_tx,
             lifecycle: lifecycle_tx,
         };
-        Self::spawn(config, transport, Some(lanes), redactions)
+        Self::spawn(config, transport, Some(lanes), redactions, watches)
     }
 
     /// Starts the message loop over `transport` and returns the client that owns it.
@@ -503,6 +561,7 @@ impl LspClient {
         transport: (LspTransport, LspTransportReader),
         lanes: Option<Lanes>,
         redactions: Arc<Redactions>,
+        watches: Option<Arc<WatchRegistry>>,
     ) -> Self {
         let pending_requests = PendingRequests::default();
         let pending_failure = Arc::<StdMutex<PendingFailure>>::default();
@@ -521,6 +580,7 @@ impl LspClient {
                 redactions: Arc::clone(&redactions),
                 settings: Self::shared_settings(&config),
                 load: Arc::clone(&load),
+                watches: watches.clone(),
             },
         ));
 
@@ -536,6 +596,8 @@ impl LspClient {
             redactions,
             connection_id: ConnectionId::next(),
             load,
+            watches,
+            activity: Arc::default(),
             references_quirk: Arc::default(),
         }
     }
@@ -559,6 +621,36 @@ impl LspClient {
     /// The load activity of this connection, ordered with its responses.
     pub(crate) fn load_window(&self) -> &LoadWindow {
         &self.load
+    }
+
+    /// How long no request has been in progress; `None` while one is.
+    pub(crate) fn idle_for(&self) -> Option<Duration> {
+        self.activity.idle_for()
+    }
+
+    /// This client with `watches` as its connection's registry.
+    #[cfg(test)]
+    pub(crate) fn with_watch_registry(mut self, watches: Arc<WatchRegistry>) -> Self {
+        self.watches = Some(watches);
+        self
+    }
+
+    /// The file watchers of this connection, when the server was offered any.
+    pub(crate) const fn watch_registry(&self) -> Option<&Arc<WatchRegistry>> {
+        self.watches.as_ref()
+    }
+
+    /// Sends one `workspace/didChangeWatchedFiles` for `changes`, which the
+    /// caller keeps non-empty, bounded and inside the workspace roots.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::notify`].
+    pub(crate) async fn notify_watched_files(&self, changes: Vec<FileEvent>) -> Result<()> {
+        self.notify_typed::<DidChangeWatchedFilesNotification>(DidChangeWatchedFilesParams {
+            changes,
+        })
+        .await
     }
 
     /// Identity of the connection this client and its clones talk over.
@@ -759,6 +851,7 @@ impl LspClient {
         P: Serialize,
         R: DeserializeOwned,
     {
+        let _busy = self.activity.busy();
         let params_value = Self::omit_null_params(
             serde_json::to_value(params).map_err(|e| UnclassifiedError::logged(e.into()))?,
         );
@@ -1091,6 +1184,9 @@ impl LspClient {
         // drain (#451) already resolved is gone from the map by now -- only
         // requests with no answer get failed here (#458).
         Self::drain_and_fail_pending(&inbound.pending_requests, &pending_failure);
+        if let Some(watches) = &inbound.watches {
+            watches.close();
+        }
         if let Err(ref e) = result {
             error!(error = %e, "Message loop exiting with error");
         } else {
@@ -1345,6 +1441,7 @@ impl LspClient {
             redactions,
             settings,
             load,
+            watches,
         } = inbound;
         let lanes = lanes.as_ref();
         let settings = settings.as_deref();
@@ -1393,7 +1490,7 @@ impl LspClient {
             | InboundMessage::UndecodableFrame => {}
             InboundMessage::Request(request) => {
                 debug!(method = %request.method, id = ?request.id, "Received server request");
-                let reply = Self::server_request_reply(request, settings);
+                let reply = Self::server_request_reply(request, settings, watches.as_deref());
                 let value = serde_json::to_value(&reply)?;
                 transport.send(&value).await?;
             }
@@ -1457,9 +1554,17 @@ impl LspClient {
     fn server_request_reply(
         request: JsonRpcRequest,
         settings: Option<&LspSettings>,
+        watches: Option<&WatchRegistry>,
     ) -> JsonRpcReply {
-        let outcome =
-            Self::server_request_result(&request.method, request.params.as_ref(), settings);
+        let outcome = match (watches, LspRequestMethod::from(request.method.as_str())) {
+            (Some(watches), LspRequestMethod::ClientRegisterCapability) => watches
+                .register(request.params.as_ref())
+                .map(|()| Value::Null),
+            (Some(watches), LspRequestMethod::ClientUnregisterCapability) => watches
+                .unregister(request.params.as_ref())
+                .map(|()| Value::Null),
+            _ => Self::server_request_result(&request.method, request.params.as_ref(), settings),
+        };
         JsonRpcReply::new(request.id, outcome.into())
     }
 
@@ -1894,6 +1999,24 @@ mod tests {
             Redactions::new([("API_TOKEN".to_owned(), "SuperSecretValue123".to_owned())]);
         LspClient::redact_notification(&mut notification, &matching);
         assert!(!format!("{notification:?}").contains("SuperSecretValue123"));
+    }
+
+    /// The idle stop relies on a request in progress never reading as idle.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_with_a_request_in_progress_is_not_idle() {
+        let activity = Activity::default();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(activity.idle_for(), Some(Duration::from_secs(5)));
+
+        let first = activity.busy();
+        let second = activity.busy();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(activity.idle_for(), None);
+        drop(first);
+        assert_eq!(activity.idle_for(), None);
+        drop(second);
+
+        assert_eq!(activity.idle_for(), Some(Duration::ZERO));
     }
 
     #[test]
@@ -2413,7 +2536,7 @@ mod tests {
     }
 
     fn reply_json(request: JsonRpcRequest) -> Value {
-        serde_json::to_value(LspClient::server_request_reply(request, None)).unwrap()
+        serde_json::to_value(LspClient::server_request_reply(request, None, None)).unwrap()
     }
 
     #[tokio::test]
@@ -2672,6 +2795,8 @@ mod tests {
             redactions: Arc::default(),
             connection_id: ConnectionId::next(),
             load: Arc::default(),
+            watches: None,
+            activity: Arc::default(),
             references_quirk: Arc::default(),
         };
 

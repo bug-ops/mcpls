@@ -1,13 +1,22 @@
 //! The streamable-HTTP transport runner.
 
+use axum::body::{Body, BodyDataStream, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{Method, header};
+use futures::{Stream, StreamExt as _};
+use serde_json::Value;
+
 use super::allowlist::{AllowedOrigin, effective_allowed_hosts};
 use super::body::enforce_body_inactivity;
-use super::config::{ConnectionLimit, HeaderReadTimeout, HttpConfig, WriteStallTimeout};
+use super::config::{
+    ConnectionLimit, HeaderReadTimeout, HttpConfig, RequestBodyLimit, WriteStallTimeout,
+};
 use super::connection_io::ConnectionIo;
 use super::lease::attach_listen_lease;
 use super::request_filter::{RequestFilter, filter_request};
 use super::session_manager::{CappedSessionManager, enforce_session_cap, supervise_idle_reaper};
 use super::shutdown::ShutdownSignal;
+use crate::mcp::bounded_skill_uri;
 
 /// Run the MCP server over Streamable HTTP (MCP spec 2025-11-25).
 ///
@@ -176,6 +185,87 @@ fn session_factory(
     move || Ok(mcp_for_factory.for_new_session())
 }
 
+/// Shortens the URI of a `skills/get` that `rmcp` would refuse and echo whole
+/// (#1033); every other request reaches `rmcp` with its body unchanged.
+///
+/// `rmcp`'s HTTP service accepts only a `ServerHandler`, whose dispatch echoes
+/// the URI before any handler runs, so the stdio wrapper cannot be used here.
+///
+/// Nothing is read until `rmcp` polls the body, so a request it refuses from
+/// the headers alone still gets that answer at once. `Content-Length` is
+/// dropped because the length is not known until then.
+async fn bound_echoed_skill_uri(
+    State(limit): State<RequestBodyLimit>,
+    request: Request,
+) -> Request {
+    let is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            // The same comparison as `rmcp`'s, so no body it parses is skipped.
+            let essence = value.split_once(';').map_or(value, |(essence, _)| essence);
+            essence.trim().eq_ignore_ascii_case("application/json")
+        });
+    if request.method() != Method::POST || !is_json {
+        return request;
+    }
+    let (mut parts, body) = request.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let rewritten = rewrite_body(body.into_data_stream(), limit.get());
+    let body = Body::from_stream(futures::stream::once(rewritten).flatten());
+    Request::from_parts(parts, body)
+}
+
+/// Collects `chunks` and bounds a refused `skills/get` URI in them.
+///
+/// A body over `limit` or one that fails is handed on as received, so `rmcp`
+/// answers it as it would without this step.
+async fn rewrite_body(
+    mut chunks: BodyDataStream,
+    limit: usize,
+) -> impl Stream<Item = Result<Bytes, axum::Error>> {
+    let mut buffered = Vec::new();
+    let failure = loop {
+        match chunks.next().await {
+            Some(Ok(chunk)) => {
+                buffered.extend_from_slice(&chunk);
+                if buffered.len() > limit {
+                    break None;
+                }
+            }
+            Some(Err(error)) => break Some(Err(error)),
+            None => {
+                if let Some(rewritten) = bounded_skills_get_body(&buffered) {
+                    buffered = rewritten;
+                }
+                break None;
+            }
+        }
+    };
+    futures::stream::iter(std::iter::once(Ok(Bytes::from(buffered))).chain(failure)).chain(chunks)
+}
+
+/// `body` with the refused `skills/get` URI bounded, or `None` when it must
+/// pass unchanged. `rmcp` accepts no batch array, so only one object matters.
+fn bounded_skills_get_body(body: &[u8]) -> Option<Vec<u8>> {
+    // JSON can spell the method with escapes, `\/` or any `\u`; those bodies
+    // are parsed too and the decoded method decides.
+    let may_name_method = body.array_windows().any(|window| window == b"skills/get")
+        || body.array_windows().any(|window| window == br"skills\/get")
+        || body.array_windows().any(|window| window == br"\u");
+    if !may_name_method {
+        return None;
+    }
+    let mut message: Value = serde_json::from_slice(body).ok()?;
+    if message.get("method")?.as_str()? != "skills/get" {
+        return None;
+    }
+    let uri = message.get_mut("params")?.get_mut("uri")?;
+    *uri = Value::String(bounded_skill_uri(uri.as_str()?)?);
+    serde_json::to_vec(&message).ok()
+}
+
 /// The `rmcp` service configuration for `cfg` served on `local_addr`.
 ///
 /// `rmcp` accepts a request without `Origin`, so non-browser clients are
@@ -261,6 +351,10 @@ pub async fn serve_http(
             attach_listen_lease,
         ))
         .layer(axum::middleware::from_fn(enforce_session_cap))
+        .layer(axum::middleware::map_request_with_state(
+            cfg.max_request_body,
+            bound_echoed_skill_uri,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             cfg.header_read_timeout,
             enforce_body_inactivity,
@@ -489,6 +583,118 @@ pub(super) const HTTP_GRACEFUL_SHUTDOWN_TIMEOUT: std::time::Duration =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request_body(method: &str, uri: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": method, "params": {"uri": uri}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_a_refused_skills_get_body_is_bounded() {
+        let long = format!("skill://x/{}", "a".repeat(100_000));
+        let plain = request_body("skills/get", &long);
+        let spelled = |method: &str| {
+            String::from_utf8(plain.clone())
+                .unwrap()
+                .replace("skills/get", method)
+                .into_bytes()
+        };
+        let solidus = spelled(r"skills\/get");
+        let unicode = spelled(r"skills/get");
+
+        for body in [plain, solidus, unicode] {
+            let rewritten = bounded_skills_get_body(&body).unwrap();
+
+            assert!(rewritten.len() < 512);
+            let message: Value = serde_json::from_slice(&rewritten).unwrap();
+            assert_eq!(message["id"], 2);
+            assert_eq!(message["method"], "skills/get");
+            let uri = message["params"]["uri"].as_str().unwrap();
+            assert_eq!(rmcp::model::skill_name_from_uri(uri), None);
+        }
+    }
+
+    #[test]
+    fn test_other_bodies_pass_unchanged() {
+        let long = "a".repeat(10_000);
+        let batch = [
+            b"[".to_vec(),
+            request_body("skills/get", &long),
+            b"]".to_vec(),
+        ]
+        .concat();
+        let bodies = [
+            request_body("skills/get", "skill://x/SKILL.md"),
+            request_body("resources/read", &long),
+            request_body("resources/read", "skills/get"),
+            br#"{"method":"tools/call","params":{"method":"skills/get","uri":"x"}}"#.to_vec(),
+            br#"{"method":"skills/get","params":{}}"#.to_vec(),
+            br#"{ "method" : "ping", "params" : {"uri":"A"} }"#.to_vec(),
+            b"skills/get".to_vec(),
+            batch,
+        ];
+
+        for body in bodies {
+            assert_eq!(bounded_skills_get_body(&body), None);
+        }
+    }
+
+    /// What the layer hands on for `body`.
+    async fn forwarded(body: &str, limit: usize) -> String {
+        let request = Request::post("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let limit = RequestBodyLimit::new(limit).unwrap();
+
+        let request = bound_echoed_skill_uri(State(limit), request).await;
+
+        assert!(!request.headers().contains_key(header::CONTENT_LENGTH));
+        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_the_skill_uri_layer_forwards_every_other_body_unchanged() {
+        let other = r#"{ "method" : "ping" }"#;
+        assert_eq!(forwarded(other, 1024).await, other);
+
+        let long = String::from_utf8(request_body("skills/get", &"a".repeat(1000))).unwrap();
+        assert!(forwarded(&long, 4096).await.len() < long.len());
+        // Over the limit: handed on whole for `rmcp` to refuse.
+        assert_eq!(forwarded(&long, 64).await, long);
+    }
+
+    /// The layer reads every media type `rmcp` accepts as JSON.
+    #[tokio::test]
+    async fn test_the_skill_uri_layer_matches_the_media_type_as_rmcp_does() {
+        let long = request_body("skills/get", &"a".repeat(1000));
+        for (content_type, bounded) in [
+            ("Application/JSON", true),
+            (" application/json ; charset=utf-8", true),
+            ("APPLICATION/JSON;charset=UTF-8", true),
+            ("application/jsonl", false),
+            ("text/plain; type=application/json", false),
+        ] {
+            let request = Request::post("/")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(long.clone()))
+                .unwrap();
+            let limit = RequestBodyLimit::new(4096).unwrap();
+
+            let request = bound_echoed_skill_uri(State(limit), request).await;
+
+            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes.len() < long.len(), bounded, "{content_type}");
+        }
+    }
 
     #[test]
     fn test_session_servers_report_the_shutdown_token_as_their_stop() {

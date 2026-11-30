@@ -65,10 +65,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use bridge::{NotificationCache, Translator, WorkspaceRoots};
+use config::{IdleStopSecs, ServerId, ToolRouter};
 pub use config::{
     ProjectConfigStatus, ProjectConfigTrust, ServerAllowlist, ServerConfig, WorkspaceTrust,
 };
-use config::{ServerId, ToolRouter};
 pub use doctor::{
     Applicability, Coverage, CoverageStatus, DoctorReport, InitializeOutcome, LanguageCoverage,
     ServerReport, ToolStatus, Verdict, doctor,
@@ -76,8 +76,11 @@ pub use doctor::{
 pub use error::Error;
 use error::ServerSpawnFailure;
 use lsp::ServerInitConfig;
+use lsp::watched_files::FileWatching;
 use mcp::SubscriptionRegistry;
 use runtime::disk_sweep::{spawn_disk_sweep, stop_disk_sweep};
+use runtime::file_watch::{spawn_file_watch, stop_file_watch};
+use runtime::idle_stop::{spawn_idle_stop, stop_idle_stop};
 use runtime::{StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -320,6 +323,13 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     // validate a path from their own copy without locking `translator` below.
 
     let translator = Arc::new(translator);
+    translator.install_self();
+    let shortest_idle_bound = applicable_configs
+        .iter()
+        .filter_map(|config| config.server_config().idle_stop_seconds)
+        .map(IdleStopSecs::as_duration)
+        .min();
+    let applicable_configs = watching_configs(applicable_configs, &translator);
     // Shared across every session (one per HTTP session, or the sole stdio
     // session): each joins it on its first subscribe -- see
     // `SubscriptionRegistry`.
@@ -358,6 +368,14 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
         &cancel,
     );
 
+    let file_watch = spawn_file_watch(&translator, &cancel);
+    let idle_stop = spawn_idle_stop(
+        &translator,
+        &subscription_registry,
+        shortest_idle_bound,
+        &cancel,
+    );
+
     info!("Starting MCP server with rmcp...");
     let mcp_server = mcp::McplsServer::new(
         Arc::clone(&translator),
@@ -378,11 +396,36 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
         Transport::Http(cfg) => run_http(mcp_server, cfg, shutdown_signal).await,
     };
 
+    if let Some(idle_stop) = idle_stop {
+        stop_idle_stop(idle_stop).await;
+    }
+    if let Some(file_watch) = file_watch {
+        stop_file_watch(file_watch).await;
+    }
     stop_disk_sweep(disk_sweep).await;
     shutdown(&cancel, &translator, lsp_init_handle).await;
 
     info!("MCPLS server shutting down");
     result
+}
+
+/// Turns file watching on when some server can be offered it, wiring every
+/// config to the translator's watch signal.
+fn watching_configs(
+    configs: Vec<ServerInitConfig>,
+    translator: &Translator,
+) -> Vec<ServerInitConfig> {
+    if !configs
+        .iter()
+        .any(|config| config.file_watching() == FileWatching::Enabled)
+    {
+        return configs;
+    }
+    let signal = translator.enable_file_watching();
+    configs
+        .into_iter()
+        .map(|config| config.with_watch_signal(signal.clone()))
+        .collect()
 }
 
 /// Why no LSP server is started.
@@ -462,6 +505,9 @@ mod tests {
                     name: None,
                     handles: None,
                     indexing: crate::bridge::IndexingPolicy::Auto,
+                    start: crate::config::StartPolicy::Eager,
+                    idle_stop_seconds: None,
+                    client_file_watching: None,
                 }],
                 project_config_status: ProjectConfigStatus::NotIgnored,
                 workspace_trust: crate::config::WorkspaceTrust::default(),
@@ -525,6 +571,9 @@ mod tests {
                     name: None,
                     handles: None,
                     indexing: crate::bridge::IndexingPolicy::Auto,
+                    start: crate::config::StartPolicy::Eager,
+                    idle_stop_seconds: None,
+                    client_file_watching: None,
                 }],
                 project_config_status: ProjectConfigStatus::NotIgnored,
                 workspace_trust: crate::config::WorkspaceTrust::default(),
@@ -710,6 +759,9 @@ mod tests {
                     name: None,
                     handles: None,
                     indexing: crate::bridge::IndexingPolicy::Auto,
+                    start: crate::config::StartPolicy::Eager,
+                    idle_stop_seconds: None,
+                    client_file_watching: None,
                 }],
                 project_config_status: ProjectConfigStatus::NotIgnored,
                 workspace_trust: crate::config::WorkspaceTrust::untrusted([

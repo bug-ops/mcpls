@@ -20,13 +20,13 @@ use tokio::task::AbortHandle;
 
 use super::Translator;
 use super::respawn::{BackoffPolicy, RespawnConfig};
-use super::servers::{Backend, Phase};
+use super::servers::{Backend, IdleState, Phase};
 use crate::bridge::indexing::IndexingReset;
 use crate::bridge::{
     DiagnosticsKey, IndexingState, NotificationCache, on_lifecycle, on_lifecycle_locked,
 };
 use crate::config::{LanguageId, ServerId};
-use crate::error::{Error, ErrorChain, Result};
+use crate::error::{Error, ErrorChain, OnDemandFailure, Result, StartupFailure};
 use crate::lsp::{ExitGrace, LspNotification};
 use crate::redaction::{Redactions, ServerText};
 use crate::util::lock_std;
@@ -37,12 +37,12 @@ const RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 /// How long the old server gets to answer `shutdown` on a restart. Short
 /// because a server that does not answer is killed anyway and the caller is
 /// waiting.
-const RESTART_HANDSHAKE_BUDGET: Duration = Duration::from_secs(3);
+pub(super) const RESTART_HANDSHAKE_BUDGET: Duration = Duration::from_secs(3);
 
 /// How long a server that did answer `shutdown` may take to exit on its own
 /// on a restart (rust-analyzer and jdtls flush caches), before its process
 /// tree is killed.
-const RESTART_EXIT_GRACE: Duration = crate::lsp::SHUTDOWN_TIMEOUT;
+pub(super) const RESTART_EXIT_GRACE: Duration = crate::lsp::SHUTDOWN_TIMEOUT;
 
 /// Most server ids one request may name.
 pub const MAX_RESTART_SERVER_IDS: usize = 64;
@@ -199,6 +199,13 @@ pub enum RestartFailure {
 
 impl RestartFailure {
     fn from_error(error: &Error) -> Self {
+        // An on-demand start wraps what went wrong; classify that.
+        if let Error::ServerFailedToStart(failure) = error
+            && let StartupFailure::OnDemandStartFailed(OnDemandFailure::Failed(cause)) =
+                &failure.reason
+        {
+            return Self::from_error(cause);
+        }
         let message = ErrorChain(error).to_string();
         match error {
             Error::ServerNotFound { .. }
@@ -226,6 +233,7 @@ impl RestartFailure {
             | Error::NoServerForLanguage { .. }
             | Error::NoServerForTool { .. }
             | Error::ServerInitializing { .. }
+            | Error::ServerNotStarted { .. }
             | Error::ServerRestarted { .. }
             | Error::SymbolResolution(_)
             | Error::UnknownServers { .. }
@@ -647,6 +655,7 @@ impl Translator {
     /// ```
     pub async fn restart_servers(&self, target: RestartTarget) -> Result<RestartServerResult> {
         let known = self.known_server_ids();
+        let named = matches!(target, RestartTarget::Servers(_));
         let ids = match target {
             RestartTarget::All => known,
             RestartTarget::Servers(requested) => {
@@ -677,7 +686,7 @@ impl Translator {
             .collect();
         let mut servers: Vec<ServerRestartEntry> = futures::stream::iter(requests)
             .map(|(id, generation)| async move {
-                let outcome = Box::pin(self.restart_one(&id, generation)).await;
+                let outcome = Box::pin(self.restart_one(&id, generation, named)).await;
                 ServerRestartEntry {
                     server_id: id,
                     outcome,
@@ -688,6 +697,51 @@ impl Translator {
             .await;
         servers.sort_by(|a, b| a.server_id.as_str().cmp(b.server_id.as_str()));
         Ok(RestartServerResult { servers })
+    }
+
+    /// A restart of a server that is not running: naming it starts it,
+    /// restarting all leaves it alone.
+    async fn restart_dormant(&self, id: &ServerId, named: bool) -> RestartOutcome {
+        if !named {
+            return RestartOutcome::NotRunning {
+                message: format!(
+                    "LSP server '{id}' starts on demand; name it in `servers` or call a tool on \
+                     its files to start it"
+                ),
+            };
+        }
+        if self.is_shutting_down() {
+            return RestartOutcome::Failed {
+                reason: RestartFailure::ShuttingDown,
+            };
+        }
+        // A start already under way is joined rather than throttled.
+        if lock_std(&self.servers).idle_state(id) == Some(IdleState::Dormant) {
+            if let Some(remaining) = self.restart_cooldown_remaining(id) {
+                return RestartOutcome::Throttled {
+                    retry_in_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+                };
+            }
+            self.note_restart_attempt(id);
+        }
+        // Operator intent: the crash-loop backoff does not apply.
+        let started = self
+            .start_on_demand(id, self.on_demand_deadline(), BackoffPolicy::Bypass)
+            .await;
+        // Counted from completion too, as for a running server.
+        self.note_restart_attempt(id);
+        match started {
+            Ok(()) => {
+                if let Some(slot) = lock_std(&self.servers).get_mut(id) {
+                    slot.restart.generation.bump();
+                }
+                self.restarted_outcome(id, RestartRun::Performed).await
+            }
+            Err(Error::ServerInitializing { .. }) => RestartOutcome::Initializing,
+            Err(error) => RestartOutcome::Failed {
+                reason: RestartFailure::from_error(&error),
+            },
+        }
     }
 
     /// Every server a restart may address: registered, still expected, or
@@ -745,7 +799,7 @@ impl Translator {
         lock_std(&self.phase).begin_shutdown();
     }
 
-    fn is_shutting_down(&self) -> bool {
+    pub(super) fn is_shutting_down(&self) -> bool {
         *lock_std(&self.phase) == Phase::ShuttingDown
     }
 
@@ -820,9 +874,21 @@ impl Translator {
             })
     }
 
-    async fn restart_one(&self, id: &ServerId, seen: RestartGeneration) -> RestartOutcome {
+    async fn restart_one(
+        &self,
+        id: &ServerId,
+        seen: RestartGeneration,
+        named: bool,
+    ) -> RestartOutcome {
         let lock = self.respawn_lock(id);
-        let _serialized = lock.lock().await;
+        let serialized = lock.lock().await;
+
+        // Read under the lock, which an idle stop holds while it takes the
+        // server out; a start takes the lock itself.
+        if lock_std(&self.servers).idle_state(id).is_some() {
+            drop(serialized);
+            return self.restart_dormant(id, named).await;
+        }
 
         if self.restart_generation(id) != seen {
             return self.restarted_outcome(id, RestartRun::Coalesced).await;
@@ -934,7 +1000,7 @@ impl Translator {
 
     /// Shut down and deregister the server just registered under `id`, after
     /// shutdown began while its replacement was starting.
-    async fn discard_registered(&self, id: &ServerId) {
+    pub(super) async fn discard_registered(&self, id: &ServerId) {
         let server = lock_std(&self.servers).remove_server(id);
         if let Some(server) = server
             && let Err(error) = server.shutdown().await

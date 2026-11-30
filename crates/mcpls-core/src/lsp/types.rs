@@ -635,6 +635,79 @@ impl ServerStatusReading {
     }
 }
 
+/// Longest `window/logMessage` text that can be an enumeration marker.
+const ENUMERATION_MARKER_MAX_LEN: usize = 4096;
+
+/// How the info lines pyright prints while loading its configuration start.
+const CONFIG_LOAD_PREFIXES: [&str; 5] = [
+    "No include entries specified; assuming ",
+    "Loading configuration file at ",
+    "Loading pyproject.toml file at ",
+    "Auto-excluding ",
+    "Assuming Python version ",
+];
+
+/// What an info-level `window/logMessage` says about a project enumeration.
+///
+/// pyright reports no `$/progress` while it enumerates source files; these log
+/// lines are the only signal it gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnumerationMarker {
+    /// A service instance started. This line is printed before the log level
+    /// setting applies, so it does not show that later lines will arrive.
+    Started,
+    /// A configuration file is being reloaded. It restarts the enumeration
+    /// of its service, and shows the level lets info lines through.
+    Reloaded,
+    /// A line printed while loading the configuration, after the log level
+    /// applied and before the enumeration: its end will be logged too.
+    LevelConfirmed,
+    /// The enumeration ended with a count of source files, or none.
+    Finished,
+}
+
+impl EnumerationMarker {
+    /// Reads a log line as a marker; `None` for any other level, text or a
+    /// message over 4 KiB.
+    #[must_use]
+    pub fn from_log(params: &LogMessageParams) -> Option<Self> {
+        let message = params.message.as_str();
+        if params.kind != lsp_types::MessageType::Info || message.len() > ENUMERATION_MARKER_MAX_LEN
+        {
+            return None;
+        }
+        if message.starts_with("Starting service instance \"") {
+            return Some(Self::Started);
+        }
+        if message.starts_with("Reloading configuration file at ") {
+            return Some(Self::Reloaded);
+        }
+        if CONFIG_LOAD_PREFIXES
+            .iter()
+            .any(|prefix| message.starts_with(prefix))
+        {
+            return Some(Self::LevelConfirmed);
+        }
+        if message == "No source files found." || is_source_file_count(message) {
+            return Some(Self::Finished);
+        }
+        None
+    }
+}
+
+/// Whether `message` is `Found <1-20 digits> source file(s)`.
+fn is_source_file_count(message: &str) -> bool {
+    let Some(rest) = message.strip_prefix("Found ") else {
+        return false;
+    };
+    let Some((count, noun)) = rest.split_once(' ') else {
+        return false;
+    };
+    (1..=20).contains(&count.len())
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && matches!(noun, "source file" | "source files")
+}
+
 /// Hard cap on the number of distinct progress tokens tracked as open for one
 /// server.
 ///
@@ -734,6 +807,62 @@ mod tests {
 
     use super::*;
     use crate::test_support::uri_of_len;
+
+    #[test]
+    fn enumeration_markers_are_read_from_info_log_lines_only() {
+        use lsp_types::{LogMessageParams, MessageType};
+
+        use super::{ENUMERATION_MARKER_MAX_LEN, EnumerationMarker};
+
+        let read = |kind, message: &str| {
+            EnumerationMarker::from_log(&LogMessageParams::new(kind, message.to_owned()))
+        };
+        let info = |message: &str| read(MessageType::Info, message);
+        let started = Some(EnumerationMarker::Started);
+        let finished = Some(EnumerationMarker::Finished);
+
+        assert_eq!(info("Starting service instance \"ws\""), started);
+        assert_eq!(
+            info("Reloading configuration file at /ws/a.json"),
+            Some(EnumerationMarker::Reloaded)
+        );
+        for line in [
+            "No include entries specified; assuming /ws",
+            "Loading configuration file at /ws/a.json",
+            "Loading pyproject.toml file at /ws/pyproject.toml",
+            "Auto-excluding **/node_modules",
+            "Assuming Python version 3.12",
+        ] {
+            assert_eq!(
+                info(line),
+                Some(EnumerationMarker::LevelConfirmed),
+                "{line}"
+            );
+            assert_eq!(read(MessageType::Log, line), None, "{line}");
+        }
+        assert_eq!(info("No source files found."), finished);
+        assert_eq!(info("Found 1 source file"), finished);
+        assert_eq!(info("Found 20000 source files"), finished);
+        for other in [
+            "Searching for source files",
+            "Found x source files",
+            "Found  source files",
+            "Found 3 source files.",
+            "Found 123456789012345678901 source files",
+        ] {
+            assert_eq!(info(other), None, "{other}");
+        }
+        let long = format!(
+            "Reloading configuration file at {}",
+            "a".repeat(ENUMERATION_MARKER_MAX_LEN)
+        );
+        assert_eq!(info(&long), None);
+        assert_eq!(read(MessageType::Log, "Found 1 source file"), None);
+        assert_eq!(
+            read(MessageType::Log, "Starting service instance \"ws\""),
+            None
+        );
+    }
 
     #[test]
     fn test_reply_carries_exactly_one_of_result_and_error() {

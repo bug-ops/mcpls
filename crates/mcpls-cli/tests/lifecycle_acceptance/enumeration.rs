@@ -10,6 +10,8 @@ use crate::support::{range, short_indexing_wait};
 
 const ARM: &str = "Starting service instance \"ws\"";
 const END: &str = "Found 3 source files";
+/// An info line pyright prints only once its log level is applied.
+const CONFIRMATION: &str = "Assuming Python version 3.12";
 
 fn log_message(message: &str) -> Value {
     json!({"method": "window/logMessage", "params": {"type": 3, "message": message}})
@@ -42,7 +44,8 @@ fn rename(mcp: &mut Mcp, file: &Path) -> Value {
 fn test_rename_symbol_waits_past_the_cold_window_for_the_end_of_enumeration() {
     let mut end = log_message(END);
     end["after_ms"] = json!(3000);
-    let (workspace, mut mcp, file) = start(&json!([log_message(ARM), end]));
+    let (workspace, mut mcp, file) =
+        start(&json!([log_message(ARM), log_message(CONFIRMATION), end]));
 
     let response = rename(&mut mcp, &file);
 
@@ -77,7 +80,7 @@ fn test_rename_symbol_does_not_wait_out_the_window_after_an_early_end_of_enumera
 
 #[test]
 fn test_rename_symbol_stays_unsettled_while_enumeration_never_ends() {
-    let (workspace, mut mcp, file) = start(&json!([log_message(ARM)]));
+    let (workspace, mut mcp, file) = start(&json!([log_message(ARM), log_message(CONFIRMATION)]));
 
     let response = rename(&mut mcp, &file);
 
@@ -87,4 +90,24 @@ fn test_rename_symbol_stays_unsettled_while_enumeration_never_ends() {
         "{response}"
     );
     assert_eq!(workspace.received("fake", "textDocument/rename").len(), 0);
+}
+
+// A log level that hides the end of enumeration hides the confirmation too.
+#[test]
+fn test_rename_symbol_after_an_unconfirmed_arm_waits_only_the_cold_window() {
+    let started = Instant::now();
+    let (workspace, mut mcp, file) = start(&json!([log_message(ARM)]));
+    let asked = Instant::now();
+
+    let response = rename(&mut mcp, &file);
+
+    assert!(!failed(&response), "{response}");
+    let since_start = started.elapsed();
+    assert!(
+        since_start >= Duration::from_secs(2),
+        "answered inside the cold window: {since_start:?}"
+    );
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_millis(3500), "waited {waited:?}");
+    assert_eq!(workspace.received("fake", "textDocument/rename").len(), 1);
 }

@@ -4,6 +4,7 @@ use rmcp::ServiceExt as _;
 
 use super::shutdown::ShutdownSignal;
 use super::stdio_transport::{StdioMessageLimit, StdioTransport};
+use crate::mcp::BoundedEchoService;
 
 /// Run the MCP server over stdio.
 ///
@@ -67,7 +68,7 @@ where
     let mut signal = std::pin::pin!(signal);
 
     let service = tokio::select! {
-        result = mcp_server.serve(transport) => {
+        result = BoundedEchoService::new(mcp_server).serve(transport) => {
             result.map_err(|e| crate::Error::McpServerStart(Box::new(e)))?
         }
         () = &mut signal => {

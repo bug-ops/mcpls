@@ -70,8 +70,8 @@ pub use translator::{
     TextField, Translator, TypeHierarchyResult, UnavailableReason, WorkspaceChange, WorkspaceQuery,
 };
 pub(crate) use translator::{
-    CallHierarchyPrepareResult, CodeActionsResult, DiagnosticsRole, IncomingCallsResult,
-    InlayHintsResult, Interest, MAX_COMPANION_FILES, MAX_SWEPT_FILES_PER_TICK,
+    CallHierarchyPrepareResult, ChangeFlush, CodeActionsResult, DiagnosticsRole,
+    IncomingCallsResult, InlayHintsResult, Interest, MAX_COMPANION_FILES, MAX_SWEPT_FILES_PER_TICK,
     NotificationReceivers, NotificationWiring, OutgoingCallsResult, SWEEP_INTERVAL,
     ServerLogsResult, ServerMessagesResult, SignatureHelpResult, SweepContext, SweepMemo,
     ToolSupportSnapshot, WorkspaceSymbolResult,

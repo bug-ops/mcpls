@@ -64,7 +64,7 @@ Diagnostics from the two sources are deduplicated by severity, code and proximit
 
 Returns what mcpls already holds for a file, with no new analysis: the diagnostics the server pushed plus the last full report a `get_diagnostics` call stored. It is fast and takes only `file_path`.
 
-While the file's server is still starting it returns the retryable `ServerInitializing` error, and if the server failed to start it returns that failure, instead of an empty list. An empty list therefore always means "no diagnostics". The same cache backs the `lsp-diagnostics://` resource; see [Diagnostics and Resources](../advanced/diagnostics.md).
+While the file's server is still starting it returns the retryable `ServerInitializing` error, and if the server failed to start it returns that failure, instead of an empty list. For a server that [starts on demand](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle) and is not running, it returns the retryable `ServerNotStarted` error (`-32055`) and does not start it; `get_diagnostics` does. An empty list therefore always means "no diagnostics". The same cache backs the `lsp-diagnostics://` resource; see [Diagnostics and Resources](../advanced/diagnostics.md).
 
 ## format_document
 

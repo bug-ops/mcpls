@@ -16,7 +16,7 @@ Argument: optional `file_path`, which restricts the report to that file's langua
 { "file_path": "/work/app/src/main.rs" }
 ```
 
-Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still initializing) or `always` (needs no language server). `routes` groups languages by `status`:
+Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still initializing or [starts on demand](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle)) or `always` (needs no language server). `routes` groups languages by `status`:
 
 | `status` | Meaning |
 |----------|---------|
@@ -25,10 +25,10 @@ Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still init
 | `capability_not_advertised` | The server does not advertise the feature |
 | `initializing` | The server has not finished starting; in a per-server route (below) it also names the `server` |
 | `unavailable` | Only in a per-server route: the member failed to start or its process died; the check never restarts it, so call `restart_server` |
-| `not_started` | The routed server is not running. The route names the `server`, a `reason` (`failed_to_start` or `refused`) and a `message`, the same error a call to the tool returns. The full text appears once, on the first tool that reports it; later tools carry `same message as under` followed by that tool's name |
+| `not_started` | The routed server is not running. The route names the `server`, a `reason` (`failed_to_start`, `refused` or `on_demand`) and a `message`. With `on_demand`, calling the tool [starts the server](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle); with the other reasons, the message is the error a call returns. The full text appears once, on the first tool that reports it; later tools carry `same message as under` followed by that tool's name |
 | `no_server` | No server is routed for this tool |
 
-A tool that is sent to several servers at once, today `workspace_symbol_search` when two or more servers are eligible, lists one route per eligible server in config order instead of grouping by language. Each route names its `server`, carries no `languages` list (a grouped route lists its `languages`), and has the status `supported`, `capability_not_advertised`, `initializing` or `unavailable`:
+A tool that is sent to several servers at once, today `workspace_symbol_search` when two or more servers are eligible, lists one route per eligible server in config order instead of grouping by language. Each route names its `server`, carries no `languages` list (a grouped route lists its `languages`), and has the status `supported`, `capability_not_advertised`, `initializing`, `unavailable` or `not_started` (reason `on_demand`):
 
 ```json
 {
@@ -41,7 +41,7 @@ A tool that is sent to several servers at once, today `workspace_symbol_search` 
 }
 ```
 
-`coverage` follows the aggregate of the set, not the per-server list: it is `all` as soon as one member is `supported`, whatever the others report (as in the example), `unknown` when none is but one is `initializing`, and `none` otherwise. Read the routes to see which servers will not answer. A server that untrusted-workspace mode refused is not listed. With a single eligible server the entry keeps its usual shape.
+`coverage` follows the aggregate of the set, not the per-server list: it is `all` as soon as one member is `supported`, whatever the others report (as in the example), `unknown` when none is but one is `initializing` or `not_started` with `on_demand`, and `none` otherwise. Read the routes to see which servers will not answer. A server that untrusted-workspace mode refused is not listed. With a single eligible server the entry keeps its usual shape.
 
 `supported` means the call will be dispatched, not that it will succeed: indexing, push-only diagnostics and respawn backoff can still fail it.
 
@@ -87,7 +87,9 @@ Per server, `status` is:
 | `failed` | The restart failed with a typed `reason` (see below) |
 | `throttled` | Restarted too recently; retry after `retry_in_ms` |
 | `initializing` | The server is still starting |
-| `not_running` | The server never started; fix the cause and restart mcpls |
+| `not_running` | The server never started; fix the cause and restart mcpls. With `all: true`, also an on-demand server that is not running; the `message` says how to start it |
+
+`all: true` leaves a [dormant on-demand server](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle) alone. Naming it in `servers` starts it at once, even while the backoff after a failed start still holds back tool calls. The status is `restarted` on success, `initializing` if it is still starting at the deadline, `failed`, or `throttled` within 5 seconds of an earlier such call. The 5 second cooldown applies after every such start, whatever its outcome. A call that finds the server already starting waits for that start instead of being throttled. A failed start has no old process to stop; the server stays dormant.
 
 ### Why a restart fails
 
@@ -104,7 +106,7 @@ A `failed` entry carries `reason`, an object with a `kind` and, for most kinds, 
 | `initialize_failed` | The replacement started but did not complete the handshake | Stopped; same retry |
 | `shutting_down` | mcpls is shutting down, so no replacement was started | Stopped |
 
-A `refused` restart does not start the 5 second per-server cooldown, so you can fix the cause and call again at once. Every other outcome that stopped the old process starts it, and a repeat call within 5 seconds answers `throttled`.
+For a running server, a `refused` restart does not start the 5 second per-server cooldown, so you can fix the cause and call again at once. Every other outcome that stopped the old process starts it, and a repeat call within 5 seconds answers `throttled`.
 
 ## Cancelling a call
 

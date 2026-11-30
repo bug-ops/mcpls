@@ -104,6 +104,10 @@ impl_bounded_number!(
     "The built-in default, `DEFAULT_INDEXING_READY_TIMEOUT_SECS`."
 );
 
+/// How long a server may sit without a request before mcpls stops it: one
+/// minute to one day.
+pub type IdleStopSecs = BoundedSecs<60, 86_400>;
+
 #[cfg(test)]
 mod tests {
     use super::*;

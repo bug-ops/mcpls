@@ -41,7 +41,7 @@ use tracing::{debug, warn};
 
 use super::resources::{CanonicalForm, PublishedDiagnosticsUri};
 use super::workspace_roots::{CanonicalizeFn, Unresolved, canonicalize_existing_prefix};
-use super::{WorkspaceRoots, lexically_normalize, uri_to_path};
+use super::{WorkspaceRoots, lexically_normalize};
 use crate::error::{BackgroundTask, ErrorChain};
 use crate::lsp::BoundedUri;
 use crate::util::on_blocking_pool;
@@ -210,8 +210,9 @@ impl PublishedPathResolver {
     /// Resolves `publications` against `roots`, returning one entry
     /// per input in the same order.
     ///
-    /// An entry is `None` for a non-`file:` URI, a path that cannot be
-    /// resolved, or a canonical path outside every root (for example a symlink
+    /// An entry is `None` for a non-`file:` URI, a network host that is not a
+    /// workspace share (dropped without a filesystem call), a path that cannot
+    /// be resolved, or a canonical path outside every root (for example a symlink
     /// pointing out of the workspace). A transient filesystem error is retried
     /// after each of [`TRANSIENT_RETRY_BACKOFF`]; if it persists, a
     /// [`PublicationKind::Clear`] or [`PublicationKind::Lost`] is placed under the path's last known
@@ -232,7 +233,7 @@ impl PublishedPathResolver {
     ) -> Vec<Option<PublishedDiagnosticsUri>> {
         let sources: Vec<Option<PathBuf>> = publications
             .iter()
-            .map(|publication| uri_to_path(publication.uri.uri()))
+            .map(|publication| roots.publication_path(publication.uri.uri()))
             .collect();
         let now = Instant::now();
 
@@ -900,5 +901,50 @@ mod tests {
 
         assert!(timed_out.is_err());
         drop(release);
+    }
+
+    /// #1034: a host the workspace is not on is never handed to the filesystem.
+    #[tokio::test]
+    async fn test_only_the_workspace_share_host_reaches_the_filesystem() {
+        let roots = WorkspaceRoots::for_test(vec![PathBuf::from(r"\\server\share\ws")], vec![]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut resolver = PublishedPathResolver::with_canonicalizer(counting(&calls, |_, _| None));
+        let bounded = |uri: &str| BoundedUri::try_from(Uri::from(uri)).unwrap();
+
+        let foreign = bounded("file://evil/share/ws/a.rs");
+        let out = resolver
+            .resolve_batch(&[diagnostics(&foreign)], &roots)
+            .await;
+        assert!(out[0].is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let ours = bounded("file://server/share/ws/a.rs");
+        resolver.resolve_batch(&[diagnostics(&ours)], &roots).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Runs where the administrative share of the loopback host is reachable.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_a_loopback_share_publication_resolves_to_its_canonical_uri() {
+        let (_dir, root) = root();
+        let local = root.to_string_lossy().into_owned();
+        let Some((drive, rest)) = local.split_once(":\\") else {
+            return;
+        };
+        let share = PathBuf::from(format!(r"\\127.0.0.1\{drive}$\{rest}"));
+        if std::fs::write(share.join("a.rs"), "").is_err() {
+            return;
+        }
+        let roots = roots_of(&share);
+        let published = uri(&share.join("a.rs"));
+
+        let out = resolve_one(published.uri(), &roots).await.unwrap();
+
+        assert!(
+            crate::bridge::resources::ShareFile::of_uri(out.canonical()).is_some(),
+            "{:?}",
+            out.canonical()
+        );
     }
 }

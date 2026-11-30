@@ -63,7 +63,7 @@ See [Transports](../advanced/transports.md) for the behavior, limits and the Hos
 
 ## `doctor`
 
-Use `mcpls doctor` to find out why a language does not work before you involve an MCP client. It starts every server a normal run would start, in the current workspace, waits until each has initialized or failed, shuts them down and prints a JSON report:
+Use `mcpls doctor` to find out why a language does not work before you involve an MCP client. It starts every server a normal run would start, in the current workspace, waits until each has initialized or failed, shuts them down and prints a JSON report. It starts [on-demand servers](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle) too, and it neither watches files nor stops idle servers:
 
 ```bash
 mcpls doctor

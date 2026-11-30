@@ -846,7 +846,8 @@ mod tests {
         let (id, transport) = manager.create_session().await.unwrap();
         let (peer_tx, peer) = tokio::sync::oneshot::channel();
         let serving = tokio::spawn(async move {
-            if let Ok(running) = server.serve(transport).await {
+            let service = crate::mcp::BoundedEchoService::new(server);
+            if let Ok(running) = service.serve(transport).await {
                 peer_tx.send(running.peer().clone()).ok();
                 running.waiting().await.ok();
             }

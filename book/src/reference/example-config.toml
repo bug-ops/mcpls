@@ -97,6 +97,11 @@ timeout_seconds = 30
 
 # request_timeout_seconds = 30   # each LSP request behind a tool call
 # indexing = "disabled"          # opt out of indexing-readiness gating
+# start = "on_demand"            # start on the first request (default "eager")
+# idle_stop_seconds = 900        # stop when idle, 60 to 86400 (default never)
+# File-change reports to the server. Unset: every server but rust-analyzer.
+# Always off in an untrusted workspace.
+# client_file_watching = "enabled"   # or "disabled"
 
 # [lsp_servers.initialization_options]
 # cargo.features = "all"

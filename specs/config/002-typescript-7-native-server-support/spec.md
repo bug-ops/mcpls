@@ -363,25 +363,29 @@ Delivered scope: automatic selection (FR-007, FR-011 to FR-013).
 - Windows (#646): `bin/tsc` is a script and npm installs `.cmd` shims, so `tsc.cmd` is looked up explicitly on the child `PATH` (a bare `tsc` only matches `tsc.exe`) and mapped to `<package>/bin/tsc` through the same npm-shim and pnpm-global layouts as `typescript-language-server`. The file only has to be a regular file, and the server starts as `node <tsc> --lsp --stdio` with the absolute `node` from the child `PATH` (`NativeLaunch::ThroughNode`), never through `cmd.exe`; no `node` keeps the flavor (`TsserverKept::NodeNotOnPath`). The rules are parameterized by `HostOs`, so unit tests run them on every OS; the live launch on Windows is unverified.
 - Existing on-disk configs lack the key and never auto-select; adding `selection = "auto"` opts in, and older mcpls versions reject the key.
 
-## References without the declaration on the native server (#973)
+## References without the declaration on the native server (#973, #1029)
 
-Reproduced 3 of 3 times on TypeScript 7.0.2 (reported server name `typescript-go`): with the declaration excluded, `textDocument/references` also drops locations that are not the queried declaration. The rule below matched the expected result at 10 of 10 measured positions on single-declaration symbols.
+Reproduced 3 of 3 times on TypeScript 7.0.2 (reported server name `typescript-go`): with the declaration excluded, `textDocument/references` also drops locations that are not the queried declaration. For a symbol with several declarations (overloads, merged interfaces, module augmentations, namespaces) the JavaScript-based server drops every declaration, and the native server's `textDocument/definition` returns all of them from any of these positions.
 
 | ID | Requirement | Priority |
 |----|------------|----------|
 | FR-014 | AT initialize THE SYSTEM SHALL record a typed references behaviour from the reported server name: only the exact name `typescript-go` marks declarations as treated like references to be excluded; an absent or any other name is standard. No other code compares the name | must |
-| FR-015 | WHEN `get_references` is called without the declaration on a server so marked THE SYSTEM SHALL send two settled requests, first one including the declaration (T), then one excluding it (F), and return T minus every location that contains the queried position and that F lacks, keeping the order of the rest. A location contains the position when its URI decodes (percent-decoded) to a file path that is the same file as the requested document, compared lexically without filesystem access with the platform case rule of workspace containment, and its raw LSP range includes the position, before normalization. A URI that does not decode to a file path is never removed. Presence in F is equality of the server's own URI and range. IF no location of T qualifies the result is T Only the first `MAX_NORMALIZED_LOCATIONS` locations of F are read, and T is cut so that `truncated` stays correct. | must |
-| FR-016 | BOTH requests SHALL share one deadline, counted from the start of the call. THE result SHALL be unsettled when either request is unsettled, and a failed second request SHALL fail the call as a failed single request does | must |
+| FR-015 | WHEN `get_references` is called without the declaration on a server so marked THE SYSTEM SHALL ask concurrently for references including the declaration (T), references excluding it (F) and `textDocument/definition` (D), and return T, in order, minus every location that F lacks and that either (a) contains the queried position, or (b) equals a target of D while the queried position lies in some target of D. Rule (b) adds to rule (a) and never replaces it. A location contains the position when its URI decodes (percent-decoded) to the requested file, compared lexically without filesystem access with the platform case rule of workspace containment, and its raw range includes the position. A definition target is a location's range or a link's `targetSelectionRange`, compared by decoded path and range. A URI that does not decode to a file path is never removed. Presence in F is equality of the server's own URI and range. F and D are read up to `MAX_NORMALIZED_LOCATIONS`, and T is cut so that `truncated` stays correct | must |
+| FR-016 | ALL three requests SHALL share one deadline, counted from the start of the call. THE result SHALL be unsettled when any of them is unsettled; a failed references request SHALL fail the call, and a failed definition request SHALL leave only rule (a) in effect | must |
 | FR-017 | WHEN the declaration is included, or the server is standard, THE SYSTEM SHALL send the single request it sends today | must |
 
 ```
 GIVEN the native server and a function that is re-exported and imported elsewhere
 WHEN get_references is called on its declaration without the declaration
 THEN the re-export, the imports and implementing members are returned and the queried declaration is not
+
+GIVEN symbols with one or several declarations (13 measured positions)
+WHEN get_references is called without the declaration
+THEN the result matches the JavaScript-based server at all 13
 ```
 
-> [!warning] Residual limitation (measured)
-> For symbols with several declarations the result matched the JavaScript-based server in 5 of 13 cases. Overload signatures, merged interface declarations, module augmentations and namespace declarations differ: that server drops every declaration of the symbol, while here only the queried one is dropped and the others stay listed. Tracked in #1029.
+> [!note] Cost
+> The affected path sends three requests instead of one.
 
 ## 10. See Also
 

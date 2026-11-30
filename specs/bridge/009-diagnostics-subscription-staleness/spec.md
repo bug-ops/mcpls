@@ -238,6 +238,21 @@ The EARS requirements below hold for any chosen option. Option-specific requirem
 | FR-023 | WHEN a sweep visit finds a file's content changed, within one opening or by the file being opened again, THE SYSTEM SHALL, outside `WorkspaceTrust::Untrusted`, send `textDocument/didSave` for it, before any pull, only if the server's `textDocumentSync.save` advertises it: `save: true` or `SaveOptions`, with the text only when `includeText` is true. The bare `TextDocumentSyncKind` form, an absent capability and `save: false` advertise nothing. THE SYSTEM SHALL advertise `textDocument.synchronization.didSave` without dynamic registration, SHALL track no dynamic `didSave` registration and SHALL NOT send `didSave` from a tool call. The subscriber condition holds because the sweep visits only servers with a subscribed file | must |
 | FR-016 | WHEN the routed diagnostics server for a file has failed to start, is initializing, or has been marked `push_degraded` and no pull is possible, THE SYSTEM SHALL keep the existing mcp/002 FR-009..FR-012 behavior and SHALL NOT fabricate notifications | must |
 
+### Files on network shares (#1034)
+
+A file on a network share is subscribed by the client under an authority-free spelling (such as a
+mapped drive), while the server and the cache name it `file://host/share/...`.
+
+| ID | Requirement | Priority |
+|----|------------|----------|
+| FR-024 | WHEN a subscription resolves to a file on a network share THE SYSTEM SHALL record with it the share file (lowercase host and decoded path, case-folded on Windows) and its diagnostics cache key, and the pump and the disk sweep SHALL deliver updates for that share file to the subscription under the client's spelling. A repeated subscription replaces the record, so a remapped drive follows the new share. No separate map exists: only live subscriptions are searched, so the subscription bound applies and nothing remains after unsubscribe | must |
+| FR-025 | A server-supplied `file://host/...` URI SHALL be admitted only by a lexical check with no filesystem access: the host equals (ASCII case-insensitively) the host of a canonical network-share root, and the percent-decoded path, split on `\` and `/`, lies under that root by components. The share name compares case-insensitively, other components do so on Windows only. A component made only of dots and spaces (including `.` and `..`) or containing `:`, `?` or NUL is refused. Only an admitted URI is canonicalized, and containment is checked again on the result | must |
+| FR-026 | A URI naming any other host SHALL be dropped without any filesystem call. Rejection of a host in a client-supplied URI is unchanged, and listing share files in `resources/list` is out of scope | must |
+
+> [!note]
+> The lexical rules are tested on every platform. Delivery through a real share was not run
+> locally; it relies on a Windows CI test that runs only where the loopback share is reachable.
+
 ## 5. Non-Functional Requirements
 
 | ID | Category | Requirement |

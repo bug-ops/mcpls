@@ -13,6 +13,7 @@ use std::sync::Arc;
 use lsp_types::Uri;
 use thiserror::Error as ThisError;
 use tracing::{debug, info, warn};
+use url::Url;
 
 use super::{ClientPath, uri_to_path};
 use crate::config::ConfiguredRoot;
@@ -344,6 +345,63 @@ fn plain_absolute_path(uri: &Uri) -> Option<PathBuf> {
             .components()
             .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
     plain.then_some(path)
+}
+
+/// Decodes the `%XX` escapes of a URL path; `None` unless the result is UTF-8.
+fn percent_decode(path: &str) -> Option<String> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut rest = path.as_bytes();
+    let mut decoded = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        let escaped = match (byte, tail) {
+            (b'%', &[high, low, ..]) => hex(high).zip(hex(low)),
+            _ => None,
+        };
+        if let Some((high, low)) = escaped {
+            decoded.push(u8::try_from((high << 4) | low).ok()?);
+            rest = tail.get(2..)?;
+        } else {
+            decoded.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// The host (lowercased) and decoded Win32 components, share name first, of a
+/// `file://host/...` URL, on every platform and without filesystem access.
+///
+/// `None` without a host, and for a path with a component that could climb
+/// (`.` or `..`, also with trailing dots and spaces), name a drive or an
+/// alternate data stream (`:`), or form a verbatim or device prefix (`?`, `.`).
+pub(super) fn share_components(url: &Url) -> Option<(String, Vec<String>)> {
+    if url.scheme() != "file" {
+        return None;
+    }
+    let host = url.host_str().filter(|host| !host.is_empty())?;
+    let decoded = percent_decode(url.path())?;
+    let components: Vec<String> = decoded
+        .split(['\\', '/'])
+        .filter(|component| !component.is_empty())
+        .map(|component| {
+            let escapes = component.trim_end_matches(['.', ' ']).is_empty()
+                || component.contains([':', '?', '\0']);
+            (!escapes).then(|| component.to_owned())
+        })
+        .collect::<Option<_>>()?;
+    (!components.is_empty()).then(|| (host.to_ascii_lowercase(), components))
+}
+
+/// The server and the components (share name first) of a UNC root, in plain or
+/// verbatim form; parsed from the text so it works on every platform.
+fn unc_root(root: &Path) -> Option<(&str, Vec<&str>)> {
+    let text = root.to_str()?;
+    let rest = text.strip_prefix(r"\\?\UNC\").or_else(|| {
+        text.strip_prefix(r"\\")
+            .filter(|rest| !rest.starts_with(['?', '.']))
+    })?;
+    let mut parts = rest.split(['\\', '/']).filter(|part| !part.is_empty());
+    Some((parts.next()?, parts.collect()))
 }
 
 /// The simplified, lexically normalized form an alias is stored (and
@@ -839,6 +897,52 @@ impl WorkspaceRoots {
     /// such a path still goes through the inbound [`Self::validate`] gate. Empty roots admit nothing.
     pub(crate) fn admits_uri(&self, uri: &Uri) -> bool {
         plain_absolute_path(uri).is_some_and(|path| self.admits_lexically(&path))
+    }
+
+    /// The `\\server\share\...` path of a `file://server/share/...` URL that
+    /// lies under a canonical network-share root; `None` for any other URL.
+    ///
+    /// Purely lexical, so a server-supplied host is never contacted unless the
+    /// workspace itself is on that share. Like [`Self::admits_uri`] it is a
+    /// pre-filter: the caller re-checks the canonical result.
+    pub(crate) fn share_path_of(&self, url: &Url) -> Option<PathBuf> {
+        let (host, components) = share_components(url)?;
+        let matches_root =
+            |(server, parts): (&str, Vec<&str>)| {
+                server.eq_ignore_ascii_case(&host)
+                    && !parts.is_empty()
+                    && parts.len() <= components.len()
+                    && parts.iter().zip(&components).enumerate().all(
+                        |(index, (&root, component))| {
+                            // The share name is case-insensitive, as in `prefix_eq`.
+                            if index == 0 || cfg!(windows) {
+                                root.eq_ignore_ascii_case(component)
+                            } else {
+                                root == component
+                            }
+                        },
+                    )
+            };
+        self.canonical
+            .iter()
+            .filter_map(|root| unc_root(root))
+            .any(matches_root)
+            .then(|| PathBuf::from(format!(r"\\{host}\{}", components.join(r"\"))))
+    }
+
+    fn share_path_of_uri(&self, uri: &Uri) -> Option<PathBuf> {
+        self.share_path_of(&Url::parse(uri.as_ref()).ok()?)
+    }
+
+    /// The path to canonicalize for a URI a server published: a local path, or
+    /// one [`Self::share_path_of`] accepts.
+    pub(crate) fn publication_path(&self, uri: &Uri) -> Option<PathBuf> {
+        uri_to_path(uri).or_else(|| self.share_path_of_uri(uri))
+    }
+
+    /// [`Self::admits_uri`], extended to files on a network-share root.
+    pub(crate) fn admits_publication(&self, uri: &Uri) -> bool {
+        self.admits_uri(uri) || self.share_path_of_uri(uri).is_some()
     }
 
     /// Whether `uri` may be written through on behalf of a server.
@@ -1698,5 +1802,66 @@ mod tests {
             );
         }
         assert!(!target.exists());
+    }
+
+    fn share_roots() -> WorkspaceRoots {
+        WorkspaceRoots::for_test(vec![PathBuf::from(r"\\?\UNC\Server\Share\ws")], vec![])
+    }
+
+    fn share_path(roots: &WorkspaceRoots, url: &str) -> Option<PathBuf> {
+        roots.share_path_of(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn test_share_path_of_accepts_files_under_a_share_root() {
+        let roots = share_roots();
+        assert_eq!(
+            share_path(&roots, "file://SERVER/share/ws/src/a%20b.rs"),
+            Some(PathBuf::from(r"\\server\share\ws\src\a b.rs"))
+        );
+        assert_eq!(
+            share_path(&roots, "file://server/Share/ws%5Ca.rs"),
+            Some(PathBuf::from(r"\\server\Share\ws\a.rs"))
+        );
+        let plain = WorkspaceRoots::for_test(vec![PathBuf::from(r"\\server\share")], vec![]);
+        assert!(share_path(&plain, "file://server/share/a.rs").is_some());
+    }
+
+    #[test]
+    fn test_share_path_of_rejects_other_hosts_trees_and_escapes() {
+        let roots = share_roots();
+        for url in [
+            "file://evil/share/ws/a.rs",
+            "file:///share/ws/a.rs",
+            "https://server/share/ws/a.rs",
+            "file://server/share/other/a.rs",
+            "file://server/share/wsx/a.rs",
+            "file://server/share",
+            "file://server/share/ws%5C..%5C..%5Csecret",
+            "file://server/share/ws/..%20/a.rs",
+            "file://server/share/ws/.%20.%20/a.rs",
+            "file://server/share/ws/a.rs:stream",
+            "file://server/share/ws/C%3A/a.rs",
+            "file://server/%5C%5C%3F%5CC%3A/a.rs",
+            "file://server/share/ws/%5C%5C.%5Cpipe",
+            "file://server/share/ws/a%00.rs",
+            "file://server/share/ws/%FF.rs",
+        ] {
+            assert_eq!(share_path(&roots, url), None, "{url}");
+        }
+        let local = WorkspaceRoots::for_test(vec![abs("/ws")], vec![]);
+        assert_eq!(share_path(&local, "file://server/share/ws/a.rs"), None);
+    }
+
+    #[test]
+    fn test_publication_path_admits_only_the_workspace_share() {
+        let roots = share_roots();
+        let ours = Uri::from("file://server/share/ws/a.rs");
+        let foreign = Uri::from("file://evil/share/ws/a.rs");
+        assert!(roots.admits_publication(&ours));
+        assert!(roots.publication_path(&ours).is_some());
+        assert!(!roots.admits_publication(&foreign));
+        assert_eq!(roots.publication_path(&foreign), None);
+        assert!(!roots.admits_uri(&ours), "edits and annotations stay local");
     }
 }

@@ -33,7 +33,7 @@ Servers run in a job object without breakaway, and the whole tree is killed. A d
 
 - You can kill mcpls or your client at any moment without leaving `rust-analyzer` or its children behind.
 - Shared daemons started by a server do not survive it. If a server needs a daemon that outlives it, start that daemon yourself, outside mcpls.
-- `restart_server` uses the same machinery: it kills the whole tree before starting a replacement.
+- `restart_server` uses the same machinery: it kills the whole tree before starting a replacement. So does an [idle stop](lifecycle.md#start-on-demand-and-stop-when-idle).
 
 ## What's Next
 

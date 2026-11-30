@@ -37,7 +37,7 @@ use crate::bridge::{
 };
 use crate::config::{
     BuiltinServer, DuplicateEnvKey, EntrySummary, EnvKey, EnvTooLarge, FileKey, FilePattern,
-    InvalidEnvValue, InvalidServerArgs, LanguageId, ServerCommand, ServerId, ToolKind,
+    InvalidEnvValue, InvalidSecs, InvalidServerArgs, LanguageId, ServerCommand, ServerId, ToolKind,
     UnsupportedFilePattern,
 };
 use crate::lsp::JsonRpcError;
@@ -53,8 +53,8 @@ mod symbols;
 
 pub use codes::{
     LISTEN_STREAMS_EXHAUSTED_ERROR_CODE, McpErrorKind, RetryableErrorData,
-    SERVER_INITIALIZING_ERROR_CODE, SERVER_RESTARTED_ERROR_CODE, STATELESS_SUBSCRIPTION_ERROR_CODE,
-    WORKSPACE_INDEXING_ERROR_CODE,
+    SERVER_INITIALIZING_ERROR_CODE, SERVER_NOT_STARTED_ERROR_CODE, SERVER_RESTARTED_ERROR_CODE,
+    STATELESS_SUBSCRIPTION_ERROR_CODE, WORKSPACE_INDEXING_ERROR_CODE,
 };
 use echo::BoundedDebugPath;
 pub use echo::{EchoedArgument, EchoedPath, EchoedUri};
@@ -251,16 +251,42 @@ pub enum StartupFailure {
     InitTaskPanicked,
     /// The workspace is untrusted and this server was not started.
     RefusedUntrustedWorkspace(UntrustedRefusal),
+    /// Starting the server on demand failed; a later call tries again.
+    OnDemandStartFailed(OnDemandFailure),
+}
+
+/// How an on-demand start came to nothing.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::error::{OnDemandFailure, StartupFailure};
+///
+/// let reason = StartupFailure::OnDemandStartFailed(OnDemandFailure::Ended);
+/// assert!(reason.to_string().contains("ended unexpectedly"));
+/// ```
+#[derive(Debug, Clone)]
+pub enum OnDemandFailure {
+    /// Spawning or initializing the server failed.
+    Failed(Arc<Error>),
+    /// The start ended without a result, as after a panic.
+    Ended,
 }
 
 impl fmt::Display for StartupFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn(error) => ErrorChain(error.as_ref()).fmt(f),
+            Self::Spawn(error) | Self::OnDemandStartFailed(OnDemandFailure::Failed(error)) => {
+                ErrorChain(error.as_ref()).fmt(f)
+            }
             Self::InitTaskPanicked => {
                 f.write_str("the initialization task panicked (see the mcpls log)")
             }
             Self::RefusedUntrustedWorkspace(refusal) => refusal.fmt(f),
+
+            Self::OnDemandStartFailed(OnDemandFailure::Ended) => {
+                f.write_str("the start ended unexpectedly (see the mcpls log)")
+            }
         }
     }
 }
@@ -334,6 +360,13 @@ impl fmt::Display for FailedToStart<'_> {
                     | UntrustedRefusal::EnvTooLarge { .. } => Ok(()),
                 }
             }
+            reason @ StartupFailure::OnDemandStartFailed(
+                OnDemandFailure::Failed(_) | OnDemandFailure::Ended,
+            ) => write!(
+                f,
+                "LSP server '{id}' for language '{language}' failed to start: {reason}; a later \
+                 call tries again"
+            ),
             reason @ (StartupFailure::Spawn(_) | StartupFailure::InitTaskPanicked) => write!(
                 f,
                 "LSP server '{id}' for language '{language}' failed to start: {reason}; restart \
@@ -402,6 +435,8 @@ pub enum BackgroundTask {
     IdleSessionReaper,
     /// The task that delivers `resources/updated` notifications to one session.
     SessionDelivery,
+    /// The watcher that reports file changes to language servers.
+    FileWatch,
 }
 
 impl fmt::Display for BackgroundTask {
@@ -419,6 +454,7 @@ impl fmt::Display for BackgroundTask {
             Self::VanishedFileCheck => "vanished file check",
             Self::IdleSessionReaper => "idle HTTP session reaper",
             Self::SessionDelivery => "resources/updated delivery",
+            Self::FileWatch => "file watching",
         })
     }
 }
@@ -492,6 +528,16 @@ pub enum ConfigError {
         /// Why the value is invalid.
         #[source]
         error: InvalidEnvValue,
+    },
+
+    /// A server's `idle_stop_seconds` is out of range.
+    #[error("lsp_servers entry '{server}': idle_stop_seconds")]
+    InvalidIdleStop {
+        /// The id of the entry.
+        server: ServerId,
+        /// The accepted range and the value.
+        #[source]
+        error: InvalidSecs,
     },
 
     /// A server's `env` table is too large to pass to a process.
@@ -725,13 +771,23 @@ pub enum Error {
         tool: ToolKind,
     },
 
-    /// The server configured for this request failed to start and, because
-    /// startup failures are never retried, will not become available until
-    /// mcpls is restarted.
+    /// The server configured for this request failed to start. A failure at
+    /// startup is not retried until mcpls is restarted; a failed on-demand
+    /// start is retried by a later call.
     ///
     /// Boxed to keep [`Error`] small.
     #[error("{}", .0.failed_to_start())]
     ServerFailedToStart(Box<ServerSpawnFailure>),
+
+    /// The server starts on demand and is not running. A cache read never
+    /// starts it.
+    #[error(
+        "server `{server_id}` starts on demand and is not running; `get_diagnostics` or any tool call on one of its files starts it"
+    )]
+    ServerNotStarted {
+        /// Routing identity of the server.
+        server_id: ServerId,
+    },
 
     /// LSP server for the language is configured but still initializing.
     #[error(
@@ -1179,6 +1235,11 @@ impl Error {
                 server_id: server_id.clone(),
                 elapsed_secs: *elapsed_secs,
             }),
+            Self::ServerNotStarted { server_id } => {
+                McpErrorKind::Retryable(RetryableErrorData::ServerNotStarted {
+                    server_id: server_id.clone(),
+                })
+            }
             Self::ServerInitializing { server_id } => {
                 McpErrorKind::Retryable(RetryableErrorData::ServerInitializing {
                     server_id: server_id.clone(),
@@ -1271,6 +1332,7 @@ impl Error {
             | Self::NoServerForTool { .. }
             | Self::ServerFailedToStart(..)
             | Self::ServerInitializing { .. }
+            | Self::ServerNotStarted { .. }
             | Self::ServerRestarted { .. }
             | Self::SymbolResolution(..)
             | Self::UnknownServers { .. }

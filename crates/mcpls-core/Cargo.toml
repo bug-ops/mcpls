@@ -15,12 +15,14 @@ axum = { workspace = true, optional = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
 futures = { workspace = true }
+globset = { workspace = true }
 http-body = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, optional = true, features = ["service", "tokio"] }
 ignore = { workspace = true }
 jiff = { workspace = true }
 lsp-types = { workspace = true }
+notify = { workspace = true }
 rmcp = { workspace = true, features = ["base64", "macros", "server", "transport-io"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

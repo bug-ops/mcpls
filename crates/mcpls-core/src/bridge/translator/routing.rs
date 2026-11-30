@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use super::Translator;
 use super::positioned::DisclosedDocument;
+use super::respawn::BackoffPolicy;
+use super::servers::{IdleState, RouteLease};
 use crate::bridge::resources::{DiagnosticsResourceUri, parse_uri};
 use crate::bridge::state::Forget;
 use crate::bridge::{
@@ -76,6 +78,9 @@ pub(super) struct PreparedDocument {
     path: PathBuf,
     progress_mark: ProgressMark,
     _in_flight: InFlightGuard,
+    /// Keeps the server from being stopped for idleness while the document
+    /// is used; `None` for a background resync.
+    _lease: Option<RouteLease>,
 }
 
 impl PreparedDocument {
@@ -100,6 +105,16 @@ impl PreparedDocument {
     pub(super) const fn progress_mark(&self) -> ProgressMark {
         self.progress_mark
     }
+}
+
+/// A request's route: the server, its client, the lease that holds it and the
+/// validated file.
+#[derive(Debug)]
+struct Routed {
+    server_id: ServerId,
+    client: LspClient,
+    lease: RouteLease,
+    path: WorkspacePath,
 }
 
 /// Whether opening a document waits for the routed server to finish indexing.
@@ -582,6 +597,9 @@ pub(super) enum RouteLookup<T> {
     Registered(ServerId, T),
     /// The routed server is expected but has not registered yet.
     Initializing(ServerId),
+    /// The routed server starts on demand and is not running, or is being
+    /// started or stopped.
+    Dormant(ServerId, IdleState),
     /// The routed server failed to start and no catch-all is left to wait
     /// for. Only seen while a router read races a settlement, since a settled
     /// router drops such a route.
@@ -609,6 +627,7 @@ pub(super) fn lookup_route<T>(
     resolve: impl Fn(&LanguageId) -> Option<ServerId>,
     registered: impl Fn(&ServerId) -> Option<T>,
     is_expected: impl Fn(&ServerId) -> bool,
+    idle: impl Fn(&ServerId) -> Option<IdleState>,
     pending_catch_all: impl Fn(&LanguageId) -> Option<ServerId>,
     startup_failure: impl Fn(&ServerId) -> Option<ServerSpawnFailure>,
 ) -> RouteLookup<T> {
@@ -618,6 +637,8 @@ pub(super) fn lookup_route<T>(
         };
         return if let Some(found) = registered(&server_id) {
             RouteLookup::Registered(server_id, found)
+        } else if let Some(state) = idle(&server_id) {
+            RouteLookup::Dormant(server_id, state)
         } else if is_expected(&server_id) {
             RouteLookup::Initializing(server_id)
         } else if let Some(catch_all) = pending_catch_all(language) {
@@ -659,6 +680,8 @@ pub enum DiagnosticsRoute {
     Live(ServerId),
     /// The routed server is expected but has not registered yet.
     Initializing(ServerId),
+    /// The routed server starts on demand and is not running.
+    Dormant(ServerId),
     /// The server that would have served the file failed to start.
     FailedToStart(Box<ServerSpawnFailure>),
     /// No server is configured for the file's language.
@@ -666,10 +689,11 @@ pub enum DiagnosticsRoute {
 }
 
 impl DiagnosticsRoute {
-    /// The routed server's id while it is registered or still starting.
+    /// The routed server's id while it is registered, still starting or
+    /// dormant.
     pub(crate) const fn server_id(&self) -> Option<&ServerId> {
         match self {
-            Self::Live(id) | Self::Initializing(id) => Some(id),
+            Self::Live(id) | Self::Initializing(id) | Self::Dormant(id) => Some(id),
             Self::FailedToStart(_) | Self::Unrouted => None,
         }
     }
@@ -686,7 +710,7 @@ impl DiagnosticsRoute {
     pub(crate) fn into_startup_failure(self) -> Option<Box<ServerSpawnFailure>> {
         match self {
             Self::FailedToStart(failure) => Some(failure),
-            Self::Live(_) | Self::Initializing(_) | Self::Unrouted => None,
+            Self::Live(_) | Self::Initializing(_) | Self::Dormant(_) | Self::Unrouted => None,
         }
     }
 
@@ -696,12 +720,14 @@ impl DiagnosticsRoute {
     /// # Errors
     ///
     /// [`Error::ServerInitializing`] while the server is still starting,
+    /// [`Error::ServerNotStarted`] while it is dormant,
     /// [`Error::ServerFailedToStart`] once it failed to start.
     pub(crate) fn into_read_result(self) -> Result<Option<ServerId>> {
         match self {
             Self::Live(id) => Ok(Some(id)),
             Self::Unrouted => Ok(None),
             Self::Initializing(server_id) => Err(Error::ServerInitializing { server_id }),
+            Self::Dormant(server_id) => Err(Error::ServerNotStarted { server_id }),
             Self::FailedToStart(failure) => Err(Error::ServerFailedToStart(failure)),
         }
     }
@@ -714,6 +740,8 @@ pub(super) enum WorkspaceRouteLookup {
     Registered(ServerId),
     /// The resolved server is expected but has not registered yet.
     Initializing(ServerId),
+    /// The resolved server starts on demand and is not running.
+    Dormant(ServerId),
     /// The router resolved a server that is neither registered nor expected.
     Dangling(ServerId),
     /// Nothing is registered yet, but servers are still expected.
@@ -732,10 +760,12 @@ pub(super) fn lookup_workspace_route(
     resolve: impl FnOnce() -> std::result::Result<ServerId, NoServerReason>,
     is_registered: impl Fn(&ServerId) -> bool,
     is_expected: impl Fn(&ServerId) -> bool,
+    idle: impl Fn(&ServerId) -> Option<IdleState>,
     expected_is_empty: impl FnOnce() -> bool,
 ) -> WorkspaceRouteLookup {
     match resolve() {
         Ok(id) if is_registered(&id) => WorkspaceRouteLookup::Registered(id),
+        Ok(id) if idle(&id).is_some() => WorkspaceRouteLookup::Dormant(id),
         Ok(id) if is_expected(&id) => WorkspaceRouteLookup::Initializing(id),
         Ok(id) => WorkspaceRouteLookup::Dangling(id),
         Err(NoServerReason::NothingRegistered) if expected_is_empty() => {
@@ -789,6 +819,8 @@ pub(super) enum MemberPresence {
     Initializing,
     /// Neither registered nor expected: it failed to start or is gone.
     Absent,
+    /// Starts on demand and is not running; a fan-out never starts it.
+    Dormant,
 }
 
 /// The two or more servers a workspace-wide search fans out over, in config
@@ -835,6 +867,7 @@ pub(super) fn workspace_fan_out_members(
     is_refused: impl Fn(&ServerId) -> bool,
     is_registered: impl Fn(&ServerId) -> bool,
     is_expected: impl Fn(&ServerId) -> bool,
+    idle: impl Fn(&ServerId) -> Option<IdleState>,
 ) -> Option<FanOutMembers> {
     let members = configured
         .workspace_candidates(tool)
@@ -843,6 +876,11 @@ pub(super) fn workspace_fan_out_members(
         .map(|id| {
             let presence = if is_registered(id) {
                 MemberPresence::Registered
+            } else if let Some(state) = idle(id) {
+                match state {
+                    IdleState::Starting => MemberPresence::Initializing,
+                    IdleState::Dormant | IdleState::Stopping => MemberPresence::Dormant,
+                }
             } else if is_expected(id) {
                 MemberPresence::Initializing
             } else {
@@ -881,27 +919,43 @@ impl Translator {
         self.workspace_roots.validate(path).await
     }
 
-    /// Resolve the client and routing identity for `path`/`tool`, giving the
-    /// resolved server a chance to be respawned first if its process has
-    /// died.
+    /// Resolve the client and routing identity for `path`/`tool`, starting a
+    /// dormant server and giving a dead one a chance to be respawned first.
     ///
     /// Thin async wrapper around [`Self::client_for_file`] (kept
     /// synchronous so its existing unit tests don't need a runtime): this is
     /// the entry point async handlers call instead, so a dead server is
-    /// transparently replaced before its stale client is handed back.
+    /// transparently replaced before its stale client is handed back. The
+    /// returned lease keeps the server from an idle stop, and the pending file
+    /// changes were flushed to it.
     pub(super) async fn resolve_client_for_file(
         &self,
         path: &Path,
         tool: ToolKind,
-    ) -> Result<(ServerId, LspClient)> {
-        let (id, client) = match self.client_for_file(path, tool) {
-            Ok(routed) => routed,
-            // A directory or a missing file has no language to blame.
-            Err(routing) => return Err(unreadable_path_error(path).await.unwrap_or(routing)),
-        };
-        self.respawn_if_dead(&id).await?;
-        let client = lock_std(&self.servers).client(&id).unwrap_or(client);
-        Ok((id, client))
+    ) -> Result<(ServerId, LspClient, RouteLease)> {
+        let deadline = self.on_demand_deadline();
+        loop {
+            let (id, _) = match self.client_for_file(path, tool) {
+                Ok(routed) => routed,
+                Err(Error::ServerNotStarted { server_id }) => {
+                    // Boxed to keep every handler's future small.
+                    Box::pin(self.start_on_demand(&server_id, deadline, BackoffPolicy::Honor))
+                        .await?;
+                    continue;
+                }
+                // A directory or a missing file has no language to blame.
+                Err(routing) => {
+                    return Err(unreadable_path_error(path).await.unwrap_or(routing));
+                }
+            };
+            Box::pin(self.respawn_if_dead(&id)).await?;
+            // Stopped for idleness meanwhile: route again.
+            let Some((client, lease)) = lock_std(&self.servers).lease(&id) else {
+                continue;
+            };
+            Box::pin(self.flush_changes(&client)).await;
+            return Ok((id, client, lease));
+        }
     }
 
     /// Resolve the server that should handle `tool` for the file at `path`,
@@ -930,6 +984,7 @@ impl Translator {
                 |lang| router.resolve(lang, tool).cloned(),
                 |id| servers.client(id),
                 |id| servers.is_expected(id),
+                |id| servers.idle_state(id),
                 |lang| pending_catch_all(&router, &servers, lang),
                 |id| servers.failure(id).cloned(),
             )
@@ -940,6 +995,8 @@ impl Translator {
             // large Unity solution loading via OmniSharp) -- tell the caller
             // to wait and retry rather than implying no server is configured.
             RouteLookup::Initializing(server_id) => Err(Error::ServerInitializing { server_id }),
+            // Only a request that may start it handles this.
+            RouteLookup::Dormant(server_id, _) => Err(Error::ServerNotStarted { server_id }),
             RouteLookup::Failed(failure) => Err(Error::ServerFailedToStart(failure)),
             // Unreachable once every server has settled and the router was
             // re-derived (`Translator::rebind_router_to_settled`) -- a route
@@ -1028,13 +1085,19 @@ impl Translator {
                 |lang| router.resolve(lang, ToolKind::Diagnostics).cloned(),
                 |id| servers.client(id).map(|_| ()),
                 |id| servers.is_expected(id),
+                |id| servers.idle_state(id),
                 |lang| pending_catch_all(&router, &servers, lang),
                 |id| servers.failure(id).cloned(),
             )
         };
         match lookup {
             RouteLookup::Registered(id, ()) => DiagnosticsRoute::Live(id),
-            RouteLookup::Initializing(id) => DiagnosticsRoute::Initializing(id),
+            RouteLookup::Initializing(id) | RouteLookup::Dormant(id, IdleState::Starting) => {
+                DiagnosticsRoute::Initializing(id)
+            }
+            RouteLookup::Dormant(id, IdleState::Dormant | IdleState::Stopping) => {
+                DiagnosticsRoute::Dormant(id)
+            }
             RouteLookup::Failed(failure) => DiagnosticsRoute::FailedToStart(failure),
             RouteLookup::Dangling { server_id, .. } => {
                 tracing::error!(
@@ -1075,12 +1138,17 @@ impl Translator {
         &self,
         file_path: &ClientPath,
         tool: ToolKind,
-    ) -> Result<(ServerId, LspClient, WorkspacePath)> {
+    ) -> Result<Routed> {
         let validated_path = self.validate_path(file_path).await?;
-        let (server_id, client) = self
+        let (server_id, client, lease) = self
             .resolve_client_for_file(validated_path.as_path(), tool)
             .await?;
-        Ok((server_id, client, validated_path))
+        Ok(Routed {
+            server_id,
+            client,
+            lease,
+            path: validated_path,
+        })
     }
 
     /// As [`Self::resolve_validated_client_for_file`], but for a caller that
@@ -1093,9 +1161,14 @@ impl Translator {
         &self,
         path: &WorkspacePath,
         tool: ToolKind,
-    ) -> Result<(ServerId, LspClient, WorkspacePath)> {
-        let (server_id, client) = self.resolve_client_for_file(path.as_path(), tool).await?;
-        Ok((server_id, client, path.clone()))
+    ) -> Result<Routed> {
+        let (server_id, client, lease) = self.resolve_client_for_file(path.as_path(), tool).await?;
+        Ok(Routed {
+            server_id,
+            client,
+            lease,
+            path: path.clone(),
+        })
     }
 
     /// Resolve the LSP client and ensure the document is open.
@@ -1132,9 +1205,13 @@ impl Translator {
         path: &WorkspacePath,
         tool: ToolKind,
     ) -> Result<PreparedDocument> {
-        let (server_id, client, validated_path) =
-            self.resolve_validated_client_for_path(path, tool).await?;
-        self.open_prepared(server_id, client, &validated_path, Access::Use)
+        let Routed {
+            server_id,
+            client,
+            lease,
+            path,
+        } = self.resolve_validated_client_for_path(path, tool).await?;
+        self.open_prepared(server_id, client, &path, Access::Use, Some(lease))
             .await
     }
 
@@ -1149,6 +1226,7 @@ impl Translator {
         client: LspClient,
         validated_path: &WorkspacePath,
         access: Access,
+        lease: Option<RouteLease>,
     ) -> Result<PreparedDocument> {
         let in_flight = self
             .document_tracker
@@ -1180,6 +1258,7 @@ impl Translator {
                     path: validated_path.as_path().to_path_buf(),
                     progress_mark,
                     _in_flight: in_flight,
+                    _lease: lease,
                 })
             }
             Err(error) => {
@@ -1240,7 +1319,7 @@ impl Translator {
 
     /// Forgets each of `paths` that is not in use, with its cached
     /// diagnostics, returning the ones dropped.
-    async fn forget_vanished_documents(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+    pub(super) async fn forget_vanished_documents(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
         let (dropped, uris): (Vec<PathBuf>, Vec<lsp_types::Uri>) = paths
             .iter()
             .filter_map(|path| match self.document_tracker.forget_vanished(path) {
@@ -1321,10 +1400,10 @@ impl Translator {
         file_path: &ClientPath,
         indexing_gate: IndexingGate,
     ) -> Result<PreparedDocument> {
-        let (server_id, client, validated_path) = self
+        let routed = self
             .resolve_validated_client_for_file(file_path, indexing_gate.capability().tool_kind())
             .await?;
-        self.finish_prepare_gated_document(server_id, client, validated_path, indexing_gate)
+        self.finish_prepare_gated_document(routed, indexing_gate)
             .await
     }
 
@@ -1362,10 +1441,10 @@ impl Translator {
         path: &WorkspacePath,
         indexing_gate: IndexingGate,
     ) -> Result<PreparedDocument> {
-        let (server_id, client, validated_path) = self
+        let routed = self
             .resolve_validated_client_for_path(path, indexing_gate.capability().tool_kind())
             .await?;
-        self.finish_prepare_gated_document(server_id, client, validated_path, indexing_gate)
+        self.finish_prepare_gated_document(routed, indexing_gate)
             .await
     }
 
@@ -1387,17 +1466,11 @@ impl Translator {
         positions: &[Position],
     ) -> Result<DisclosedDocument<'_>> {
         let capability = Capability::from(capability);
-        let (server_id, client, validated_path) = self
+        let routed = self
             .resolve_validated_client_for_file(file_path, capability.tool_kind())
             .await?;
         let doc = self
-            .open_checked(
-                server_id,
-                client,
-                &validated_path,
-                capability,
-                IndexingWait::Skip,
-            )
+            .open_checked(routed, capability, IndexingWait::Skip)
             .await?;
         self.require_lines_in_document(&doc, positions)?;
         Ok(DisclosedDocument::new(self, doc))
@@ -1415,10 +1488,10 @@ impl Translator {
         file_path: &ClientPath,
         capability: Capability,
     ) -> Result<()> {
-        let (server_id, _client, _path) = self
+        let routed = self
             .resolve_validated_client_for_file(file_path, capability.tool_kind())
             .await?;
-        self.require_capability(&server_id, capability)
+        self.require_capability(&routed.server_id, capability)
     }
 
     /// Shared tail of [`Self::prepare_gated_document`] and
@@ -1426,35 +1499,31 @@ impl Translator {
     /// validated its own path: capability-gate, indexing-gate, then open.
     async fn finish_prepare_gated_document(
         &self,
-        server_id: ServerId,
-        client: LspClient,
-        validated_path: WorkspacePath,
+        routed: Routed,
         indexing_gate: IndexingGate,
     ) -> Result<PreparedDocument> {
         let wait = match indexing_gate {
             IndexingGate::Required(_) => IndexingWait::Wait,
             IndexingGate::FileLocal(_) => IndexingWait::Skip,
         };
-        self.open_checked(
-            server_id,
-            client,
-            &validated_path,
-            indexing_gate.capability(),
-            wait,
-        )
-        .await
+        self.open_checked(routed, indexing_gate.capability(), wait)
+            .await
     }
 
     /// Capability-gates, optionally waits for indexing, then opens: the tail
     /// every document preparation shares.
     async fn open_checked(
         &self,
-        server_id: ServerId,
-        client: LspClient,
-        validated_path: &WorkspacePath,
+        routed: Routed,
         capability: Capability,
         wait: IndexingWait,
     ) -> Result<PreparedDocument> {
+        let Routed {
+            server_id,
+            client,
+            lease,
+            path,
+        } = routed;
         self.require_capability(&server_id, capability)?;
         if wait == IndexingWait::Wait {
             self.wait_for_indexing_ready(&server_id).await?;
@@ -1462,7 +1531,7 @@ impl Translator {
         if capability.is_cross_file() {
             self.prune_vanished_documents().await;
         }
-        self.open_prepared(server_id, client, validated_path, Access::Use)
+        self.open_prepared(server_id, client, &path, Access::Use, Some(lease))
             .await
     }
 
@@ -1501,7 +1570,7 @@ impl Translator {
     /// A wedged or dead server is respawned, and `forget_server` clears its
     /// history anyway. A server that is no longer registered is dropped the
     /// same way.
-    async fn flush_pending_closes(&self) {
+    pub(super) async fn flush_pending_closes(&self) {
         let flush = async {
             for path in self.document_tracker.pending_close_paths() {
                 let Some(mut claim) = self.document_tracker.try_claim_pending_close(&path) else {
@@ -1760,6 +1829,9 @@ mod tests {
             name: Some(ServerId::new(name).unwrap()),
             handles: handles.map(|tools| ToolSet::new(tools).unwrap()),
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         }
     }
 
@@ -2327,6 +2399,9 @@ mod tests {
             name: None,
             handles: None,
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         };
 
         let translator = Translator::new()
@@ -2633,6 +2708,9 @@ mod tests {
             name: None,
             handles: None,
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         };
         let translator = Translator::new()
             .with_extensions(extension_map)
@@ -3334,6 +3412,9 @@ mod tests {
             name: Some(ServerId::from_static("pyright")),
             handles: Some(ToolSet::single(ToolKind::Hover)),
             indexing: crate::bridge::IndexingPolicy::Auto,
+            start: crate::config::StartPolicy::Eager,
+            idle_stop_seconds: None,
+            client_file_watching: None,
         };
         let pylsp = LspServerConfig {
             command: ServerCommand::from_static("pylsp").into(),
@@ -4170,6 +4251,7 @@ mod tests {
             |_| false,
             |id| id.as_str() == "a",
             |id| id.as_str() == "b",
+            |_| None,
         );
         assert_eq!(
             members_of(members),
@@ -4189,6 +4271,7 @@ mod tests {
             |id| id.as_str() == "b",
             |_| true,
             |_| false,
+            |_| None,
         );
         let ids: Vec<String> = members_of(members).into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, ["a", "c"]);
@@ -4202,6 +4285,7 @@ mod tests {
             |id| id.as_str() != "a",
             |_| true,
             |_| false,
+            |_| None,
         );
         assert_eq!(refused_all_but_one, None);
         assert_eq!(
@@ -4211,6 +4295,7 @@ mod tests {
                 |_| false,
                 |_| true,
                 |_| false,
+                |_| None,
             ),
             None
         );
