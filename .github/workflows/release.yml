@@ -24,7 +24,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # Pinned together: cargo-semver-checks reads rustdoc JSON, whose format is tied to the toolchain
+      # Pinned together: cargo-semver-checks reads rustdoc JSON, whose format is tied to the toolchain.
+      # Both toolchain pins move with a raise of rust-version.
       - name: Install Rust (semver gate)
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # dtolnay/rust-toolchain stable
         with:
@@ -36,7 +37,11 @@ jobs:
           tool: cargo-semver-checks@0.50.0
 
       - name: Check mcpls-core version bump against crates.io
-        run: cargo semver-checks check-release -p mcpls-core
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+        run: |
+          rustup show active-toolchain
+          cargo semver-checks check-release -p mcpls-core
 
   # Breaking changes need a bump of the leftmost non-zero version component
   bump-check:
@@ -245,6 +250,225 @@ jobs:
         with:
           files: dist/mcpls-*
 
+  # Builds third-party code, so it gets a read-only token; each platform builds natively
+  build-image:
+    name: Build Image (${{ matrix.arch }})
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    # One key per leg; the checksums travel outside the artifacts they protect
+    outputs:
+      amd64: ${{ steps.save.outputs.amd64 }}
+      arm64: ${{ steps.save.outputs.arm64 }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Log Docker setup
+        run: |
+          docker info --format '{{.Driver}} {{.DriverStatus}}'
+          docker version --format '{{.Server.Version}}'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No layer cache: a published artifact must not depend on cache contents
+      - name: Build image
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          docker build \
+            --provenance=false \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "mcpls:${ARCH}" \
+            .
+
+      - name: Check the version reported by the image
+        run: scripts/check-image-version.sh "mcpls:${ARCH}"
+
+      - name: Save image
+        id: save
+        run: |
+          set -euo pipefail
+          docker save "mcpls:${ARCH}" | gzip > "image-${ARCH}.tar.gz"
+          checksum="$(sha256sum "image-${ARCH}.tar.gz" | cut -d' ' -f1)"
+          echo "${ARCH}=${checksum}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Pushes and attests the checked images; no checkout and no third-party build code
+  publish-image:
+    name: Publish Image
+    needs: [create-release, build-image, upload-assets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+      tag: ${{ steps.index.outputs.tag }}
+    env:
+      VERSION: ${{ needs.create-release.outputs.version }}
+    steps:
+      - name: Log Docker setup
+        run: |
+          docker info --format '{{.Driver}} {{.DriverStatus}}'
+          docker version --format '{{.Server.Version}}'
+
+      - name: Download amd64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+          path: images
+
+      - name: Download arm64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-arm64
+          path: images
+
+      - name: Load the checked images
+        env:
+          AMD64_SHA256: ${{ needs.build-image.outputs.amd64 }}
+          ARM64_SHA256: ${{ needs.build-image.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+          sha256sum --check --strict <<EOF
+          ${AMD64_SHA256}  images/image-amd64.tar.gz
+          ${ARM64_SHA256}  images/image-arm64.tar.gz
+          EOF
+          docker load --input images/image-amd64.tar.gz
+          docker load --input images/image-arm64.tar.gz
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          # An image tag cannot hold the "+" of semver build metadata
+          echo "IMAGE_TAG=${VERSION//+/_}" >> "$GITHUB_ENV"
+
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # Runs before any push, so rebuilt images cannot replace the public tags of a published version.
+      # Config digests are compared because they do not depend on the image store or on re-compression.
+      # "denied" is how a registry may answer for a package that does not exist yet; a push without access still fails.
+      - name: Look for a published version
+        id: existing
+        run: |
+          set -euo pipefail
+          if index="$(docker buildx imagetools inspect --raw "${IMAGE}:${IMAGE_TAG}" 2> inspect.err)"; then
+            for arch in amd64 arm64; do
+              manifest="$(jq -r --arg a "$arch" '.manifests[] | select(.platform.architecture == $a) | .digest' <<< "$index")"
+              published="$(docker buildx imagetools inspect --raw "${IMAGE}@${manifest}" | jq -r .config.digest)"
+              checked="sha256:$(tar -xOzf "images/image-${arch}.tar.gz" manifest.json | jq -r '.[0].Config' | grep -oE '[0-9a-f]{64}')"
+              if [[ "$published" != "$checked" ]]; then
+                echo "::error::${IMAGE}:${IMAGE_TAG} is already published with a different ${arch} image"
+                exit 1
+              fi
+            done
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -Eq 'not found|denied|403 Forbidden' inspect.err; then
+            cat inspect.err >&2
+            exit 1
+          fi
+
+      - name: Push platform images
+        id: push
+        if: steps.existing.outputs.published != 'true'
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            docker tag "mcpls:${arch}" "${IMAGE}:${IMAGE_TAG}-${arch}"
+            docker push "${IMAGE}:${IMAGE_TAG}-${arch}"
+            digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE}:${IMAGE_TAG}-${arch}" \
+              | grep "^${IMAGE}@sha256:" \
+              | cut -d@ -f2)"
+            echo "${arch}=${digest}" >> "$GITHUB_OUTPUT"
+          done
+
+      # :latest follows the highest stable tag, so a patch of an older line or a re-run never moves it back
+      - name: Publish multi-platform index
+        id: index
+        env:
+          AMD64_DIGEST: ${{ steps.push.outputs.amd64 }}
+          ARM64_DIGEST: ${{ steps.push.outputs.arm64 }}
+          PUBLISHED: ${{ steps.existing.outputs.published }}
+        run: |
+          set -euo pipefail
+          highest="$(git ls-remote --tags "https://github.com/${GITHUB_REPOSITORY}" \
+            | awk '{print $2}' \
+            | grep -v '\^{}$' \
+            | sed 's|^refs/tags/||' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1)"
+          latest=no
+          if [[ "$highest" == "$GITHUB_REF_NAME" ]]; then
+            latest=yes
+          fi
+          echo "highest stable tag=${highest} this tag=${GITHUB_REF_NAME} latest=${latest}"
+          tags=()
+          if [[ "$PUBLISHED" == true ]]; then
+            sources=("${IMAGE}:${IMAGE_TAG}")
+          else
+            # The package exists after the push, so only "not found" proves the version is still unpublished
+            if docker buildx imagetools inspect --raw "${IMAGE}:${IMAGE_TAG}" > /dev/null 2> inspect.err; then
+              echo "::error::${IMAGE}:${IMAGE_TAG} is already published; re-run the job"
+              exit 1
+            elif ! grep -q 'not found' inspect.err; then
+              cat inspect.err >&2
+              exit 1
+            fi
+            tags+=(--tag "${IMAGE}:${IMAGE_TAG}")
+            sources=("${IMAGE}@${AMD64_DIGEST}" "${IMAGE}@${ARM64_DIGEST}")
+          fi
+          if [[ "$latest" == yes ]]; then
+            tags+=(--tag "${IMAGE}:latest")
+          fi
+          if (( ${#tags[@]} > 0 )); then
+            docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          fi
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${IMAGE_TAG}" --format '{{.Manifest.Digest}}')"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected index digest '${digest}'"
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+
+      - name: Verify the attestation of the published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${IMAGE}:${IMAGE_TAG}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+
   # Publish to crates.io using Trusted Publishing (OIDC)
   publish-crates:
     name: Publish to crates.io
@@ -392,3 +616,44 @@ jobs:
             ```
 
             SHA256 checksums are available for all artifacts (`.sha256` files). They come from the same build as the archives, so use the attestation as the integrity proof.
+
+  # Runs after the main notes so neither append is lost; a crates.io failure must not drop it
+  docker-release-notes:
+    name: Add Docker Release Notes
+    needs: [create-release, publish-image, update-release-notes]
+    if: always() && needs.publish-image.result == 'success' && needs.update-release-notes.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Look for an earlier Docker section
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          body="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
+          if grep -q '^## Docker' <<< "$body"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Append Docker instructions
+        if: steps.notes.outputs.present != 'true'
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          append_body: true
+          body: |
+
+            ## Docker
+
+            Multi-platform image for `linux/amd64` and `linux/arm64`, tagged `ghcr.io/bug-ops/mcpls:${{ needs.publish-image.outputs.tag }}`.
+
+            Verify the build-provenance attestation, then pull the same digest:
+
+            ```bash
+            gh attestation verify oci://ghcr.io/bug-ops/mcpls@${{ needs.publish-image.outputs.digest }} \
+              --repo bug-ops/mcpls \
+              --signer-workflow bug-ops/mcpls/.github/workflows/release.yml
+            docker pull ghcr.io/bug-ops/mcpls@${{ needs.publish-image.outputs.digest }}
+            ```

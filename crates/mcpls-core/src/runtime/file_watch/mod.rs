@@ -266,9 +266,24 @@ async fn deliver(
     while let Some(parcel) = parcels.recv().await {
         match parcel {
             Parcel::Changes { changes, redo } => {
-                let wanted: Vec<&Change> = changes
-                    .iter()
-                    .filter(|change| registry.matches(&change.path, change.kind))
+                let snapshot = registry.snapshot();
+                let batch = Arc::clone(&changes);
+                let filtered = on_blocking_pool(BackgroundTask::FileWatch, move || {
+                    batch
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, change)| snapshot.matches(&change.path, change.kind))
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                // Only a runtime shutting down cancels the work.
+                let Ok(filtered) = filtered else {
+                    return;
+                };
+                let wanted: Vec<&Change> = filtered
+                    .into_iter()
+                    .filter_map(|index| changes.get(index))
                     .collect();
                 if let Err(deleted) = send(link.as_ref(), &wanted).await {
                     let loss = Loss {

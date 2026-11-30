@@ -320,14 +320,17 @@ async fn test_pull_dropped_after_the_store_still_notifies_once() {
         &fx.cache,
     ));
 
-    let mut polls = 0_u32;
+    // The reply crosses pipe I/O, so only a time bound is independent of scheduling.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         assert!(
             futures::poll!(pull.as_mut()).is_pending(),
             "pull ended unobserved"
         );
-        polls += 1;
-        assert!(polls < 1_000, "the report was never stored");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the report was never stored"
+        );
         let stored = fx
             .cache
             .lock()

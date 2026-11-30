@@ -34,7 +34,7 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 012 | [[lsp/012-client-publish-diagnostics-capability/spec\|client-publish-diagnostics-capability]] | bug | P1 | implemented (FR-013..FR-015: #979) | #665; #969, #970, #971 (declared capabilities); #1005; #979 |
 | 013 | [[lsp/013-diagnostics-publish-burst-drops/spec\|diagnostics-publish-burst-drops]] | bug | P2 | implemented (per-client publish mailbox, lost files read evicted) | #704 |
 | 014 | [[lsp/014-dropped-publish-diagnostics-frame-stale-cache/spec\|dropped-publish-diagnostics-frame-stale-cache]] | bug | P2 | implemented (lost publish evicts its file or the server's files; marks bounded per server, #869; `BoundedUri` 16 KiB, #874; bound checked once at construction via `TryFrom<Uri>` and `DecodedPublish`, FR-020, #908) | #863; #868; #869; #874; #908 |
-| 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | approved; implemented (Linux and Windows pending CI; Linux 50,000-directory criterion verified in a Linux VM) | #889 |
+| 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | approved; implemented (Linux and Windows pending CI; Linux 50,000-directory criterion verified in a Linux VM) | #889; #1051 |
 | 016 | [[lsp/016-doctor-command/spec\|doctor-command]] | enhancement | P3 | implemented (Windows pending CI) | #976 |
 | 017 | [[lsp/017-on-demand-server-start-and-idle-stop/spec\|on-demand-server-start-and-idle-stop]] | enhancement | P3 | implemented (Windows pending CI) | #975 |
 
@@ -110,7 +110,7 @@ subsystem.
 | # | Slug | Type | Priority | Status | Issue |
 |---|------|------|----------|--------|-------|
 | 001 | [[testing/001-e2e-rust-analyzer-testing/spec\|e2e-rust-analyzer-testing]] | enhancement | P2 | implemented (#125, #126, #139, #225) | — |
-| 002 | [[testing/002-release-and-ci-gates/spec\|release-and-ci-gates]] | enhancement (retroactive) | P3 | implemented | #904, #905; #1014 |
+| 002 | [[testing/002-release-and-ci-gates/spec\|release-and-ci-gates]] | enhancement (retroactive) | P3 | implemented | #904, #905; #1014; #1041, #1044, #1040 |
 
 ## Project Foundation
 

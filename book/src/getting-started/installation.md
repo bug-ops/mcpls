@@ -66,13 +66,23 @@ gh attestation verify mcpls-x86_64-unknown-linux-gnu.tar.gz --repo bug-ops/mcpls
 | Windows | x86_64 | `mcpls-x86_64-pc-windows-msvc.zip` |
 | Windows | ARM64 | `mcpls-aarch64-pc-windows-msvc.zip` |
 
-**Docker.** The image runs mcpls over stdio and reads its configuration from `/etc/mcpls/mcpls.toml`:
+**Docker.** Releases after 0.10.0 publish `ghcr.io/bug-ops/mcpls` for `linux/amd64` and `linux/arm64`; 0.10.0 and earlier have no image. The `latest` tag moves only when the highest stable version tag in git publishes its image. If the release of that tag fails, `latest` stays on an earlier image, even when an older version line is released afterwards. Each release, including a pre-release, is also tagged with its version without the `v` prefix.
+
+The image carries a build-provenance attestation. Replace `<version>` with the release you use:
 
 ```bash
-docker run -i \
+gh attestation verify oci://ghcr.io/bug-ops/mcpls:<version> \
+  --repo bug-ops/mcpls \
+  --signer-workflow bug-ops/mcpls/.github/workflows/release.yml
+```
+
+The image runs mcpls over stdio and reads its configuration from `/etc/mcpls/mcpls.toml`. Run the same `<version>` you verified:
+
+```bash
+docker run -i --rm \
   -v "$(pwd)/mcpls.toml:/etc/mcpls/mcpls.toml:ro" \
   -v "$(pwd):/workspace:ro" \
-  ghcr.io/bug-ops/mcpls:latest
+  ghcr.io/bug-ops/mcpls:<version>
 ```
 
 The image contains no language servers, so extend it with the servers you need and list `/workspace` in `workspace.roots`.
