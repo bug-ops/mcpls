@@ -24,6 +24,18 @@ updates:
         patterns:
           - "github/codeql-action/*"
 
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "deps"
+    labels:
+      - dependencies
+      - ci/cd
+
   - package-ecosystem: cargo
     directory: /fuzz
     schedule:

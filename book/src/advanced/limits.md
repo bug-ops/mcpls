@@ -42,7 +42,7 @@ In this chapter you find every boundary mcpls enforces or cannot cross, in one p
 | Subscriptions per session | 1000 |
 | Diagnostics sweep | every 2 s; 64 subscribed files per tick; 256 unsubscribed companion files per server |
 | `idle_stop_seconds` | 60 to 86400 |
-| File watching, per server | 64 registrations, 512 patterns, 1024 bytes per pattern |
+| File watching, per server | 64 registrations, 512 patterns, 1024 bytes per pattern; 1,024 watchers parsed per registration request. What is past a limit is dropped |
 | Directories watched one by one (Linux) | 65,536 per process; beyond it a root is partly watched and swept every 2 minutes |
 | A directory that appears at once | 10,000 files or 10,000 subdirectories listed, then one sweep of up to 100,000 entries; on Linux, more than 10,000 subdirectories also leave the root partly watched |
 | Server `env` table | 128 KiB in total; 128 KiB per entry (32767 characters on Windows) |

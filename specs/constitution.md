@@ -44,21 +44,21 @@ Cross-cutting concerns (CLI argument parsing, signal handling, transport-level s
 - Position encoding mismatch: MCP is 1-based, LSP is 0-based — all conversions go through `bridge/encoding.rs` (critical path; every tool depends on this)
 - Diagnostics are push-based in LSP but poll-based in MCP — `notifications.rs` caches them for safe querying
 - Multiple LSP servers run concurrently; one failing must not affect others (graceful degradation — a design principle, not a feature)
-- `deny(unsafe_code)` enforced workspace-wide via `unsafe_code = "deny"` in `workspace.lints`
+- `unsafe` code is forbidden workspace-wide via `unsafe_code = "forbid"` in `[workspace.lints.rust]`; it cannot be re-allowed locally
 
 ## II. Technology Stack
 
 - **Language**: Rust 1.100+ (MSRV enforced in `Cargo.toml` as `rust-version = "1.100"`)
 - **Edition**: 2024 edition
-- **Primary dependencies**:
-  - `tokio` 1.53+ — async runtime
-  - `rmcp` 3.2.0 — MCP server framework
-  - `lsp-types` (gen-lsp-types) 0.11.0 — LSP type definitions (fixed version to ensure stable protocol surface)
-  - `serde` 1.0 — serialization
-  - `anyhow` 1.0 — error handling
-  - `clap` 4.6 — CLI argument parsing
-  - `toml` 1.1 — configuration file parsing
-  - `tracing` 0.1 — structured logging
+- **Primary dependencies** (versions and pins are defined only in `[workspace.dependencies]` in `Cargo.toml`):
+  - `tokio` — async runtime
+  - `rmcp` — MCP server framework
+  - `lsp-types` (`gen-lsp-types`) — LSP type definitions (pinned to an exact version to keep the protocol surface stable)
+  - `serde` — serialization
+  - `anyhow` — error handling
+  - `clap` — CLI argument parsing
+  - `toml` — configuration file parsing
+  - `tracing` — structured logging
 
 No in-memory database; no external services required for core functionality (LSP servers are spawned as child processes, not external services).
 
@@ -92,7 +92,7 @@ All features must have tests that pass before merge. Testing standards:
 - Never commit secrets, keys, credentials, or API tokens
 - All user input (file paths, LSP server responses, MCP client requests) must be validated at system boundaries
 - File path handling must use `dunce` for UNC path normalization and validate against symlink escapes where applicable
-- Unsafe code blocks must have a safety comment explaining the invariant and why it cannot panic
+- No `unsafe` code in workspace crates (`unsafe_code = "forbid"`, see Section I)
 - Dependency security: maintain `cargo deny` checks in CI (no unaudited or yanked versions)
 
 ## VI. Performance

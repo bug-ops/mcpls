@@ -31,7 +31,7 @@ related:
 > **Priority**: P3
 > **Author**: Andrei G.
 > **Source**: continuous-improvement competitor gap analysis
-> **Issue**: #889
+> **Issue**: #889; #1051
 
 > [!abstract]
 > mcpls re-syncs a document it has open when its `(mtime, size)` changes, but it never tells a
@@ -242,7 +242,7 @@ THEN memory held for pending events never exceeds the bound
 | FR-026 | WHEN a directory appears (created or moved in) THE SYSTEM SHALL list it, at most 10,000 files and 10,000 directories, and report the files as created. A cut listing gets one `Cut` sweep of that directory, which also reports files with old modification times and recovers no deletions | must |
 | FR-027 | A root SHALL be partial only when some directory has no watch: on Linux a directory-capped listing, the watch cap or the system watch limit; on any platform a recursive watch that could not be installed, or a watcher that failed to start. A recursive backend never becomes partial from a cut listing | must |
 | FR-028 | BEFORE a routed request to a server with at least one registered watcher THE SYSTEM SHALL send it the pending changes, waiting at most 250 ms and never for another server | must |
-| FR-029 | PER connection: 64 registrations, 512 watchers, 1,024 B per glob, 256 B per registration id. An over-bound registration is truncated and answered normally, and undecodable parameters are answered `-32602`. A relative pattern whose base is outside the workspace roots never matches, and a glob that does not compile is skipped. Globs use literal separators and are case-insensitive on macOS and Windows | must |
+| FR-029 | PER connection: 64 registrations, 512 watchers, 1,024 B per glob, 256 B per registration id. An over-bound registration is truncated and answered normally, and undecodable parameters are answered `-32602`. A relative pattern whose base is outside the workspace roots never matches, and a glob that does not compile is skipped. Per request at most 1,024 watchers are parsed; past it the registration is truncated. A registration whose globs do not compile together is matched watcher by watcher. Globs use literal separators and are case-insensitive on macOS and Windows | must |
 | FR-030 | Event bounds: 8,192 queued events and 20,000 pending paths (past either, rescan), 4,096 B per path, 1,000 events per notification, flush after 100 ms of quiet or 1 s of age, 8 queued batches per connection (past it the delivery counts as lost) | must |
 
 ## 4. Non-Functional Requirements
@@ -260,6 +260,7 @@ THEN memory held for pending events never exceeds the bound
 | NFR-009 | Compatibility | Any new tool or capability field is recorded in `CHANGELOG.md` with its PR link; pre-1.0 compatibility is not a constraint |
 | NFR-010 | Dependencies | A new dependency requires justification in `CHANGELOG.md` and the PR; the `fuzz/Cargo.lock` refresh rule applies |
 | NFR-011 | Idle cost | With no registered watcher and no explicit call, the feature adds no thread, handle or per-event work |
+| NFR-012 | Matching cost | Each registration is compiled once and reused until replaced, outside the lock that readers of the registry take. Changes are matched against an immutable snapshot, installed before a register or unregister request is answered and before delivery is signalled, on the blocking pool, with relative bases found by looking up the ancestors of the changed path, so the cost does not grow with the number of bases (#1051) |
 
 ## 5. Data Model
 
@@ -413,5 +414,5 @@ typescript-language-server and clangd.
 - [[bridge/002-document-tracker-synchronization/spec|bridge/002]] — open-document `(mtime, size)` re-sync and settle rule
 - [[bridge/010-workspace-containment-single-predicate/spec|bridge/010]] — the containment predicate
 - [[runtime/003-workspace-supplied-code-execution/spec|runtime/003]] — untrusted-workspace mode
-- Code: `crates/mcpls-core/src/lsp/lifecycle.rs` (client capabilities), `crates/mcpls-core/src/lsp/client.rs` (`server_request_result`), `crates/mcpls-core/src/bridge/state.rs`, `crates/mcpls-core/src/bridge/workspace_roots.rs`
+- Code: `crates/mcpls-core/src/lsp/lifecycle.rs` (client capabilities), `crates/mcpls-core/src/lsp/client.rs` (`server_request_result`), `crates/mcpls-core/src/lsp/watched_files.rs` (registrations and matching), `crates/mcpls-core/src/bridge/state.rs`, `crates/mcpls-core/src/bridge/workspace_roots.rs`
 - [LSP 3.17: workspace/didChangeWatchedFiles](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_didChangeWatchedFiles)

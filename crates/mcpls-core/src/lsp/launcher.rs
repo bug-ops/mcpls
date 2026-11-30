@@ -2420,6 +2420,35 @@ mod tests {
     }
 
     #[test]
+    fn powershell_reads_a_second_dash_as_part_of_the_prefix() {
+        for (flag, parameter) in [
+            ("--Command", PowerShellParameter::Command),
+            ("--c", PowerShellParameter::Command),
+            ("--ec", PowerShellParameter::EncodedCommand),
+            ("--cwa", PowerShellParameter::CommandWithArgs),
+            ("\u{2013}-Command", PowerShellParameter::Command),
+            ("\u{2014}\u{2014}c", PowerShellParameter::Command),
+        ] {
+            let expected = ShellFlag::PowerShell(parameter);
+            assert_eq!(powershell_flag(flag), Some(expected), "{flag:?}");
+            for command in ["pwsh", "powershell"] {
+                assert_eq!(
+                    analyze(command, &[flag, "x"]).unwrap_err(),
+                    selects(command, LaunchTrigger::CommandString(expected)),
+                    "{command} {flag:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_does_not_strip_a_third_dash() {
+        for flag in ["---Command", "---c", "\u{2013}\u{2013}-ec"] {
+            assert_eq!(powershell_flag(flag), None, "{flag:?}");
+        }
+    }
+
+    #[test]
     fn powershell_trims_both_ends_of_an_argument() {
         for flag in [" -c", "-c ", " -Command ", "\t-c\n", "-Command\u{a0}"] {
             for command in ["pwsh", "powershell"] {

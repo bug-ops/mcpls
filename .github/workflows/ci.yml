@@ -24,6 +24,7 @@ jobs:
     outputs:
       run-full-ci: ${{ steps.classify.outputs.run-full-ci }}
       scripts: ${{ steps.filter.outputs.scripts }}
+      docker: ${{ steps.filter.outputs.docker }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Filter changed paths
@@ -50,6 +51,13 @@ jobs:
               - '.cargo/**'
             scripts:
               - 'scripts/**'
+              - '.github/workflows/ci.yml'
+            docker:
+              - 'Dockerfile'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - 'scripts/check-image-version.sh'
               - '.github/workflows/ci.yml'
       - name: Classify changes
         id: classify
@@ -316,7 +324,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Shellcheck scripts
-        run: shellcheck --shell=sh scripts/install.sh scripts/check-server-json-version.sh scripts/test-check-server-json-version.sh scripts/test-check-tracing-messages.sh scripts/check-release-bump.sh scripts/test-check-release-bump.sh
+        run: shellcheck --shell=sh scripts/install.sh scripts/check-server-json-version.sh scripts/test-check-server-json-version.sh scripts/test-check-tracing-messages.sh scripts/check-release-bump.sh scripts/test-check-release-bump.sh scripts/check-image-version.sh
 
   server-json:
     name: Registry Manifest
@@ -371,6 +379,35 @@ jobs:
       - name: Check fuzz crate
         run: cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
 
+  docker:
+    name: Docker Image
+    needs: detect-changes
+    if: needs.detect-changes.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Only main writes the cache: a builder layer per PR would evict the Rust caches
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          provenance: false
+          tags: mcpls:ci
+          cache-from: type=gha,scope=docker-ci
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-ci' || '' }}
+      - name: Report build cache size
+        run: docker buildx du --verbose
+      - name: Check the version reported by the image
+        run: scripts/check-image-version.sh mcpls:ci
+
   coverage:
     name: Coverage
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.detect-changes.outputs.run-full-ci == 'true'
@@ -407,7 +444,7 @@ jobs:
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [fmt, clippy, build-tests, build, test, test-integration, test-e2e, msrv, docs, shellcheck, server-json, security, fuzz-build, coverage]
+    needs: [fmt, clippy, build-tests, build, test, test-integration, test-e2e, msrv, docs, shellcheck, server-json, security, fuzz-build, coverage, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -428,6 +465,7 @@ jobs:
             "${{ needs.security.result }}"
             "${{ needs.fuzz-build.result }}"
             "${{ needs.coverage.result }}"
+            "${{ needs.docker.result }}"
           )
           for r in "${results[@]}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then

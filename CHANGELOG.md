@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Releases publish a multi-arch `ghcr.io/bug-ops/mcpls` image with a provenance attestation, and CI builds the Dockerfile and checks its version (#1040, #1044, #PR).
 - Language servers are told about files created, changed and deleted on disk (`workspace/didChangeWatchedFiles`), except rust-analyzer by default and untrusted mode; `client_file_watching` overrides the default (#889, #1061).
 - `[[lsp_servers]] start = "on_demand"` starts a server on first use and `idle_stop_seconds` stops an idle one (#975, #1061).
 - `mcpls doctor` checks that configured language servers resolve, start and support the tools, as a JSON report (#976, #1037).
@@ -60,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Filtering file changes against large watcher registrations is fast and runs off the async workers (#1051, #PR).
+- The release semver gate runs on its pinned toolchain (#1041, #PR).
 - The Docker image contains the real `mcpls` binary, not the dummy dependency-cache build (#1039, #1045).
 - Rename and references wait until pyright reports the end of source enumeration (#1028, #1061).
 - Subscriptions on network-share files receive resource updates (#1034, #1061).
