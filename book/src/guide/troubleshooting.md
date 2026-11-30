@@ -48,6 +48,8 @@ Building from source needs Rust 1.100 or later:
 rustup update stable
 ```
 
+If a build from a checkout stops on a warning, see [From source](../getting-started/installation.md#other-installation-methods).
+
 ## Client connection
 
 ### mcpls does not appear in the client
@@ -91,6 +93,10 @@ The error names the command and the reason. Check that the server runs by itself
 ### Server still initializing
 
 `ServerInitializing` (`-32051`) is retryable. Large projects can take minutes to start. Raise `timeout_seconds` if the server is cut off during the handshake.
+
+### Server starts on demand and is not running
+
+`ServerNotStarted` (`-32055`) comes from a cache read, such as `get_cached_diagnostics`, on a server with `start = "on_demand"` or one that [`idle_stop_seconds`](../reference/config.md#start-and-idle_stop_seconds) stopped. Cache reads never start a server. Call `get_diagnostics` or another tool on one of its files, then retry.
 
 ### Queries are slow or time out
 
@@ -138,7 +144,13 @@ mcpls respawns a crashed server on the next call that needs it. Push-only diagno
 
 ### Results look stale after a file changed
 
-mcpls detects changes made on disk (a checkout, a formatter, another editor) and resynchronizes the server on the next call (or within about two seconds, for a file a client subscribes to through `resources/subscribe`). Two cases are not detected: a file restored with the same size and the same modification time (`tar x`, `rsync -a`, `cp -p`), and files mcpls has never opened, which `workspace_symbol_search` reads from the server's own index. Run `touch` on the file, or restart the server.
+mcpls detects changes made on disk (a checkout, a formatter, another editor) and resynchronizes the server on the next call (or within about two seconds, for a file a client subscribes to through `resources/subscribe`). A file restored with the same size and the same modification time (`tar x`, `rsync -a`, `cp -p`) is not detected on an open document. Run `touch` on the file, or restart the server.
+
+Files mcpls has never opened are the language server's business. A server that registers watchers is told about them through [file watching](../advanced/lifecycle.md#file-watching); rust-analyzer watches on its own. Otherwise, or in an untrusted workspace, restart the server.
+
+### File watcher warnings
+
+`could not start the file watcher` or `a workspace root is only partially watched` means mcpls falls back to a sweep every two minutes, so a change can take that long to arrive. On Linux the usual cause is the inotify watch limit; raise `fs.inotify.max_user_watches`, or narrow `workspace.roots`. [What it can miss](../advanced/lifecycle.md#what-it-can-miss) lists the other limits.
 
 ## Configuration
 

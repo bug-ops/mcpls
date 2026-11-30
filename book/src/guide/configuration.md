@@ -128,6 +128,32 @@ request_timeout_seconds = 60
 | `workspace.max_file_size` | Largest file mcpls opens, in bytes (`0` = unlimited, at most 1 GiB) | 10 MiB |
 | `workspace.max_concurrent_server_starts` | Servers starting at the same time | 8 |
 
+## Save memory on polyglot repositories
+
+A repository with five languages can mean five language servers, even when today's task touches one. Two optional keys leave a server stopped until a request needs it, and stop it again when it sits idle:
+
+```toml
+[[lsp_servers]]
+language_id = "python"
+command = "pyright-langserver"
+args = ["--stdio"]
+file_patterns = ["**/*.py"]
+start = "on_demand"       # default: "eager"
+idle_stop_seconds = 900   # default: never stop
+```
+
+The first call on a Python file starts pyright and waits for it. The trade-off is that this call is slower, and a stop discards the server's cached diagnostics. The exact rules are in [Start on demand and stop when idle](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle).
+
+## Keep servers aware of changes on disk
+
+A `git checkout` or a code generator changes files that no tool call has opened. In a trusted workspace on Linux, macOS or Windows, mcpls reports those changes to every language server that registers for them, except rust-analyzer, which watches files itself. You do not need to configure anything. To turn it off for one server, add this to its entry:
+
+```toml
+client_file_watching = "disabled"
+```
+
+[File watching](../advanced/lifecycle.md#file-watching) lists what is reported and what can be missed.
+
 ## Use more than one server for a language
 
 Two servers can share a language when each has a distinct `name` and at most one of them handles everything. `handles` restricts a server to the listed routing values:

@@ -32,6 +32,10 @@ related:
 > preserves the completed research so a future implementation pass starts from verified facts,
 > not from zero.
 
+> [!warning] SDK version
+> The findings below were verified against `rmcp` 3.2.0. mcpls has since moved to a newer `rmcp`
+> (the pin is in `Cargo.toml`), and the findings have not been re-verified against it.
+
 ## 1. Overview
 
 ### Problem Statement

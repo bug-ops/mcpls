@@ -38,7 +38,7 @@ Inside `mcpls-core`:
 | `config` | Loads TOML, discovers servers by project markers, holds the trust types |
 | `lsp` | Spawns language servers and speaks JSON-RPC 2.0 to them; resolves which executable runs; pins `tsserver` |
 | `mcp` | The MCP server (built on the `rmcp` crate): tool definitions and dispatch |
-| `runtime` | Startup, supervision, shutdown, and the untrusted-workspace plan |
+| `runtime` | Startup, supervision, shutdown, idle stop, file watching, the diagnostics sweep, and the untrusted-workspace plan |
 | `transport` | stdio and HTTP serving |
 | `bridge` | The translation layer: positions, document state, diagnostics cache, routing |
 
@@ -75,6 +75,8 @@ Follow `get_hover` with a symbol name:
 ## Design decisions
 
 - **Graceful degradation.** Language servers start in the background and concurrently. The MCP handshake finishes without waiting for them, a slow server delays only its own languages, and a failed server never affects the others.
+- **Pay for what you use.** A server can [start on its first request and stop when idle](lifecycle.md#start-on-demand-and-stop-when-idle).
+- **Changes on disk are forwarded.** Servers that register watchers are told about [created, changed and deleted files](lifecycle.md#file-watching).
 - **Lazy document state.** Files are opened in the server on first use and closed in least-recently-used order beyond `max_documents`, which bounds memory.
 - **Poll-friendly diagnostics.** LSP pushes diagnostics; MCP clients ask for them. mcpls caches pushes and stores pull results so both views agree ([Diagnostics and Resources](diagnostics.md)).
 - **Honest results.** Where information is lost, results say so (`positions_degraded`, `truncated`, `availability`, `dropped`) rather than looking complete.

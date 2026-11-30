@@ -14,7 +14,7 @@ mcpls's built-in behavior when omitted. `serverInfo.name`,
 | Field | Type | Default | Max size | Notes |
 |---|---|---|---|---|
 | `title` | string | `"MCPLS - MCP to LSP Bridge"` | 128 bytes | Overrides `serverInfo.title`. |
-| `description` | string | crate's `Cargo.toml` description | 1024 bytes | Overrides `serverInfo.description`. |
+| `description` | string | `"Universal MCP to LSP bridge exposing language server code intelligence as MCP tools"` | 1024 bytes | Overrides `serverInfo.description`. |
 | `instructions` | string | built-in capability blurb | 4096 bytes | **Replaces** `ServerInfo.instructions` entirely — does not append to the built-in text. Read it at connection time instead of assuming the built-in blurb; see the note below. |
 | `tool_prefix` | string | unprefixed tool names | 32 bytes | Prefixes every tool name with `{tool_prefix}_`, so a client running multiple mcpls bridges can tell their tools apart. Charset `[A-Za-z0-9_-]`, must start/end with a letter or digit. |
 | `tools` | table with `enabled` or `disabled` | every tool | — | Names without the prefix, e.g. `{ disabled = ["restart_server"] }`. Exactly one key; an unknown name, an empty `enabled` or disabling every tool fails startup. Hidden tools are not listed, callable or reported by `get_tool_support`. Not access control: MCP resources are unaffected. |
@@ -96,10 +96,9 @@ Rules:
   language's catch-all (if running); otherwise the call fails naming "no server
   available" rather than silently reaching a server that explicitly declined it via
   `handles`.
-- `workspace_symbol_search` is the one tool with no document to route on. It
-  resolves, across *all* configured servers, to the first explicit
-  `workspace_symbols` claimant, else the first catch-all — there is no per-language
-  fallback since the tool has no language. With neither, the call fails by name.
+- `workspace_symbol_search` is the one tool with no document to route on. It is sent to
+  every server that claims `workspace_symbols` and to every catch-all, whatever its
+  language; the results are merged and ranked, and the call fails only if none answers.
 
 ## Ambiguous configs fail at startup, not silently
 

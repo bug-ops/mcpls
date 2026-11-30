@@ -22,6 +22,7 @@ The full documentation is the mcpls book: **<https://bug-ops.github.io/mcpls/>**
 
 | Topic | Chapter |
 |-------|---------|
+| Upgrade from 0.10 | [Upgrading to 0.11](https://bug-ops.github.io/mcpls/reference/upgrading.html) |
 | Install and first run | [Installation](https://bug-ops.github.io/mcpls/getting-started/installation.html) |
 | Connect Claude Code or another client | [Connect an AI Client](https://bug-ops.github.io/mcpls/getting-started/connect-client.html) |
 | Configure language servers | [Configuration](https://bug-ops.github.io/mcpls/guide/configuration.html) |
@@ -54,6 +55,8 @@ cargo install mcpls
 Prebuilt archives for Linux, macOS and Windows (x86_64 and aarch64) with SHA256 checksums and build-provenance attestations are on [GitHub Releases](https://github.com/bug-ops/mcpls/releases/latest).
 
 mcpls is also listed in the official [MCP Registry](https://registry.modelcontextprotocol.io/?q=mcpls) as `io.github.bug-ops/mcpls` (cargo package, stdio transport), so registry-aware clients can discover it there. The listing installs the same crate as `cargo install mcpls`.
+
+Starting with 0.11.0, releases also publish a multi-arch container image, `ghcr.io/bug-ops/mcpls` (linux/amd64 and linux/arm64). It contains no language servers; see [Docker](https://bug-ops.github.io/mcpls/getting-started/installation.html#docker).
 
 You also need at least one language server, for example `rustup component add rust-analyzer`. See [Installation](https://bug-ops.github.io/mcpls/getting-started/installation.html) for other methods and servers.
 
@@ -114,7 +117,7 @@ cargo build
 cargo nextest run --workspace --all-features
 ```
 
-Requires Rust 1.100 or later (edition 2024). The book lives in [`book/`](book/) and is built with [mdBook](https://rust-lang.github.io/mdBook/). See [CONTRIBUTING.md](CONTRIBUTING.md).
+Requires Rust 1.100 or later (edition 2024). Builds from a checkout fail on any compiler or lint warning ([`.cargo/config.toml`](.cargo/config.toml)); while work is in progress, pass `--config 'build.warnings="warn"'` to cargo. The book lives in [`book/`](book/) and is built with [mdBook](https://rust-lang.github.io/mdBook/). See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Community
 

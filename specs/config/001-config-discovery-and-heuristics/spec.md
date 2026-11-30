@@ -35,6 +35,13 @@ related:
 > history, most recently including the untrusted-project-config model (#345/#348) and the bounded
 > config-file read (#309).
 
+> [!note] Keys specified elsewhere
+> Per server: `start` and `idle_stop_seconds`
+> ([[lsp/017-on-demand-server-start-and-idle-stop/spec|lsp/017]]) and `client_file_watching`
+> ([[lsp/015-workspace-did-change-watched-files/spec|lsp/015]]). Under `[mcp]`: `tools`
+> ([[mcp/021-operator-tool-selection/spec|mcp/021]]) and `location_format`
+> ([[mcp/022-compact-location-paths/spec|mcp/022]]).
+
 > [!note] Marker detection at startup (#659)
 > Startup collects the project markers of every configured server with `MarkerScan::collect`
 > (`config/server.rs`): the workspace roots first, then at most one walk per root while a marker is

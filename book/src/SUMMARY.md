@@ -41,3 +41,4 @@
 - [Configuration Reference](reference/config.md)
 - [Example Configuration](reference/example-config.md)
 - [Benchmarks](reference/benchmarks.md)
+- [Upgrading to 0.11](reference/upgrading.md)

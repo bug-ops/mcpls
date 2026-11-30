@@ -28,6 +28,11 @@ related:
 > **Issue**: #572
 > **Observed at**: `ad90190`
 
+> [!note] Dormant servers (amended by #975)
+> A server with `start = "on_demand"` counts as settled without being spawned: startup does not wait
+> for it and it keeps its routes ([[lsp/017-on-demand-server-start-and-idle-stop/spec|lsp/017]]
+> FR-002).
+
 ## 1. Overview
 
 ### Problem Statement

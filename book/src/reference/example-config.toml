@@ -53,11 +53,13 @@ position_encodings = ["utf-8", "utf-16"]
 # extensions = ["rs"]
 # language_id = "custom-rust"
 
-# Default language extensions (automatically included if not specified):
+# Built-in language extensions. They apply only to a file with no [workspace]
+# table; here, each server's file_patterns supply the mappings. Add
+# [[workspace.language_extensions]] entries for anything else you need.
 # - Rust: rs
 # - Python: py, pyw, pyi
 # - JavaScript: js, mjs, cjs
-# - TypeScript: ts, mts, cts, tsx
+# - TypeScript: ts, mts, cts
 # - Go: go
 # - C: c, h
 # - C++: cpp, cc, cxx, hpp, hh, hxx
@@ -82,8 +84,8 @@ position_encodings = ["utf-8", "utf-16"]
 # - C#: cs
 # - F#: fs, fsi, fsx
 # - R: r, R
-# - JSX: jsx
-# - TSX: tsx (TypeScript React)
+# - JavaScript React: jsx
+# - TypeScript React: tsx
 
 # Rust - rust-analyzer
 [[lsp_servers]]

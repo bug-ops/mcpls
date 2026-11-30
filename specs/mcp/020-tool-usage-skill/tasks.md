@@ -16,7 +16,7 @@ related:
 # Implementation Tasks: Tool-usage guidance over the Skills extension
 
 > [!note] Verification
-> Verified locally on macOS. Windows runtime behavior and the MSRV 1.99 build were not run; CI covers them.
+> Verified locally on macOS; CI on main then passed the Windows tests and the MSRV build (1.99 at the time).
 
 ## Progress
 

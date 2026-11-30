@@ -78,6 +78,9 @@ related:
 >   restart (`resources/updated`).
 > - **Pinned documents:** the tracker has no pinning; "documents tracked as open" are re-sent on
 >   next access.
+> - **Dormant servers (amended by #975):** `all: true` leaves a dormant on-demand or idle-stopped
+>   server alone and reports it `not_running`; naming it starts it
+>   ([[lsp/017-on-demand-server-start-and-idle-stop/spec|lsp/017]] FR-012).
 
 ## 1. Overview
 

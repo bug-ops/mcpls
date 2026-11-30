@@ -24,7 +24,7 @@ Overrides the text mcpls reports about itself. Every field is optional; omitting
 | Key | Overrides | Default | Maximum |
 |-----|-----------|---------|---------|
 | `title` | `serverInfo.title` | `MCPLS - MCP to LSP Bridge` | 128 bytes |
-| `description` | `serverInfo.description` | The crate description | 1024 bytes |
+| `description` | `serverInfo.description` | `Universal MCP to LSP bridge exposing language server code intelligence as MCP tools` | 1024 bytes |
 | `instructions` | `ServerInfo.instructions` | Built-in capability text | 4096 bytes |
 | `tool_prefix` | Every tool name, as `{tool_prefix}_{tool}` | No prefix | 32 bytes |
 | [`tools`](#tools) | Which tools are listed, callable and reported | Every tool | |
@@ -121,6 +121,8 @@ language_id = "python"
 ```
 
 Supplying any mapping replaces the defaults, so include every language you use.
+
+The defaults apply when the file has no `[workspace]` table at all. A file with a `[workspace]` table but no `language_extensions` starts from an empty list. In every case, the [`file_patterns`](#file_patterns) of your servers add their own mappings, so a file served by a configured server is still recognized.
 
 #### Default language mappings
 

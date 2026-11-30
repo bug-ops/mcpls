@@ -7,12 +7,12 @@
     "url": "https://github.com/bug-ops/mcpls",
     "source": "github"
   },
-  "version": "0.10.0",
+  "version": "0.11.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "mcpls",
-      "version": "0.10.0",
+      "version": "0.11.0",
       "transport": {
         "type": "stdio"
       }
