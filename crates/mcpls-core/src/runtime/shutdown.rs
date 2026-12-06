@@ -170,7 +170,7 @@ mod tests {
     /// which requires a real language server binary.
     #[tokio::test]
     async fn test_shutdown_drains_registered_lsp_server() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.register_server(
             ServerId::from_static("fake-server"),
             crate::lsp::fake_lsp_server(),
@@ -207,7 +207,7 @@ mod tests {
     async fn test_shutdown_awaits_background_init_task() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let cancel = CancellationToken::new();
 
         let completed = Arc::new(AtomicBool::new(false));

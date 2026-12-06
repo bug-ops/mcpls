@@ -1782,10 +1782,12 @@ mod tests {
         let lang = LanguageMap::default().detect(&path);
         let id = ServerId::from(lang.clone());
 
-        let translator = Translator::new().with_router(ToolRouter::catch_all([(
-            id.clone(),
-            LanguageId::new(lang).unwrap(),
-        )]));
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                id.clone(),
+                LanguageId::new(lang).unwrap(),
+            )]))
+            .build();
         let mut expected = HashSet::new();
         expected.insert(id.clone());
         translator.set_expected_servers(expected);
@@ -1800,7 +1802,7 @@ mod tests {
     fn test_client_for_file_no_server_when_not_expected() {
         // When no route is configured for the language at all, the error
         // stays NoServerForLanguage.
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let path = PathBuf::from("/ws/Assets/Scripts/Player.cs");
         let lang = translator.language_map.detect(&path);
 
@@ -1855,12 +1857,13 @@ mod tests {
     #[test]
     fn test_client_for_file_reports_startup_failure_of_sole_server() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.record_startup_failures(&[not_found_failure(&id, "rust", "rust-analyzer")]);
         translator.rebind_router(&HashSet::new());
         translator.clear_expected_servers();
@@ -1883,12 +1886,13 @@ mod tests {
     #[test]
     fn test_client_for_file_ignores_startup_failure_of_other_language() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.record_startup_failures(&[not_found_failure(&id, "rust", "rust-analyzer")]);
         translator.rebind_router(&HashSet::new());
         translator.clear_expected_servers();
@@ -1912,9 +1916,10 @@ mod tests {
         let hover_id = ServerId::from_static("hover-only");
         let live_id = ServerId::from_static("catch-all");
 
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
-            .with_router(router);
+            .with_router(router)
+            .build();
         let (client, _server) = fake_lsp_client();
         translator.register_client(live_id.clone(), client);
         translator.record_startup_failures(&[not_found_failure(&hover_id, "rust", "sh")]);
@@ -1940,9 +1945,10 @@ mod tests {
         let hover_id = ServerId::from_static("hover-only");
         let failed_id = ServerId::from_static("catch-all");
 
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
-            .with_router(router);
+            .with_router(router)
+            .build();
         let (client, _server) = fake_lsp_client();
         translator.register_client(hover_id.clone(), client);
         translator.record_startup_failures(&[not_found_failure(&failed_id, "rust", "sh")]);
@@ -1963,12 +1969,13 @@ mod tests {
     #[test]
     fn test_client_for_file_reports_startup_failure_through_react_base_language() {
         let id = ServerId::from_static("typescript");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("typescript"),
-            )]));
+            )]))
+            .build();
         translator.record_startup_failures(&[not_found_failure(
             &id,
             "typescript",
@@ -1988,7 +1995,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_path_no_workspace_roots_rejects_any_path() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
@@ -2000,10 +2007,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_path_within_workspace() {
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
         let workspace_root = temp_dir.path().to_path_buf();
-        translator.set_workspace_roots(WorkspaceRoots::from_paths(&[workspace_root]).unwrap());
+        let translator = translator
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[workspace_root]).unwrap())
+            .build();
 
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
@@ -2014,14 +2023,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_path_outside_workspace() {
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir1 = TempDir::new().unwrap();
         let temp_dir2 = TempDir::new().unwrap();
 
         // Set workspace root to temp_dir1
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir1.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir1.path().to_path_buf()]).unwrap(),
+            )
+            .build();
 
         // Create file in temp_dir2 (outside workspace)
         let test_file = temp_dir2.path().join("test.rs");
@@ -2214,7 +2225,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_file_uri_invalid_scheme() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let uri: lsp_types::Uri = lsp_types::Uri::from("http://example.com/file.rs");
         let result = translator.parse_file_uri(&uri).await;
         let Err(error @ Error::NotFileUri(_)) = result else {
@@ -2228,11 +2239,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_parse_file_uri_valid_scheme() {
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -2249,11 +2262,13 @@ mod tests {
     /// though the file exists. `parse_file_uri` must percent-decode first.
     #[tokio::test]
     async fn test_parse_file_uri_percent_decodes_space_and_non_ascii() {
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("my file café.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -2272,7 +2287,7 @@ mod tests {
     /// process's cwd -- see `uri_to_path`'s authority check.
     #[tokio::test]
     async fn test_parse_file_uri_rejects_authority() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let uri: lsp_types::Uri = lsp_types::Uri::from("file://host/some/path.rs");
         let result = translator.parse_file_uri(&uri).await;
         assert_matches!(result, Err(Error::NotFileUri(_)));
@@ -2290,7 +2305,7 @@ mod tests {
             LanguageId::from_static("nushell"),
         );
 
-        let translator = Translator::new().with_extensions(extension_map);
+        let translator = Translator::builder().with_extensions(extension_map).build();
 
         let result = translator.client_for_file(&test_file, ToolKind::Hover);
 
@@ -2310,7 +2325,7 @@ mod tests {
             crate::config::PatternTarget::Name(crate::config::FileName::from_static("Makefile")),
             LanguageId::from_static("make"),
         );
-        let translator = Translator::new().with_extensions(language_map);
+        let translator = Translator::builder().with_extensions(language_map).build();
 
         let result = translator.client_for_file(Path::new("/ws/Makefile"), ToolKind::Hover);
         assert_matches!(
@@ -2337,9 +2352,10 @@ mod tests {
             LanguageId::from_static("rust"),
         );
 
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extension_map)
-            .with_file_patterns([FilePattern::from_static("**/*.rs")]);
+            .with_file_patterns([FilePattern::from_static("**/*.rs")])
+            .build();
 
         let result = translator.client_for_file(&test_file, ToolKind::Hover);
 
@@ -2370,12 +2386,13 @@ mod tests {
             LanguageId::from_static("typescriptreact"),
         );
 
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extension_map)
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("typescript"),
                 LanguageId::from_static("typescript"),
-            )]));
+            )]))
+            .build();
         translator.register_client(
             ServerId::from_static("typescript"),
             LspClient::new(crate::config::LspServerConfig::typescript()),
@@ -2418,7 +2435,7 @@ mod tests {
             client_file_watching: None,
         };
 
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extension_map)
             .with_router(ToolRouter::catch_all([
                 (
@@ -2429,7 +2446,8 @@ mod tests {
                     ServerId::from_static("typescriptreact"),
                     LanguageId::from_static("typescriptreact"),
                 ),
-            ]));
+            ]))
+            .build();
         translator.register_client(
             ServerId::from_static("typescript"),
             LspClient::new(crate::config::LspServerConfig::typescript()),
@@ -2451,12 +2469,13 @@ mod tests {
     #[test]
     fn test_diagnostics_route_for_path_live_when_registered() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.register_client(
             id.clone(),
             LspClient::new(crate::config::LspServerConfig::rust_analyzer()),
@@ -2476,12 +2495,13 @@ mod tests {
     #[test]
     fn test_diagnostics_route_for_path_initializing_while_expected() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.set_expected_servers(HashSet::from([id.clone()]));
 
         let route = translator.diagnostics_route_for_path(Path::new("/ws/main.rs"));
@@ -2500,12 +2520,13 @@ mod tests {
     #[test]
     fn test_diagnostics_route_for_path_failed_to_start() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.record_startup_failures(&[not_found_failure(&id, "rust", "rust-analyzer")]);
         translator.rebind_router(&HashSet::new());
         translator.clear_expected_servers();
@@ -2525,12 +2546,13 @@ mod tests {
     #[test]
     fn test_diagnostics_route_for_path_unrouted_reads_empty() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.record_startup_failures(&[not_found_failure(&id, "rust", "rust-analyzer")]);
         translator.rebind_router(&HashSet::new());
         translator.clear_expected_servers();
@@ -2546,12 +2568,13 @@ mod tests {
     #[test]
     fn test_diagnostics_route_for_path_dangling_is_unrouted() {
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id,
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
 
         let route = translator.diagnostics_route_for_path(Path::new("/ws/main.rs"));
 
@@ -2569,9 +2592,10 @@ mod tests {
         let router = ToolRouter::from_configs(configs.iter()).unwrap();
         let failed_id = ServerId::from_static("diag-only");
         let live_id = ServerId::from_static("catch-all");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
-            .with_router(router);
+            .with_router(router)
+            .build();
         let (client, _server) = fake_lsp_client();
         translator.register_client(live_id.clone(), client);
         translator.record_startup_failures(&[not_found_failure(&failed_id, "rust", "sh")]);
@@ -2589,12 +2613,13 @@ mod tests {
     #[test]
     fn test_diagnostics_route_for_path_reports_failure_through_react_base_language() {
         let id = ServerId::from_static("typescript");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("typescript"),
-            )]));
+            )]))
+            .build();
         translator.record_startup_failures(&[not_found_failure(
             &id,
             "typescript",
@@ -2621,9 +2646,10 @@ mod tests {
         )];
         let router = ToolRouter::from_configs(configs.iter()).unwrap();
         let failed = ServerId::from_static("hover-only");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
-            .with_router(router);
+            .with_router(router)
+            .build();
         translator.record_startup_failures(&[not_found_failure(&failed, "rust", "sh")]);
         translator.rebind_router(&HashSet::new());
         translator.clear_expected_servers();
@@ -2640,14 +2666,14 @@ mod tests {
         let file = dunce::canonicalize(dir.path()).unwrap().join("main.rs");
         fs::write(&file, "fn main() {}").unwrap();
         let id = ServerId::from_static("rust");
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         translator.record_startup_failures(&[not_found_failure(&id, "rust", "sh")]);
         translator.rebind_router(&HashSet::new());
         translator.clear_expected_servers();
@@ -2726,12 +2752,13 @@ mod tests {
             idle_stop_seconds: None,
             client_file_watching: None,
         };
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extension_map)
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("javascript"),
                 LanguageId::from_static("javascript"),
-            )]));
+            )]))
+            .build();
         translator.register_client(
             ServerId::from_static("javascript"),
             LspClient::new(javascript_config),
@@ -2810,21 +2837,20 @@ mod tests {
             LanguageId::from_static("lang_b"),
         );
 
-        let mut translator =
-            Translator::new()
-                .with_extensions(extensions)
-                .with_router(ToolRouter::catch_all([
-                    (
-                        ServerId::from_static("lang_a"),
-                        LanguageId::from_static("lang_a"),
-                    ),
-                    (
-                        ServerId::from_static("lang_b"),
-                        LanguageId::from_static("lang_b"),
-                    ),
-                ]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_extensions(extensions)
+            .with_router(ToolRouter::catch_all([
+                (
+                    ServerId::from_static("lang_a"),
+                    LanguageId::from_static("lang_a"),
+                ),
+                (
+                    ServerId::from_static("lang_b"),
+                    LanguageId::from_static("lang_b"),
+                ),
+            ]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client_a, mut server_a) = fake_lsp_client();
         let (client_b, mut server_b) = fake_lsp_client();
@@ -2835,8 +2861,6 @@ mod tests {
         let path_b = dir.path().join("file.bb");
         fs::write(&path_a, "content a").unwrap();
         fs::write(&path_b, "content b").unwrap();
-
-        let translator = Arc::new(translator);
 
         // `server_a` is never given a response, simulating a slow server. If
         // any translator-held lock still spanned the LSP round trip, this
@@ -2908,15 +2932,14 @@ mod tests {
             LanguageId::from_static("lang_a"),
         );
 
-        let mut translator =
-            Translator::new()
-                .with_extensions(extensions)
-                .with_router(ToolRouter::catch_all([(
-                    ServerId::from_static("lang_a"),
-                    LanguageId::from_static("lang_a"),
-                )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_extensions(extensions)
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("lang_a"),
+                LanguageId::from_static("lang_a"),
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client, mut server) = fake_lsp_client();
         translator.register_client(ServerId::from_static("lang_a"), client);
@@ -2926,7 +2949,6 @@ mod tests {
 
         let concurrent_calls = 4;
 
-        let translator = Arc::new(translator);
         let path_str = path.to_string_lossy().to_string();
 
         let handles: Vec<_> = (0..concurrent_calls)
@@ -2965,7 +2987,7 @@ mod tests {
 
     /// Translator routing `.aa` files to one fake server, tracking at most one
     /// document so a second open must evict or be refused.
-    fn single_document_translator(dir: &TempDir) -> (Translator, crate::test_lsp::FakeServer) {
+    fn single_document_translator(dir: &TempDir) -> (Arc<Translator>, crate::test_lsp::FakeServer) {
         single_server_translator(dir, DocumentLimit::new(1))
     }
 
@@ -2973,7 +2995,7 @@ mod tests {
     fn single_server_translator(
         dir: &TempDir,
         max_documents: DocumentLimit,
-    ) -> (Translator, crate::test_lsp::FakeServer) {
+    ) -> (Arc<Translator>, crate::test_lsp::FakeServer) {
         use crate::bridge::state::ResourceLimits;
 
         let mut extensions = HashMap::new();
@@ -2982,7 +3004,7 @@ mod tests {
             LanguageId::from_static("lang_a"),
         );
 
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extensions)
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("lang_a"),
@@ -2991,9 +3013,9 @@ mod tests {
             .with_resource_limits(ResourceLimits {
                 max_documents,
                 max_file_size: SizeLimit::UNLIMITED,
-            });
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+            })
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client, server) = fake_lsp_client();
         translator.register_client(ServerId::from_static("lang_a"), client);
@@ -3275,15 +3297,14 @@ mod tests {
             LanguageId::from_static("lang_b"),
         );
 
-        let mut translator =
-            Translator::new()
-                .with_extensions(extensions)
-                .with_router(ToolRouter::catch_all([(
-                    ServerId::from_static("lang_b"),
-                    LanguageId::from_static("lang_b"),
-                )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_extensions(extensions)
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("lang_b"),
+                LanguageId::from_static("lang_b"),
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client, _server) = fake_lsp_client();
         translator.register_client(ServerId::from_static("lang_b"), client.clone());
@@ -3328,7 +3349,7 @@ mod tests {
             LanguageId::from_static("lang_b"),
         );
 
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extensions)
             .with_router(ToolRouter::catch_all([
                 (
@@ -3343,9 +3364,9 @@ mod tests {
             .with_resource_limits(ResourceLimits {
                 max_documents: DocumentLimit::new(1),
                 max_file_size: SizeLimit::UNLIMITED,
-            });
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+            })
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client_a, mut server_a) = fake_lsp_client();
         translator.register_client(ServerId::from_static("lang_a"), client_a);
@@ -3439,11 +3460,11 @@ mod tests {
         let configs = vec![pyright, pylsp];
         let router = ToolRouter::from_configs(&configs).unwrap();
 
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(extensions)
-            .with_router(router);
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+            .with_router(router)
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client_pyright, mut server_pyright) = fake_lsp_client();
         let (client_pylsp, mut server_pylsp) = fake_lsp_client();
@@ -3453,8 +3474,6 @@ mod tests {
         let path = dir.path().join("main.py");
         fs::write(&path, "x = 1").unwrap();
         let file = client_path(&path);
-
-        let translator = Arc::new(translator);
 
         // rename is claimed by neither server -> NoServerForTool, checked
         // first so it can't be masked by either server's wire state.
@@ -3523,7 +3542,7 @@ mod tests {
     /// must not block the request.
     #[test]
     fn test_require_capability_ok_when_server_not_registered() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let result =
             translator.require_capability(&ServerId::from_static("rust"), Capability::Rename);
         assert!(result.is_ok());
@@ -3531,7 +3550,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_require_capability_ok_when_capability_present() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let server_id = ServerId::from_static("rust");
         let caps = lsp_types::ServerCapabilities {
             rename_provider: Some(lsp_types::RenameProvider::Bool(true)),
@@ -3545,7 +3564,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_require_capability_err_when_capability_absent() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let server_id = ServerId::from_static("rust");
         let caps = lsp_types::ServerCapabilities::default();
         translator.register_server(server_id.clone(), LspServer::new_for_test(caps));
@@ -4103,7 +4122,7 @@ mod tests {
     /// provider field with an explicit `false` rather than omitting it.
     #[tokio::test]
     async fn test_require_capability_err_when_capability_explicitly_false() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let server_id = ServerId::from_static("rust");
         let caps = lsp_types::ServerCapabilities {
             rename_provider: Some(lsp_types::RenameProvider::Bool(false)),
@@ -4140,7 +4159,6 @@ mod tests {
         fs::write(&path, "fn main() {}").unwrap();
         let path_str = path.to_string_lossy().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -4358,7 +4376,8 @@ mod tests {
         let kept = open_document(&translator, &dir, "kept.aa").await;
         let gone = open_document(&translator, &dir, "gone.aa").await;
         let (cache, uri) = diagnostics_cache_for(gone.as_path());
-        let translator = translator.with_notification_cache(Arc::clone(&cache));
+        let translator =
+            translator.reconfigured(|builder| builder.with_notification_cache(Arc::clone(&cache)));
         fs::remove_file(gone.as_path()).unwrap();
 
         let dropped = translator.prune_vanished_documents().await;

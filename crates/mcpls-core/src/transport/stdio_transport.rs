@@ -1,11 +1,12 @@
 //! A stdio [`Transport`] with an mcpls-owned message-size limit.
 //!
-//! `rmcp`'s own stdio framing silently drops a line over its internal cap
-//! before parsing it, and drops one its codec cannot parse, so the client never
-//! learns that its request was lost. [`StdioTransport`] bounds the line itself
-//! and, for a rejected request, recovers the request `id` with a streaming
-//! [`EnvelopeScan`] and answers with a JSON-RPC error. Lines within the limit
-//! are decoded by `rmcp`'s own codec, so every other framing rule stays `rmcp`'s.
+//! `rmcp`'s own stdio framing answers a line over its internal cap only when it
+//! can recover the request from the first 8 KiB, so a request with a late `id`
+//! goes unanswered; it also drops a line its codec cannot parse.
+//! [`StdioTransport`] bounds the line itself and, for a rejected request,
+//! recovers the request `id` with a streaming [`EnvelopeScan`] over the whole
+//! line and answers with a JSON-RPC error. Lines within the limit are decoded by
+//! `rmcp`'s own codec, so every other framing rule stays `rmcp`'s.
 
 use std::num::NonZeroUsize;
 use std::time::Instant;
@@ -739,7 +740,7 @@ mod tests {
         use crate::mcp::{McplsServer, SubscriptionRegistry};
 
         let server = McplsServer::new(
-            Arc::new(Translator::new()),
+            Translator::builder().build(),
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::default(),
             SubscriptionRegistry::new(),

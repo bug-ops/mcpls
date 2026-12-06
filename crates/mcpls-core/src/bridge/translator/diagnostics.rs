@@ -501,7 +501,7 @@ impl Translator {
             PullAttempt::Failed(e) => (None, Some(e)),
         };
 
-        let wiring = self.wiring.get().map(Arc::clone);
+        let wiring = self.wiring.clone();
         let snapshot_before = match &wiring {
             Some(wiring) if wiring.has_subscriptions().await => SnapshotBefore::Take,
             _ => SnapshotBefore::Skip,
@@ -1594,14 +1594,14 @@ mod tests {
     #[tokio::test]
     async fn test_handle_diagnostics_redacts_pull_items_before_merging_with_the_cache() {
         let dir = TempDir::new().unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("rust"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let redactions = crate::redaction::Redactions::new([(
             "API_TOKEN".to_owned(),
             "SuperSecretValue123".to_owned(),
@@ -1628,7 +1628,6 @@ mod tests {
             )],
         );
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1694,15 +1693,14 @@ mod tests {
             LanguageId::from_static("rust"),
         );
 
-        let mut translator =
-            Translator::new()
-                .with_extensions(extensions)
-                .with_router(ToolRouter::catch_all([(
-                    ServerId::from_static("rust"),
-                    LanguageId::from_static("rust"),
-                )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_extensions(extensions)
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("rust"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client, mut server) = fake_lsp_client();
         translator.register_client(ServerId::from_static("rust"), client);
@@ -1733,7 +1731,6 @@ mod tests {
             );
         }
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1790,15 +1787,14 @@ mod tests {
             LanguageId::from_static("rust"),
         );
 
-        let mut translator =
-            Translator::new()
-                .with_extensions(extensions)
-                .with_router(ToolRouter::catch_all([(
-                    ServerId::from_static("rust"),
-                    LanguageId::from_static("rust"),
-                )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_extensions(extensions)
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("rust"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client, mut server) = fake_lsp_client();
         translator.register_client(ServerId::from_static("rust"), client);
@@ -1809,7 +1805,6 @@ mod tests {
 
         let notification_cache = Mutex::new(NotificationCache::new());
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1862,15 +1857,14 @@ mod tests {
             LanguageId::from_static("rust"),
         );
 
-        let mut translator =
-            Translator::new()
-                .with_extensions(extensions)
-                .with_router(ToolRouter::catch_all([(
-                    ServerId::from_static("rust"),
-                    LanguageId::from_static("rust"),
-                )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_extensions(extensions)
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("rust"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
 
         let (client, mut server) = fake_lsp_client();
         translator.register_client(ServerId::from_static("rust"), client);
@@ -1881,7 +1875,6 @@ mod tests {
 
         let notification_cache = Mutex::new(NotificationCache::new());
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {

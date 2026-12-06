@@ -6,6 +6,11 @@
 mod client_path;
 mod encoding;
 mod indexing;
+#[cfg(test)]
+mod indexing_lost_end_tests;
+mod load_book;
+#[cfg(test)]
+mod load_book_acceptance_tests;
 mod notifications;
 mod published_uri;
 pub mod resources;
@@ -26,6 +31,7 @@ pub(crate) use indexing::{
     DEFAULT_INDEXING_READY_TIMEOUT_SECS, INDEXING_STALENESS_BOUND, IndexingReset, PROGRESS_SETTLE,
 };
 pub use indexing::{IndexingPolicy, IndexingState};
+pub(crate) use load_book::{Eviction, LoadBook, Observed, TokenAge, is_live};
 pub(crate) use notifications::{
     BoundedDiagnostics, DiagnosticsKey, MAX_DIAGNOSTIC_ENTRIES, PushWrite, diagnostics_cache_key,
     on_lifecycle, on_lifecycle_locked,
@@ -37,6 +43,7 @@ pub use notifications::{
 #[cfg(test)]
 pub(crate) use published_uri::resolve_one;
 pub(crate) use published_uri::{Publication, PublicationKind, PublishedPathResolver};
+pub(crate) use signals::disclosing;
 pub use signals::{Indexed, IndexingSignal, RouteSignals};
 pub use state::{
     Access, DocumentOpenState, DocumentTracker, DocumentVersion, OpenRequest, ResourceLimits,
@@ -54,9 +61,9 @@ pub use translator::{
     DocumentHighlightsResult, DocumentSymbolsResult, DroppedEdits, EnclosingSymbol,
     EnclosingSymbolOutcome, EnrichmentSummary, FileOperation, FoldingKind, FoldingKindFilter,
     FoldingRangesResult, FoldingRegion, FormatDocumentResult, HierarchyItem, HoverResult,
-    IndentationRequest, IndexCoverage, InvalidHierarchyItem, InvalidKindFilter, InvalidPosition,
-    InvalidRange, InvalidTabSize, InvalidTextField, ItemIndex, KindFilter, KindFilterField,
-    KindFilterInput, Location, LocationContext, LocationUri, LocationsResult,
+    IndentStyle, IndentationRequest, IndexCoverage, InvalidHierarchyItem, InvalidKindFilter,
+    InvalidPosition, InvalidRange, InvalidTabSize, InvalidTextField, ItemIndex, KindFilter,
+    KindFilterField, KindFilterInput, Location, LocationContext, LocationUri, LocationsResult,
     MAX_COLLAPSED_TEXT_BYTES, MAX_NEW_NAME_LENGTH, MAX_POSITION_VALUE, MAX_RANGE_LINES,
     MAX_RESTART_SERVER_IDS, MAX_SELECTION_CHAIN, MAX_SERVER_ID_BYTES, MAX_SYMBOL_NAME_BYTES,
     MAX_TAB_SIZE, MAX_TRIGGER_CHARACTER_BYTES, MAX_WORKSPACE_QUERY_BYTES, MemberStatus,
@@ -67,10 +74,11 @@ pub use translator::{
     RestartServerResult, RestartTarget, ResultContext, RouteSupport, SelectionRangesResult,
     ServerIds, ServerIdsError, ServerRestartEntry, SourceOutcome, SourceSkipReason, Symbol,
     SymbolFidelity, SymbolKindFilter, SymbolName, SymbolQuery, SymbolTarget, TabSize, TextEdit,
-    TextField, Translator, TypeHierarchyResult, UnavailableReason, WorkspaceChange, WorkspaceQuery,
+    TextField, Translator, TranslatorBuilder, TypeHierarchyResult, UnavailableReason,
+    WorkspaceChange, WorkspaceQuery,
 };
 pub(crate) use translator::{
-    CallHierarchyPrepareResult, ChangeFlush, CodeActionsResult, DiagnosticsRole,
+    CallHierarchyPrepareResult, ChangeFlush, CodeActionsResult, DiagnosticsRole, FileWatchWiring,
     IncomingCallsResult, InlayHintsResult, Interest, MAX_COMPANION_FILES, MAX_SWEPT_FILES_PER_TICK,
     NotificationReceivers, NotificationWiring, OutgoingCallsResult, SWEEP_INTERVAL,
     ServerLogsResult, ServerMessagesResult, SignatureHelpResult, SweepContext, SweepMemo,

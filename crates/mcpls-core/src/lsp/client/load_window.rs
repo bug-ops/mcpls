@@ -10,19 +10,15 @@
 //! reads the enumeration markers a server writes to `window/logMessage`, which
 //! only end the cold window of the connection.
 
-use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
-use lsp_types::{ProgressParams, ProgressToken};
+use lsp_types::ProgressParams;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::bridge::INDEXING_STALENESS_BOUND;
-use crate::lsp::types::{
-    EnumerationMarker, LspNotification, PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind,
-    ServerStatusReading,
-};
+use crate::bridge::{Eviction, INDEXING_STALENESS_BOUND, LoadBook, Observed, TokenAge, is_live};
+use crate::lsp::types::{EnumerationMarker, LspNotification, ProgressKind, ServerStatusReading};
 use crate::util::lock_std;
 
 /// A point in the order of loads begun.
@@ -72,14 +68,21 @@ pub struct LoadWindow {
     initialized: OnceLock<Instant>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
     loads_begun: u64,
-    open: HashMap<ProgressToken, TokenTimes>,
-    status: Option<Status>,
-    /// When the last status or `$/progress` frame was read.
-    last_activity: Option<Instant>,
+    book: LoadBook,
     enumeration: Option<Enumeration>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            loads_begun: 0,
+            book: LoadBook::new(Eviction::AtCap),
+            enumeration: None,
+        }
+    }
 }
 
 /// The enumerations announced on this connection, once one was.
@@ -92,48 +95,19 @@ struct Enumeration {
     confirmed: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TokenTimes {
-    began: Instant,
-    /// The last `begin` or `report`.
-    refreshed: Instant,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Status {
-    reading: ServerStatusReading,
-    read: Instant,
-}
-
-/// Whether work last seen at `at` still counts as open.
-fn is_live(at: Instant) -> bool {
-    at.elapsed() < INDEXING_STALENESS_BOUND
+impl From<LoadBasis> for TokenAge {
+    fn from(basis: LoadBasis) -> Self {
+        match basis {
+            LoadBasis::Begun => Self::Began,
+            LoadBasis::Active => Self::Refreshed,
+        }
+    }
 }
 
 impl State {
     /// When the open work on `basis` stops counting; `None` when none is open.
     fn stale_at(&self, basis: LoadBasis) -> Option<Instant> {
-        let latest = match self.status {
-            Some(Status {
-                reading: ServerStatusReading::Ready,
-                ..
-            }) => None,
-            Some(Status { read, .. }) => Some(match basis {
-                LoadBasis::Begun => read,
-                LoadBasis::Active => self.last_activity.unwrap_or(read),
-            })
-            .filter(|at| is_live(*at)),
-            None => self
-                .open
-                .values()
-                .map(|times| match basis {
-                    LoadBasis::Begun => times.began,
-                    LoadBasis::Active => times.refreshed,
-                })
-                .filter(|at| is_live(*at))
-                .max(),
-        };
-        latest.and_then(|at| at.checked_add(INDEXING_STALENESS_BOUND))
+        self.book.stale_at(basis.into())
     }
 
     /// Records one `$/progress` frame; returns whether open work may have ended.
@@ -141,37 +115,17 @@ impl State {
         let Some(kind) = ProgressKind::from_value(&params.value) else {
             return false;
         };
-        if let ProgressToken::String(token) = &params.token
-            && token.len() > PROGRESS_TOKEN_MAX_LEN
+        let had_status = self.book.has_status();
+        match self
+            .book
+            .observe_progress(&params.token, kind, Instant::now())
         {
-            return false;
-        }
-        let now = Instant::now();
-        self.last_activity = Some(now);
-        match kind {
-            ProgressKind::Begin => {
-                if self.status.is_none() {
-                    self.loads_begun = self.loads_begun.saturating_add(1);
-                }
-                if self.open.len() >= PROGRESS_OPEN_CAP {
-                    self.open.retain(|_, times| is_live(times.refreshed));
-                }
-                if self.open.len() < PROGRESS_OPEN_CAP || self.open.contains_key(&params.token) {
-                    let times = TokenTimes {
-                        began: now,
-                        refreshed: now,
-                    };
-                    self.open.insert(params.token.clone(), times);
-                }
+            Observed::Begun { .. } if !had_status => {
+                self.loads_begun = self.loads_begun.saturating_add(1);
                 false
             }
-            ProgressKind::Report => {
-                if let Some(times) = self.open.get_mut(&params.token) {
-                    times.refreshed = now;
-                }
-                false
-            }
-            ProgressKind::End => self.open.remove(&params.token).is_some(),
+            Observed::Ended { was_open } => was_open,
+            Observed::Rejected | Observed::Begun { .. } | Observed::Reported => false,
         }
     }
 
@@ -237,28 +191,21 @@ impl State {
     }
 
     fn reported_ready(&self) -> bool {
-        self.status
-            .is_some_and(|status| status.reading == ServerStatusReading::Ready)
+        self.book.reported_ready()
     }
 
     /// Records a status reading; returns whether open work may have ended.
     fn observe_status(&mut self, reading: ServerStatusReading) -> bool {
-        let now = Instant::now();
-        self.last_activity = Some(now);
-        let was_loading = self
-            .status
-            .is_some_and(|status| status.reading == ServerStatusReading::Loading);
-        if reading == ServerStatusReading::Loading && !was_loading {
+        if self.book.observe_status(reading, Instant::now()) {
             self.loads_begun = self.loads_begun.saturating_add(1);
         }
-        self.status = Some(Status { reading, read: now });
         reading == ServerStatusReading::Ready
     }
 }
 
 impl LoadWindow {
     /// Records one notification the reader decoded. A `$/progress` frame with
-    /// an oversized token has no effect; a `begin` past [`PROGRESS_OPEN_CAP`]
+    /// an oversized token has no effect; a `begin` past `PROGRESS_OPEN_CAP`
     /// is counted but not stored. A log line counts only as an
     /// [`EnumerationMarker`].
     pub fn observe(&self, notification: &LspNotification) {
@@ -376,7 +323,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use lsp_types::ProgressToken;
+
     use super::*;
+    use crate::lsp::types::{PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN};
 
     const BASES: [LoadBasis; 2] = [LoadBasis::Begun, LoadBasis::Active];
 
@@ -453,7 +403,10 @@ mod tests {
         window.observe(&begin(cap));
 
         assert!(window.began_since(mark));
-        assert_eq!(lock_std(&window.state).open.len(), PROGRESS_OPEN_CAP);
+        assert_eq!(
+            lock_std(&window.state).book.open_tokens().len(),
+            PROGRESS_OPEN_CAP
+        );
     }
 
     #[tokio::test(start_paused = true)]

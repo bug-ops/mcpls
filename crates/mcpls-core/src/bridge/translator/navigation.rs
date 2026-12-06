@@ -32,6 +32,7 @@ use crate::bridge::{ClientPath, Indexed, IndexingState, uri_to_path};
 use crate::config::ServerId;
 use crate::error::{Error, Result};
 use crate::lsp::ReferencesQuirk;
+use crate::util::deadline_after;
 
 /// Default maximum time [`Translator::wait_for_indexing_ready`] waits for a
 /// routed LSP server to report it has finished its initial workspace load,
@@ -39,8 +40,8 @@ use crate::lsp::ReferencesQuirk;
 /// Matches the timeout already used throughout the rust-analyzer integration
 /// test suite's own (test-only) indexing-readiness helper.
 ///
-/// This is only the built-in default (used by [`Translator::new`]) --
-/// overridable per `Translator` via [`Translator::with_indexing_ready_timeout`],
+/// This is only the built-in default (used by [`Translator::builder`]) --
+/// overridable per `Translator` via [`TranslatorBuilder::with_indexing_ready_timeout`](super::TranslatorBuilder::with_indexing_ready_timeout),
 /// wired from `workspace.indexing_ready_timeout_seconds` in `mcpls.toml`
 /// (#424). The compile-time invariants below are checked against this
 /// default; the same invariants are re-checked against a configured override
@@ -528,7 +529,7 @@ impl Translator {
     /// Returns [`Error::WorkspaceIndexing`] if the server is still
     /// [`IndexingState::Loading`] after the translator's configured
     /// indexing-ready timeout (default [`INDEXING_READY_TIMEOUT`],
-    /// overridable via [`Self::with_indexing_ready_timeout`]) elapses.
+    /// overridable via [`TranslatorBuilder::with_indexing_ready_timeout`](super::TranslatorBuilder::with_indexing_ready_timeout)) elapses.
     pub(super) async fn wait_for_indexing_ready(&self, server_id: &ServerId) -> Result<()> {
         self.wait_for_indexing_ready_with(
             server_id,
@@ -862,12 +863,10 @@ impl Translator {
             Either::Left((references, definition)) => {
                 let references = references?;
                 let now = Instant::now();
-                let deadline = started
-                    .checked_add(self.indexing_ready_timeout)
-                    .unwrap_or(started);
-                let grace_ends = now
-                    .checked_add(DEFINITION_GRACE.max(now.duration_since(began)))
-                    .map_or(deadline, |ends| ends.min(deadline));
+                let deadline = deadline_after(started, self.indexing_ready_timeout);
+                let grace_ends =
+                    deadline_after(now, DEFINITION_GRACE.max(now.duration_since(began)))
+                        .min(deadline);
                 Ok((
                     references,
                     tokio::time::timeout_at(grace_ends, definition).await.ok(),
@@ -999,7 +998,7 @@ mod tests {
     #[tokio::test]
     async fn test_wait_for_indexing_ready_without_cache_is_noop() {
         // No wired cache (most fixtures) must never block -- see `Translator::notification_cache`'s field doc.
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let server_id = ServerId::from_static("rust");
 
         translator
@@ -1010,8 +1009,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_wait_for_indexing_ready_unknown_state_is_noop() {
-        let translator = Translator::new()
-            .with_notification_cache(Arc::new(Mutex::new(NotificationCache::new())));
+        let translator = Translator::builder()
+            .with_notification_cache(Arc::new(Mutex::new(NotificationCache::new())))
+            .build();
         let server_id = ServerId::from_static("rust");
 
         translator
@@ -1029,7 +1029,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Translator::new().with_notification_cache(cache);
+        let translator = Translator::builder().with_notification_cache(cache).build();
 
         translator
             .wait_for_indexing_ready(&server_id)
@@ -1051,9 +1051,10 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_notification_cache(cache)
-            .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(5).unwrap());
+            .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(5).unwrap())
+            .build();
 
         let start = Instant::now();
         let err = translator
@@ -1074,7 +1075,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Translator::new().with_notification_cache(cache);
+        let translator = Translator::builder().with_notification_cache(cache).build();
 
         let err = translator
             .wait_for_indexing_ready_with(
@@ -1100,7 +1101,9 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Translator::new().with_notification_cache(Arc::clone(&cache));
+        let translator = Translator::builder()
+            .with_notification_cache(Arc::clone(&cache))
+            .build();
 
         let waiter = {
             let server_id = server_id.clone();
@@ -1150,7 +1153,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1184,7 +1187,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1233,7 +1236,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1295,7 +1298,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1333,7 +1336,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1384,7 +1387,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1423,7 +1426,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1496,7 +1499,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1533,7 +1536,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1570,7 +1573,9 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Translator::new().with_notification_cache(Arc::clone(&cache));
+        let translator = Translator::builder()
+            .with_notification_cache(Arc::clone(&cache))
+            .build();
 
         translator
             .wait_for_indexing_ready_with(
@@ -1604,7 +1609,9 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Arc::new(Translator::new().with_notification_cache(Arc::clone(&cache)));
+        let translator = Translator::builder()
+            .with_notification_cache(Arc::clone(&cache))
+            .build();
 
         let short = {
             let translator = Arc::clone(&translator);
@@ -1702,7 +1709,6 @@ mod tests {
         fs::write(&target_path, "fn target() {}").unwrap();
         let target_uri = Url::from_file_path(&target_path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -1767,7 +1773,6 @@ mod tests {
         fs::write(&path, "fn main() {}").unwrap();
         let outside_uri = "file:///outside/workspace/stdlib.rs";
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -2292,7 +2297,6 @@ mod tests {
         let inside_uri = Url::from_file_path(&inside_path).unwrap().to_string();
         let outside_uri = "file:///outside/workspace/stdlib.rs";
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -2388,7 +2392,6 @@ mod tests {
         fs::write(&path, "fn main() {}").unwrap();
         let uri = Url::from_file_path(&path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -2459,7 +2462,6 @@ mod tests {
         fs::write(&second_impl_path, "struct B;").unwrap();
         let second_impl_uri = Url::from_file_path(&second_impl_path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -2537,7 +2539,6 @@ mod tests {
         fs::write(&decl_path, "fn decl();").unwrap();
         let decl_uri = Url::from_file_path(&decl_path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = client_path(&path);
@@ -2594,7 +2595,6 @@ mod tests {
         fs::write(&target_path, "struct TargetType;").unwrap();
         let target_uri = Url::from_file_path(&target_path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = client_path(&path);
@@ -2660,7 +2660,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = client_path(&path);
@@ -2706,7 +2705,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -2743,7 +2742,6 @@ mod tests {
         fs::write(&target_path, "struct TargetType;").unwrap();
         let target_uri = Url::from_file_path(&target_path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();

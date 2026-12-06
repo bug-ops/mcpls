@@ -26,7 +26,7 @@ pub fn test_server_with_roots(
     use crate::config::McpConfig;
     use crate::mcp::{McplsServer, SubscriptionRegistry};
 
-    let translator = Arc::new(Translator::new());
+    let translator = Translator::builder().build();
     let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
     let subs = SubscriptionRegistry::new();
     McplsServer::new(

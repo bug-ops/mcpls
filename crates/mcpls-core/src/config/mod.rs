@@ -245,11 +245,13 @@ impl LocationFormat {
 /// # Examples
 ///
 /// ```
+/// use std::assert_matches;
+///
 /// use mcpls_core::config::{ServerConfig, ToolSelection};
 ///
 /// let config: ServerConfig =
 ///     toml::from_str("[mcp]\ntools = { enabled = [\"get_hover\"] }").unwrap();
-/// assert!(matches!(config.mcp.tools, Some(ToolSelection::Enabled(_))));
+/// assert_matches!(config.mcp.tools, Some(ToolSelection::Enabled(_)));
 /// assert!(toml::from_str::<ServerConfig>("[mcp]\ntools = { enabled = [] }").is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,7 +540,7 @@ pub struct WorkspaceConfig {
     /// incoming/outgoing calls) waits for its routed LSP server to report
     /// workspace-indexing readiness before failing with
     /// [`crate::error::Error::WorkspaceIndexing`] (see
-    /// [`crate::bridge::Translator::with_indexing_ready_timeout`]). Only
+    /// [`crate::bridge::TranslatorBuilder::with_indexing_ready_timeout`]). Only
     /// takes effect once a readiness signal has actually shown indexing is
     /// in progress -- a server that never reports one is never delayed.
     /// Must be strictly between `PROGRESS_SETTLE` (3s) and
@@ -589,7 +591,7 @@ impl WorkspaceConfig {
     }
 
     /// Maps the configured `max_documents`/`max_file_size` onto the bridge
-    /// layer's [`ResourceLimits`], for [`Translator::with_resource_limits`](crate::bridge::Translator::with_resource_limits).
+    /// layer's [`ResourceLimits`], for [`TranslatorBuilder::with_resource_limits`](crate::bridge::TranslatorBuilder::with_resource_limits).
     #[must_use]
     pub const fn resource_limits(&self) -> ResourceLimits {
         ResourceLimits {

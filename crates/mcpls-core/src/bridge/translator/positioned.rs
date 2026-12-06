@@ -23,10 +23,11 @@ use super::dto::{CheckedHierarchyItem, Position, PositionRange};
 use super::encoding_ctx::EncodingCtx;
 use super::hierarchy::{LspHierarchyItem, hierarchy_item_to_lsp};
 use super::routing::{Capability, DisclosedCapability, IndexingGate, PreparedDocument};
-use crate::bridge::{ClientPath, Indexed, IndexingSignal};
+use crate::bridge::{ClientPath, Indexed, IndexingSignal, disclosing};
 use crate::config::ServerId;
 use crate::error::{Error, ErrorChain, Result};
 use crate::lsp::{ColdAnchor, LoadBasis, LoadWindow, LspClient, ProgressMark, UnclassifiedError};
+use crate::util::deadline_after;
 
 /// The timeout applied to a request carrying these params.
 ///
@@ -731,10 +732,13 @@ impl<'a> DisclosedDocument<'a> {
         R::Params: RequestTimeout,
     {
         let client = self.doc.client();
-        let before = self.translator.sample_indexing(self.server_id()).await;
-        let result = budgeted::<R>(client, params).await?;
-        let after = self.translator.sample_indexing(self.server_id()).await;
-        Ok(Indexed::new(result, before.union(after)))
+        let (result, indexing) = disclosing::<IndexingSignal, _>(
+            self.translator.notification_cache.as_deref(),
+            Some(self.server_id()),
+            budgeted::<R>(client, params),
+        )
+        .await;
+        Ok(Indexed::new(result?, indexing))
     }
 }
 
@@ -747,15 +751,6 @@ impl std::fmt::Debug for DisclosedDocument<'_> {
 }
 
 impl Translator {
-    /// Never waits: ungated tools disclose the indexing state rather than gate
-    /// on it. Samples nothing for a translator without a notification cache.
-    pub(super) async fn sample_indexing(&self, server_id: &ServerId) -> IndexingSignal {
-        match &self.notification_cache {
-            Some(cache) => IndexingSignal::sample(&*cache.lock().await, Some(server_id)),
-            None => IndexingSignal::default(),
-        }
-    }
-
     async fn positioned_params<P: FromPosition>(
         &self,
         server_id: &ServerId,
@@ -884,15 +879,13 @@ impl Translator {
             server_id: doc.server_id().clone(),
             elapsed_secs: started.elapsed().as_secs(),
         };
-        let deadline = started
-            .checked_add(self.indexing_ready_timeout)
-            .unwrap_or(started);
+        let deadline = deadline_after(started, self.indexing_ready_timeout);
 
         let warm = self.wait_out_cold_window(window, started, deadline).await;
         if !warm && R::UNSETTLED == Unsettled::Fail {
             return Err(still_indexing());
         }
-        let (result, complete) = ask_until_idle::<R>(
+        let (result, idle) = ask_until_idle::<R>(
             client,
             doc.progress_mark(),
             params,
@@ -900,7 +893,7 @@ impl Translator {
             still_indexing,
         )
         .await?;
-        let settlement = if warm && complete && !window.is_open(LoadBasis::Active) {
+        let settlement = if warm && idle == Idle::Reached && !window.is_open(LoadBasis::Active) {
             Settlement::Settled
         } else {
             Settlement::Unsettled
@@ -1085,10 +1078,29 @@ fn tokened<R: SettledRequest>(mut params: R::Params) -> R::Params {
     params
 }
 
+/// Whether the server was out of load when it gave an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Idle {
+    /// No part of the answer was cut short by a load.
+    Reached,
+    /// The load was still running, or began, when the answer was given.
+    TimedOut,
+}
+
+impl Idle {
+    const fn reached_if(reached: bool) -> Self {
+        if reached {
+            Self::Reached
+        } else {
+            Self::TimedOut
+        }
+    }
+}
+
 /// Sends `params`, and sends them once more if the server was loading while it
 /// answered -- work already open, or begun since the document was synced: it
 /// may have answered from a partial index. Returns the best answer and whether
-/// no part of it was cut short by a load.
+/// the server was idle when it gave it.
 ///
 /// A second answer that is empty never replaces a non-empty first one: a
 /// server that is still loading, or retrying after "content modified",
@@ -1105,7 +1117,7 @@ async fn ask_until_idle<R>(
     params: R::Params,
     deadline: Instant,
     still_indexing: impl Fn() -> Error,
-) -> Result<(R::Result, bool)>
+) -> Result<(R::Result, Idle)>
 where
     R: SettledRequest,
     R::Params: RequestTimeout + Clone,
@@ -1133,10 +1145,10 @@ where
         }
     };
     if !loading && !window.began_since(mark) && !window.is_open(basis) {
-        return Ok((first, true));
+        return Ok((first, Idle::Reached));
     }
     if !window.wait_idle(deadline, basis).await {
-        return Ok((first, false));
+        return Ok((first, Idle::TimedOut));
     }
 
     // Work that begins and ends within the resend is the server's own
@@ -1146,12 +1158,17 @@ where
         budgeted::<R>(client, tokened::<R>(params)).await,
         R::UNSETTLED,
     ) {
-        (Ok(second), _) if R::is_empty(&second) && !R::is_empty(&first) => Ok((first, false)),
-        (Ok(second), unsettled) => Ok((second, !(unsettled == Unsettled::Fail && loading))),
+        (Ok(second), _) if R::is_empty(&second) && !R::is_empty(&first) => {
+            Ok((first, Idle::TimedOut))
+        }
+        (Ok(second), unsettled) => Ok((
+            second,
+            Idle::reached_if(!(unsettled == Unsettled::Fail && loading)),
+        )),
         // ASSUMPTION: a failed resend must not add an error these tools did not have.
         (Err(error), Unsettled::Answer) => {
             debug!(%error, "resend failed, returning the first answer");
-            Ok((first, false))
+            Ok((first, Idle::TimedOut))
         }
         (Err(error), Unsettled::Fail) => Err(error),
     }
@@ -1170,7 +1187,7 @@ async fn resend_after_load<R>(
     params: R::Params,
     deadline: Instant,
     still_indexing: impl Fn() -> Error,
-) -> Result<(R::Result, bool)>
+) -> Result<(R::Result, Idle)>
 where
     R: SettledRequest,
     R::Params: RequestTimeout,
@@ -1181,7 +1198,7 @@ where
         return Err(still_indexing());
     }
     match budgeted_classified::<R>(client, tokened::<R>(params)).await {
-        Ok(answer) => Ok((answer, true)),
+        Ok(answer) => Ok((answer, Idle::Reached)),
         Err(error)
             if error.server_error().is_some()
                 && (window.is_open(LoadBasis::Active) || Instant::now() >= deadline) =>
@@ -1590,7 +1607,7 @@ mod settled_tests {
     }
 
     struct Fixture {
-        translator: Translator,
+        translator: Arc<Translator>,
         requests: Arc<AtomicUsize>,
         path: String,
         _dir: TempDir,
@@ -1610,8 +1627,9 @@ mod settled_tests {
         let path = dir.path().join("a.rs");
         fs::write(&path, "fn a() {}").unwrap();
         Fixture {
-            translator: translator
-                .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(4).unwrap()),
+            translator: translator.reconfigured(|builder| {
+                builder.with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(4).unwrap())
+            }),
             requests: serve(server, on_open, steps),
             path: path.to_string_lossy().into_owned(),
             _dir: dir,
@@ -1799,7 +1817,7 @@ mod settled_tests {
         let mut fixture = fixture(vec![left_open(STUCK, 1)]);
         fixture.translator = fixture
             .translator
-            .with_notification_cache(Arc::new(Mutex::new(cache)));
+            .reconfigured(|builder| builder.with_notification_cache(Arc::new(Mutex::new(cache))));
         let started = Instant::now();
 
         assert_eq!(fixture.references().await.unwrap(), 1);
@@ -1996,10 +2014,13 @@ mod settled_tests {
 
     fn cold_fixture(timeout_seconds: u64) -> Fixture {
         let mut fixture = fixture(vec![quiet(1)]);
-        fixture.translator = fixture
-            .translator
-            .with_cold_window(COLD_WINDOW)
-            .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(timeout_seconds).unwrap());
+        fixture.translator = fixture.translator.reconfigured(|builder| {
+            builder
+                .with_cold_window(COLD_WINDOW)
+                .with_indexing_ready_timeout(
+                    IndexingReadyTimeoutSecs::new(timeout_seconds).unwrap(),
+                )
+        });
         fixture
     }
 
@@ -2047,7 +2068,9 @@ mod settled_tests {
     #[tokio::test(start_paused = true)]
     async fn a_deadline_inside_the_cold_window_fails_rename_and_flags_references() {
         let mut fixture = cold_fixture(4);
-        fixture.translator = fixture.translator.with_cold_window(Duration::from_mins(1));
+        fixture.translator = fixture
+            .translator
+            .reconfigured(|builder| builder.with_cold_window(Duration::from_mins(1)));
 
         assert_matches!(
             fixture.rename().await.unwrap_err(),
@@ -2066,7 +2089,7 @@ mod settled_tests {
         let mut fixture = cold_fixture(30);
         fixture.translator = fixture
             .translator
-            .with_notification_cache(Arc::new(Mutex::new(cache)));
+            .reconfigured(|builder| builder.with_notification_cache(Arc::new(Mutex::new(cache))));
         let asked = tokio::time::Instant::now();
 
         assert_eq!(fixture.rename().await.unwrap(), 1);
@@ -2087,7 +2110,7 @@ mod settled_tests {
         }]);
         fixture.translator = fixture
             .translator
-            .with_notification_cache(Arc::clone(&cache));
+            .reconfigured(|builder| builder.with_notification_cache(Arc::clone(&cache)));
 
         for call in 0..5 {
             // The pump applies the pair while the request is in flight.
@@ -2190,6 +2213,9 @@ mod settled_tests {
     /// #1016: the translator a server runs with holds requests back by default.
     #[test]
     fn the_cold_window_is_on_by_default() {
-        assert_eq!(Translator::new().cold_window, Duration::from_secs(2));
+        assert_eq!(
+            Translator::builder().build().cold_window,
+            Duration::from_secs(2)
+        );
     }
 }

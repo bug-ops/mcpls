@@ -4,6 +4,7 @@
 //! process backs off exponentially instead of eating a fresh
 //! `timeout_seconds` on every tool call that arrives while it is down.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -356,7 +357,7 @@ impl Translator {
 
         // Must finish once begun, even if the caller goes away: the old
         // waiters need their error and subscribers their invalidation.
-        let wiring = self.wiring.get().cloned();
+        let wiring = self.wiring.clone();
         let finish = crate::util::run_detached(async move {
             if let Some(old_client) = old_client {
                 old_client.fail_pending_requests();
@@ -481,33 +482,24 @@ impl Translator {
 /// One respawn attempt in the backoff bookkeeping: unless disarmed before the
 /// commit, dropping it counts the attempt as a failure, so a call cancelled
 /// mid-respawn and retried backs off instead of paying a full spawn each time.
-struct AttemptGuard<'a> {
+struct AttemptGuard<'a>(DropGuard<Attempt<'a>, fn(Attempt<'a>)>);
+
+/// What an unfinished attempt records.
+struct Attempt<'a> {
     translator: &'a Translator,
     id: &'a ServerId,
-    armed: bool,
 }
 
 impl<'a> AttemptGuard<'a> {
-    const fn begin(translator: &'a Translator, id: &'a ServerId) -> Self {
-        Self {
-            translator,
-            id,
-            armed: true,
-        }
+    fn begin(translator: &'a Translator, id: &'a ServerId) -> Self {
+        Self(DropGuard::new(Attempt { translator, id }, |attempt| {
+            attempt.translator.record_respawn_failure(attempt.id);
+        }))
     }
 
     /// Ends the attempt without counting a failure; hands back the server id.
-    fn disarm(mut self) -> &'a ServerId {
-        self.armed = false;
-        self.id
-    }
-}
-
-impl Drop for AttemptGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.translator.record_respawn_failure(self.id);
-        }
+    fn disarm(self) -> &'a ServerId {
+        DropGuard::dismiss(self.0).id
     }
 }
 
@@ -544,7 +536,9 @@ mod tests {
     async fn test_commit_respawn_applies_buffered_frames_before_the_consumer_runs() {
         let id = ServerId::from_static("pyright");
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
-        let translator = Translator::new().with_notification_cache(Arc::clone(&cache));
+        let translator = Translator::builder()
+            .with_notification_cache(Arc::clone(&cache))
+            .build();
         translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
         translator.register_server(id.clone(), crate::lsp::fake_lsp_server());
         let (_messages_tx, messages) = tokio::sync::mpsc::channel(1);
@@ -584,7 +578,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_respawn_backoff_remaining_returns_none_once_delay_elapsed() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let id = ServerId::from_static("rust");
 
         translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
@@ -623,7 +617,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn test_reconcile_respawn_stability_clears_backoff_after_proven_stable() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let id = ServerId::from_static("rust");
 
         translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
@@ -650,7 +644,7 @@ mod tests {
     // #249 coverage at all.
     #[test]
     fn test_respawn_lock_is_shared_across_lookups_for_same_id() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let id = ServerId::from_static("rust");
         translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
 
@@ -666,7 +660,7 @@ mod tests {
 
     #[test]
     fn test_unknown_id_has_a_detached_lock_and_no_backoff() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let id = ServerId::from_static("ghost");
 
         assert!(!Arc::ptr_eq(
@@ -681,7 +675,7 @@ mod tests {
 
     #[test]
     fn test_respawn_lock_differs_across_ids() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
 
         let rust_lock = translator.respawn_lock(&ServerId::from_static("rust"));
         let python_lock = translator.respawn_lock(&ServerId::from_static("python"));
@@ -691,7 +685,7 @@ mod tests {
 
     #[test]
     fn test_dead_server_config_none_when_not_registered() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         assert!(
             translator
                 .dead_server_config(&ServerId::from_static("rust"))
@@ -772,7 +766,7 @@ sleep 0.3
                 .await
                 .unwrap()
                 .server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_server_complete(server);
             wait_until_dead(&translator, &id).await;
             let grandchild: u32 = fs::read_to_string(&pid_file)
@@ -804,7 +798,7 @@ sleep 0.3
             let config = stub_server_config("rust", &script);
 
             let server = LspServer::spawn(config).await.unwrap().server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_server_complete(server);
 
             assert!(translator.dead_server_config(&id).is_none());
@@ -821,7 +815,7 @@ sleep 0.3
             let id = ServerId::from_static("rust");
 
             let seed = crate::lsp::fake_lsp_server_with_dead_loop_and_live_child();
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             set_respawn_config(&translator, &id, stub_server_config("rust", &script));
@@ -842,7 +836,7 @@ sleep 0.3
             let config = stub_server_config("rust", &script);
 
             let server = LspServer::spawn(config.clone()).await.unwrap().server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_server_complete(server);
             wait_until_dead(&translator, &id).await;
 
@@ -868,7 +862,7 @@ sleep 0.3
                 .await
                 .unwrap()
                 .server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), server.client().clone());
             translator.register_server(id.clone(), server);
             wait_until_dead(&translator, &id).await;
@@ -918,7 +912,7 @@ sleep 5
             let seed_config = stub_server_config("rust", &script);
 
             let server = LspServer::spawn(seed_config).await.unwrap().server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), server.client().clone());
             translator.register_server(id.clone(), server);
             wait_until_dead(&translator, &id).await;
@@ -974,7 +968,7 @@ fi
             let config = stub_server_config("rust", &script_path);
 
             let seed = LspServer::spawn(config.clone()).await.unwrap().server;
-            let translator = Arc::new(Translator::new());
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             set_respawn_config(&translator, &id, config);
@@ -1014,7 +1008,7 @@ fi
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1053,7 +1047,7 @@ fi
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1110,7 +1104,7 @@ fi
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1164,12 +1158,13 @@ fi
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
 
             let cache = Arc::new(Mutex::new(crate::bridge::NotificationCache::new()));
-            let translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache));
+                .with_notification_cache(Arc::clone(&cache))
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
 
@@ -1251,12 +1246,13 @@ fi
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
 
             let cache = Arc::new(Mutex::new(crate::bridge::NotificationCache::new()));
-            let translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache));
+                .with_notification_cache(Arc::clone(&cache))
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
 
@@ -1302,12 +1298,13 @@ fi
                 .server;
 
             let cache = Arc::new(Mutex::new(crate::bridge::NotificationCache::new()));
-            let translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache));
+                .with_notification_cache(Arc::clone(&cache))
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1354,12 +1351,13 @@ fi
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
 
             let cache = Arc::new(Mutex::new(crate::bridge::NotificationCache::new()));
-            let translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache));
+                .with_notification_cache(Arc::clone(&cache))
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1416,10 +1414,12 @@ sleep 1
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let translator = Translator::new().with_router(ToolRouter::catch_all([(
-                id.clone(),
-                LanguageId::from_static("rust"),
-            )]));
+            let translator = Translator::builder()
+                .with_router(ToolRouter::catch_all([(
+                    id.clone(),
+                    LanguageId::from_static("rust"),
+                )]))
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1516,9 +1516,10 @@ sleep 1
             let router = ToolRouter::from_configs(configs.iter()).unwrap();
 
             let cache = Arc::new(Mutex::new(crate::bridge::NotificationCache::new()));
-            let translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(router)
-                .with_notification_cache(Arc::clone(&cache));
+                .with_notification_cache(Arc::clone(&cache))
+                .build();
             translator.register_client(hover_id.clone(), seed.client().clone());
             translator.register_server(hover_id.clone(), seed);
 
@@ -1577,7 +1578,7 @@ sleep 1
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let mut translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
@@ -1585,10 +1586,11 @@ sleep 1
                 .with_extensions(HashMap::from([(
                     FileExtension::from_static("rs"),
                     LanguageId::from_static("rust"),
-                )]));
-            translator.set_workspace_roots(
-                WorkspaceRoots::from_paths(&[workspace.to_path_buf()]).unwrap(),
-            );
+                )]))
+                .with_workspace_roots(
+                    WorkspaceRoots::from_paths(&[workspace.to_path_buf()]).unwrap(),
+                )
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1619,7 +1621,7 @@ sleep 1
         async fn crashed_diagnostics_translator(
             dir: &TempDir,
         ) -> (
-            Translator,
+            Arc<Translator>,
             Arc<Mutex<crate::bridge::NotificationCache>>,
             ServerId,
         ) {
@@ -1630,12 +1632,13 @@ sleep 1
                 .unwrap()
                 .server;
             let cache = Arc::new(Mutex::new(crate::bridge::NotificationCache::new()));
-            let translator = Translator::new()
+            let translator = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache));
+                .with_notification_cache(Arc::clone(&cache))
+                .build();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             cache.lock().await.store_diagnostics(
@@ -1704,7 +1707,9 @@ sleep 1
             let dir = TempDir::new().unwrap();
             let (translator, _cache, id) = crashed_diagnostics_translator(&dir).await;
             let wiring = Arc::new(crate::test_lsp::GatedWiring::closed());
-            translator.install_wiring(Arc::clone(&wiring) as Arc<dyn NotificationWiring>);
+            let translator = translator.reconfigured(|builder| {
+                builder.with_notification_wiring(Arc::clone(&wiring) as Arc<dyn NotificationWiring>)
+            });
 
             let abandoned =
                 tokio::time::timeout(Duration::from_secs(2), translator.respawn_if_dead(&id)).await;

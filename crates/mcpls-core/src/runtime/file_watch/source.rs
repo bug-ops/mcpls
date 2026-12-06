@@ -10,7 +10,7 @@ use notify::{Config, Event, EventKind, EventKindMask, PathOp, RecommendedWatcher
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::util::lock_std;
+use crate::util::{Flag, FlagSet, lock_std};
 
 /// Events waiting between the event thread and the watcher task.
 pub const EVENT_QUEUE_CAPACITY: usize = 8192;
@@ -21,32 +21,32 @@ const SKIPPED_NAMES: [&str; 6] = [".git", ".hg", ".svn", ".jj", "target", "__pyc
 /// The package directory whose entries are reported but never entered.
 const PACKAGE_DIR: &str = "node_modules";
 
-/// What an event says happened to a path; a closed set of flags.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EventHint(u8);
+/// One thing an event can say happened to a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventFlag {
+    Create,
+    Modify,
+    Remove,
+    RenameFrom,
+    RenameTo,
+    Folder,
+}
 
-impl EventHint {
-    pub const CREATE: Self = Self(1);
-    pub const MODIFY: Self = Self(1 << 1);
-    pub const REMOVE: Self = Self(1 << 2);
-    pub const RENAME_FROM: Self = Self(1 << 3);
-    pub const RENAME_TO: Self = Self(1 << 4);
-    pub const FOLDER: Self = Self(1 << 5);
-
-    pub const fn with(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Whether any of `other`'s flags is set.
-    pub const fn intersects(self, other: Self) -> bool {
-        self.0 & other.0 != 0
-    }
-
-    /// Whether every set flag is one of `other`'s.
-    pub const fn within(self, other: Self) -> bool {
-        self.0 & !other.0 == 0
+impl Flag for EventFlag {
+    fn bit(self) -> u8 {
+        match self {
+            Self::Create => 1,
+            Self::Modify => 1 << 1,
+            Self::Remove => 1 << 2,
+            Self::RenameFrom => 1 << 3,
+            Self::RenameTo => 1 << 4,
+            Self::Folder => 1 << 5,
+        }
     }
 }
+
+/// What an event says happened to a path.
+pub type EventHint = FlagSet<EventFlag>;
 
 /// One thing the event thread hands over.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,33 +167,39 @@ fn forward(sink: &EventSink, event: Event) {
     }
     let folder = |is_folder: bool| {
         if is_folder {
-            EventHint::FOLDER
+            EventHint::of(EventFlag::Folder)
         } else {
             EventHint::default()
         }
     };
     let hint = match event.kind {
         EventKind::Access(_) => return,
-        EventKind::Create(kind) => EventHint::CREATE.with(folder(kind == CreateKind::Folder)),
-        EventKind::Remove(kind) => EventHint::REMOVE.with(folder(kind == RemoveKind::Folder)),
+        EventKind::Create(kind) => {
+            EventHint::of(EventFlag::Create).union(folder(kind == CreateKind::Folder))
+        }
+        EventKind::Remove(kind) => {
+            EventHint::of(EventFlag::Remove).union(folder(kind == RemoveKind::Folder))
+        }
         EventKind::Modify(ModifyKind::Name(mode)) => match mode {
-            RenameMode::From => EventHint::RENAME_FROM,
-            RenameMode::To => EventHint::RENAME_TO,
+            RenameMode::From => EventHint::of(EventFlag::RenameFrom),
+            RenameMode::To => EventHint::of(EventFlag::RenameTo),
             RenameMode::Both => {
                 let mut paths = event.paths.into_iter();
                 if let Some(from) = paths.next() {
-                    sink.path(from, EventHint::RENAME_FROM);
+                    sink.path(from, EventHint::of(EventFlag::RenameFrom));
                 }
                 for to in paths {
-                    sink.path(to, EventHint::RENAME_TO);
+                    sink.path(to, EventHint::of(EventFlag::RenameTo));
                 }
                 return;
             }
             RenameMode::Any | RenameMode::Other => {
-                EventHint::RENAME_FROM.with(EventHint::RENAME_TO)
+                EventHint::of(EventFlag::RenameFrom).with(EventFlag::RenameTo)
             }
         },
-        EventKind::Modify(_) | EventKind::Any | EventKind::Other => EventHint::MODIFY,
+        EventKind::Modify(_) | EventKind::Any | EventKind::Other => {
+            EventHint::of(EventFlag::Modify)
+        }
     };
     for path in event.paths {
         sink.path(path, hint);
@@ -318,14 +324,20 @@ mod tests {
         let (sink, mut queue) = event_channel(4);
         sink.set_roots(vec![PathBuf::from("/ws")]);
 
-        sink.path(PathBuf::from("/ws"), EventHint::MODIFY);
-        sink.path(PathBuf::from("/other/a"), EventHint::MODIFY);
-        sink.path(PathBuf::from("/ws/.git/a"), EventHint::MODIFY);
-        sink.path(PathBuf::from("/ws/a"), EventHint::CREATE);
+        sink.path(PathBuf::from("/ws"), EventHint::of(EventFlag::Modify));
+        sink.path(PathBuf::from("/other/a"), EventHint::of(EventFlag::Modify));
+        sink.path(
+            PathBuf::from("/ws/.git/a"),
+            EventHint::of(EventFlag::Modify),
+        );
+        sink.path(PathBuf::from("/ws/a"), EventHint::of(EventFlag::Create));
 
         assert_eq!(
             queue.events.try_recv().ok(),
-            Some(RawEvent::Path(PathBuf::from("/ws/a"), EventHint::CREATE))
+            Some(RawEvent::Path(
+                PathBuf::from("/ws/a"),
+                EventHint::of(EventFlag::Create)
+            ))
         );
         assert!(queue.events.try_recv().is_err());
     }

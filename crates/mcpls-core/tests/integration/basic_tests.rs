@@ -8,7 +8,7 @@ use crate::common::test_utils::{
 
 #[test]
 fn test_translator_creation() {
-    let translator = Translator::new();
+    let translator = Translator::builder().build();
     assert_eq!(translator.open_document_paths().len(), 0);
 }
 
@@ -55,18 +55,20 @@ fn test_rust_workspace_fixture_exists() {
 
 #[test]
 fn test_workspace_roots_configuration() {
-    let mut translator = Translator::new();
+    let translator = Translator::builder();
     let first = tempfile::tempdir().expect("tempdir");
     let second = tempfile::tempdir().expect("tempdir");
     let roots = [first.path(), second.path()]
         .map(|path| mcpls_core::config::ConfiguredRoot::new(path).expect("non-empty root"));
 
-    translator.set_workspace_roots(WorkspaceRoots::from_configured(&roots).expect("roots resolve"));
+    let _translator = translator
+        .with_workspace_roots(WorkspaceRoots::from_configured(&roots).expect("roots resolve"))
+        .build();
 }
 
 #[test]
 fn test_document_tracker_lazy_opening() {
-    let translator = Translator::new();
+    let translator = Translator::builder().build();
 
     let test_file = rust_workspace_path().join("src/lib.rs");
     assert!(

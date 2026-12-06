@@ -1035,7 +1035,7 @@ mod tests {
 
     #[tokio::test]
     async fn identifier_search_stops_at_the_scan_budget() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let path = crate::bridge::translator::testing::tracked_path("budget.rs");
         translator
             .document_tracker()
@@ -1151,7 +1151,6 @@ mod resolver_tests {
         let uri = Url::from_file_path(dunce::canonicalize(&path).unwrap()).unwrap();
         let answer = symbols(&uri);
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = client_path(&path);

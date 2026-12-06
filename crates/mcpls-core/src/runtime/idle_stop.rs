@@ -114,16 +114,14 @@ mod tests {
     async fn an_idle_stop_updates_each_subscribed_file_once() {
         let mut config = LspServerConfig::rust_analyzer();
         config.idle_stop_seconds = Some(IdleStopSecs::new(60).unwrap());
-        let translator = Arc::new(
-            Translator::new()
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_router(ToolRouter::from_configs([&config]).unwrap()),
-        );
-        translator.install_self();
-        translator.install_wiring(Arc::new(SilentWiring));
+        let translator = Translator::builder()
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_router(ToolRouter::from_configs([&config]).unwrap())
+            .with_notification_wiring(Arc::new(SilentWiring))
+            .build();
         translator.register_server_complete(fake_lsp_server_with_config(config));
         let registry = SubscriptionRegistry::new();
         let session = SessionHandle::new(registry.clone());

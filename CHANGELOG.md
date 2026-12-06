@@ -10,9 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #1075).
+- `get_completions` items carry an optional `replace_range`, so a dot completion from typescript-language-server no longer inserts a second dot (#1091, #1095).
+- Linux file-watch scenarios (event kinds, deep chains, unreadable subtrees, stop and re-register during a sweep) run in the unit tests (#1094, #1095).
 
 ### Changed
 
+- **Breaking:** `Translator::new()` is replaced by `Translator::builder().build()`, which returns `Arc<Translator>`; setters moved to `TranslatorBuilder`, and an unwired on-demand start fails with `OnDemandFailure::NotWired` (#1082, #1095).
+- **Breaking:** the public `Completion` gains `replace_range` (#1091, #1095).
+- **Breaking:** `IndentationRequest.insert_spaces` is replaced by `style: Option<IndentStyle>`; the MCP wire format is unchanged (#1085, #1095).
+- `cargo-deny` bans `ring`, and the lockfiles take the compatible rmcp, jiff and http fixes (#1090, #1076, #1095).
+- A server's watcher registrations compile off the message loop and are answered after their snapshot is installed, and relative bases match in linear time (#1089, #1095).
+- Before a server starts, recently modified files are fingerprinted so its first sweep does not resend unchanged files (#1049, #1095).
+- The file-watch engine keeps stopped, failed and watching as one typed state and builds sweep plans through per-cause constructors (#1079, #1080, #1087, #1095).
+- `IndexingTracker` and `LoadWindow` share one progress token book, config entries are addressed through `EntryIndex`, and deadline arithmetic, drop guards and sample helpers are shared (#1081, #1083, #1084, #1085, #1086, #1095).
 - **Breaking:** `Translator::is_diagnostics_route` is removed; use `Translator::diagnostics_role` (#965, #1075).
 - **Breaking:** the public `Completion` gains `insert_text` and `additional_edits`, and `CompletionsResult` gains `unresolved_items` (#1006, #989, #1075).
 - Completion `detail` is redacted and bounded like documentation and shares the per-call budget (#1022, #1075).
@@ -23,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Linux, file watching stops its enumeration on request, retries and reports directories it could not watch, no longer loses files in a quickly created deep chain, and no longer counts an unreadable subtree as a complete sweep (#1078, #1092, #1093, #1088, #1095).
+- Stopping watchers keeps queued recovery sweeps, and a deletion made while a server's first sweep was stopped is told to it after it registers again (#1073, #1074, #1095).
 - A `[workspace]` table without `language_extensions` keeps the 30 built-in mappings (#1067, #1075).
 - Push diagnostics published under a percent-encoded or differently cased spelling of a file are returned through its canonical path (#1072, #1075).
 - An atomic save of a never-reported file is delivered as changed to watchers without the create kind (#1058, #1075).

@@ -59,10 +59,12 @@ pub(crate) const MAX_LISTEN_STREAMS: usize = 100;
 /// # Examples
 ///
 /// ```
+/// use std::assert_matches;
+///
 /// use mcpls_core::bridge::resources::{ResourceUriError, parse_uri};
 ///
 /// let error = parse_uri("lsp-diagnostics://evil-host/x").unwrap_err();
-/// assert!(matches!(error, ResourceUriError::NonEmptyAuthority(_)));
+/// assert_matches!(error, ResourceUriError::NonEmptyAuthority(_));
 /// ```
 #[derive(Debug, Error)]
 #[non_exhaustive]

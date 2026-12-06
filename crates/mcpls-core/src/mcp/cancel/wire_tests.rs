@@ -63,7 +63,7 @@ impl Wire {
         let roots = WorkspaceRoots::from_paths(&[workspace.path().to_path_buf()]).unwrap();
 
         let server_id = ServerId::from_static("rust");
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -71,9 +71,9 @@ impl Wire {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator.set_workspace_roots(roots.clone());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(roots.clone())
+            .build();
         let (client, lsp) = fake_lsp_client();
         translator.register_client(server_id, client);
 
@@ -89,7 +89,7 @@ impl Wire {
         std::fs::write(&file, "fn main() {}").unwrap();
         let roots = WorkspaceRoots::from_paths(&[workspace.path().to_path_buf()]).unwrap();
         let server_id = ServerId::from_static("rust");
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -97,9 +97,9 @@ impl Wire {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator.set_workspace_roots(roots.clone());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(roots.clone())
+            .build();
         let (client, lsp) = fake_lsp_client();
         translator.register_client(server_id, client);
 
@@ -476,12 +476,14 @@ mod restart {
     async fn restartable_wire(wiring: Arc<GatedWiring>) -> (Wire, Arc<Translator>) {
         let workspace = TempDir::new().unwrap();
         let roots = WorkspaceRoots::from_paths(&[workspace.path().to_path_buf()]).unwrap();
-        let mut translator = Translator::new().with_router(ToolRouter::catch_all([(
-            ServerId::from_static("rust"),
-            LanguageId::from_static("rust"),
-        )]));
-        translator.set_workspace_roots(roots.clone());
-        let translator = Arc::new(translator);
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("rust"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_workspace_roots(roots.clone())
+            .with_notification_wiring(wiring)
+            .build();
 
         let dying = format!(
             "{}\nsleep 0.3\n",
@@ -499,7 +501,6 @@ mod restart {
         .await
         .expect("the seed server must exit");
         translator.register_server_complete(spawned.server);
-        translator.install_wiring(wiring);
 
         let mcp = McpConfig {
             tool_prefix: Some(crate::config::ToolPrefix::new(PREFIX).unwrap()),

@@ -723,7 +723,7 @@ pub enum LinePresence {
 /// ```
 /// use mcpls_core::bridge::{DocumentOpenState, Translator};
 ///
-/// let translator = Translator::new();
+/// let translator = Translator::builder().build();
 /// assert_eq!(
 ///     translator.open_state(std::path::Path::new("/ws/a.rs")),
 ///     DocumentOpenState::NotOpen

@@ -54,7 +54,27 @@ pub struct StartPlan {
     pub refused: Vec<RefusedServer>,
     /// Positions in `ServerConfig::lsp_servers` of the entries whose project
     /// markers were not found; ids need not be unique among them.
-    pub not_applicable: BTreeSet<usize>,
+    pub not_applicable: BTreeSet<EntryIndex>,
+}
+
+/// Position of an entry in `ServerConfig::lsp_servers`.
+///
+/// Built only by [`entries`], so an index always names an entry of the list it
+/// was enumerated from and no unrelated integer can stand in for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryIndex(usize);
+
+/// The entries of `servers` with their positions, in configuration order.
+///
+/// The planner and the doctor both enumerate the configured list through this
+/// function, so they cannot disagree on which entry an index names.
+pub fn entries(
+    servers: &[LspServerConfig],
+) -> impl Iterator<Item = (EntryIndex, &LspServerConfig)> {
+    servers
+        .iter()
+        .enumerate()
+        .map(|(position, server)| (EntryIndex(position), server))
 }
 
 impl StartPlan {
@@ -390,7 +410,7 @@ pub fn plan_server_starts(
         config.workspace.heuristics_max_depth,
     );
     let mut plan = StartPlan::default();
-    for (position, lsp_config) in config.lsp_servers.iter().enumerate() {
+    for (position, lsp_config) in entries(&config.lsp_servers) {
         if !markers.applies_to(lsp_config) {
             plan.not_applicable.insert(position);
             info!(
@@ -2534,6 +2554,7 @@ mod refusal_spawn_tests {
         ServerCommand, ServerId, ServerStartConcurrency, ToolRouter, WorkspaceTrust,
     };
     use crate::mcp::SubscriptionRegistry;
+    use crate::runtime::pump::PumpShared;
     use crate::runtime::startup::spawn_lsp_servers_background;
     use crate::test_lsp::{answer_initialize_script, sh_script_init_config};
 
@@ -2608,16 +2629,26 @@ mod refusal_spawn_tests {
                 .chain(&refused),
         )
         .unwrap();
-        let translator = Arc::new(Translator::new().with_router(router));
-        translator.record_refusals(&refusals);
         let cancel = CancellationToken::new();
+        let pump_shared = PumpShared {
+            roles: crate::runtime::pump::DiagnosticsRoles::default(),
+            notification_cache: Arc::new(Mutex::new(NotificationCache::new())),
+            subs: SubscriptionRegistry::new(),
+            workspace_roots: case.roots.clone(),
+        };
+        let translator = Translator::builder()
+            .with_router(router)
+            .with_refusals(&refusals)
+            .with_notification_wiring(Arc::new(crate::runtime::pump::PumpWiring::new(
+                pump_shared.clone(),
+                cancel.clone(),
+            )))
+            .build();
         let task = spawn_lsp_servers_background(
             admitted,
             translator,
-            Arc::new(Mutex::new(NotificationCache::new())),
-            SubscriptionRegistry::new(),
+            pump_shared,
             cancel.clone(),
-            case.roots.clone(),
             ServerStartConcurrency::DEFAULT,
         );
         Running {
@@ -2805,5 +2836,30 @@ mod windows_spawn_tests {
         );
         assert!(!roots.contains_resolved_prefix(Path::new(cwd)), "{cwd}");
         assert_eq!(lines.next(), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod entry_index_tests {
+    use super::*;
+
+    #[test]
+    fn entries_number_the_list_in_order_and_distinguish_equal_entries() {
+        let servers = [
+            LspServerConfig::rust_analyzer(),
+            LspServerConfig::pyright(),
+            LspServerConfig::rust_analyzer(),
+        ];
+
+        let indices: Vec<EntryIndex> = entries(&servers).map(|(index, _)| index).collect();
+
+        assert_eq!(indices.len(), 3);
+        assert!(indices.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            entries(&servers)
+                .map(|(_, server)| server.id())
+                .collect::<Vec<_>>(),
+            servers.iter().map(LspServerConfig::id).collect::<Vec<_>>()
+        );
     }
 }

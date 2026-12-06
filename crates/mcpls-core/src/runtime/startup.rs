@@ -12,10 +12,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use super::pump::{PumpShared, PumpWiring, supervised_pump};
-use crate::bridge::{
-    DiagnosticsRole, NotificationCache, NotificationReceivers, Translator, WorkspaceRoots,
-};
+use super::pump::{PumpShared, supervised_pump};
+use crate::bridge::{DiagnosticsRole, NotificationCache, NotificationReceivers, Translator};
 use crate::config::{LanguageId, ServerId, ServerStartConcurrency, StartPolicy};
 use crate::error::ServerSpawnFailure;
 use crate::lsp::{LspServer, ServerInitConfig, ServerStartOutcome, SpawnedServer};
@@ -39,21 +37,17 @@ use crate::util::catch_panic;
 pub fn spawn_lsp_servers_background(
     applicable_configs: Vec<ServerInitConfig>,
     translator: Arc<Translator>,
-    notification_cache: Arc<Mutex<NotificationCache>>,
-    subscription_registry: SubscriptionRegistry,
+    pump_shared: PumpShared,
     cancel: CancellationToken,
-    workspace_roots: WorkspaceRoots,
     max_concurrent_server_starts: ServerStartConcurrency,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let settle_registry = subscription_registry.clone();
+        let settle_registry = pump_shared.subs.clone();
         let body = init_lsp_servers(
             &applicable_configs,
             &translator,
-            notification_cache,
-            subscription_registry,
+            pump_shared,
             cancel,
-            workspace_roots,
             max_concurrent_server_starts,
         );
         if Box::pin(run_init_supervised(&translator, &applicable_configs, body)).await
@@ -153,33 +147,20 @@ async fn next_start(pending: &mut Option<StartStream<'_>>) -> Option<ServerStart
 async fn init_lsp_servers(
     configs: &[ServerInitConfig],
     translator: &Translator,
-    notification_cache: Arc<Mutex<NotificationCache>>,
-    subscription_registry: SubscriptionRegistry,
+    pump_shared: PumpShared,
     cancel: CancellationToken,
-    workspace_roots: WorkspaceRoots,
     max_concurrent_starts: ServerStartConcurrency,
 ) {
     if configs.is_empty() {
         return;
     }
+    let notification_cache = Arc::clone(&pump_shared.notification_cache);
     notification_cache
         .lock()
         .await
         .attach_documents(Arc::clone(translator.document_tracker()));
-    let pump_shared = PumpShared {
-        roles: crate::runtime::pump::DiagnosticsRoles::default(),
-        notification_cache: Arc::clone(&notification_cache),
-        subs: subscription_registry,
-        workspace_roots,
-    };
-    // Installed before the first server settles, so every settled server can
-    // be restarted and no init path leaves a registered server unwired.
     let mut startup = Some(translator.begin_startup());
-    translator.install_wiring(Arc::new(PumpWiring::new(
-        pump_shared.clone(),
-        cancel.clone(),
-    )));
-    // After the wiring, so a call that finds a dormant server can start it.
+
     let (on_demand, eager): (Vec<_>, Vec<_>) = configs
         .iter()
         .cloned()
@@ -418,15 +399,16 @@ mod settler_tests {
         })
     }
 
-    fn explicit_and_catch_all_translator() -> (Translator, LspServerConfig, LspServerConfig) {
+    fn explicit_and_catch_all_translator() -> (Arc<Translator>, LspServerConfig, LspServerConfig) {
         let mut explicit = LspServerConfig::rust_analyzer();
         explicit.name = Some(ServerId::from_static("explicit"));
         explicit.handles = Some(ToolSet::new(vec![ToolKind::Diagnostics]).unwrap());
         let mut catch_all = LspServerConfig::rust_analyzer();
         catch_all.name = Some(ServerId::from_static("catch-all"));
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::from_configs([&explicit, &catch_all]).unwrap());
+            .with_router(ToolRouter::from_configs([&explicit, &catch_all]).unwrap())
+            .build();
         translator.set_expected_servers([explicit.id(), catch_all.id()].into_iter().collect());
         (translator, explicit, catch_all)
     }
@@ -508,7 +490,7 @@ mod settler_tests {
     #[tokio::test]
     async fn settle_started_cancelled_during_cache_wait_does_not_register() {
         let config = LspServerConfig::rust_analyzer();
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.set_expected_servers(std::iter::once(config.id()).collect());
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
         let cancel = CancellationToken::new();
@@ -535,7 +517,7 @@ mod settler_tests {
     async fn settle_started_applies_buffered_frames_before_registering() {
         let config = LspServerConfig::rust_analyzer();
         let id = config.id();
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.set_expected_servers(std::iter::once(id.clone()).collect());
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
         let mut settler = settler_for(&translator, &cache, SubscriptionRegistry::new(), &[&config]);
@@ -580,7 +562,7 @@ mod settler_tests {
     #[tokio::test]
     async fn settle_started_after_cancel_does_not_register() {
         let config = LspServerConfig::rust_analyzer();
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.set_expected_servers(std::iter::once(config.id()).collect());
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
         let cancel = CancellationToken::new();
@@ -608,7 +590,7 @@ mod settler_tests {
         let mut catch_all = LspServerConfig::rust_analyzer();
         catch_all.name = Some(ServerId::from_static("catch-all"));
         let router = ToolRouter::from_configs([&explicit, &catch_all]).unwrap();
-        let translator = Translator::new().with_router(router);
+        let translator = Translator::builder().with_router(router).build();
         translator.set_expected_servers([explicit.id(), catch_all.id()].into_iter().collect());
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
         let mut settler = settler_for(
@@ -666,21 +648,27 @@ mod startup_tests {
     fn start_limited(configs: Vec<ServerInitConfig>, limit: ServerStartConcurrency) -> Startup {
         let router =
             ToolRouter::from_configs(configs.iter().map(ServerInitConfig::server_config)).unwrap();
-        let translator = Arc::new(
-            Translator::new()
-                .with_extensions(crate::test_lsp::test_extensions())
-                .with_router(router),
-        );
-        translator.set_expected_servers(configs.iter().map(|c| c.server_config().id()).collect());
         let cancel = CancellationToken::new();
-        let cache = Arc::new(Mutex::new(NotificationCache::new()));
+        let pump_shared = PumpShared {
+            roles: crate::runtime::pump::DiagnosticsRoles::default(),
+            notification_cache: Arc::new(Mutex::new(NotificationCache::new())),
+            subs: SubscriptionRegistry::new(),
+            workspace_roots: WorkspaceRoots::default(),
+        };
+        let translator = Translator::builder()
+            .with_extensions(crate::test_lsp::test_extensions())
+            .with_router(router)
+            .with_expected_servers(configs.iter().map(|c| c.server_config().id()).collect())
+            .with_notification_wiring(Arc::new(crate::runtime::pump::PumpWiring::new(
+                pump_shared.clone(),
+                cancel.clone(),
+            )))
+            .build();
         let task = spawn_lsp_servers_background(
             configs,
             Arc::clone(&translator),
-            cache,
-            SubscriptionRegistry::new(),
+            pump_shared,
             cancel.clone(),
-            WorkspaceRoots::default(),
             limit,
         );
         Startup {
@@ -947,7 +935,7 @@ mod init_supervision_tests {
 
     #[tokio::test]
     async fn test_run_init_supervised_records_panic_for_unregistered_servers() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let config = crate::test_lsp::init_config_for(LspServerConfig::rust_analyzer());
         let id = config.server_config().id();
 
@@ -962,7 +950,7 @@ mod init_supervision_tests {
 
     #[tokio::test]
     async fn test_run_init_supervised_reports_outcome() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let config = crate::test_lsp::init_config_for(LspServerConfig::rust_analyzer());
 
         let completed =
@@ -987,12 +975,13 @@ mod init_supervision_tests {
 
         let config = crate::test_lsp::init_config_for(LspServerConfig::rust_analyzer());
         let id = config.server_config().id();
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id,
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.set_expected_servers(HashSet::from([config.server_config().id()]));
         let registry = SubscriptionRegistry::new();
         let session = SessionHandle::new(registry.clone());
@@ -1028,7 +1017,7 @@ mod init_supervision_tests {
 
     #[tokio::test]
     async fn test_run_init_supervised_leaves_translator_alone_without_panic() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let config = crate::test_lsp::init_config_for(LspServerConfig::rust_analyzer());
         let id = config.server_config().id();
 
@@ -1039,7 +1028,7 @@ mod init_supervision_tests {
 
     #[tokio::test]
     async fn test_run_init_supervised_keeps_existing_spawn_failure() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let config = crate::test_lsp::init_config_for(LspServerConfig::rust_analyzer());
         let id = config.server_config().id();
         translator.record_startup_failures(&[crate::error::ServerSpawnFailure {
@@ -1061,7 +1050,9 @@ mod init_supervision_tests {
     #[tokio::test]
     async fn test_run_init_supervised_degrades_registered_servers_after_panic() {
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
-        let translator = Translator::new().with_notification_cache(Arc::clone(&cache));
+        let translator = Translator::builder()
+            .with_notification_cache(Arc::clone(&cache))
+            .build();
         let server_config = LspServerConfig::rust_analyzer();
         let id = server_config.id();
         translator.register_server_complete(crate::lsp::fake_lsp_server_with_config(

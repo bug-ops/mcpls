@@ -301,6 +301,33 @@ async fn resolve_completions(
         .collect()
 }
 
+/// The range the text edit of `item` replaces; for an insert-replace edit, its
+/// `insert` range. `None` when the text does not come from a text edit.
+fn text_edit_range(item: &lsp_types::CompletionItem) -> Option<(lsp_types::Range, EditText)> {
+    if item.insert_text_format == Some(lsp_types::InsertTextFormat::Snippet) {
+        return None;
+    }
+    let (range, new_text) = match item.text_edit.as_ref()? {
+        lsp_types::CompletionItemTextEdit::TextEdit(edit) => (edit.range, &edit.new_text),
+        lsp_types::CompletionItemTextEdit::InsertReplaceEdit(edit) => (edit.insert, &edit.new_text),
+    };
+    let text = if *new_text == item.label {
+        EditText::Label
+    } else {
+        EditText::Other
+    };
+    Some((range, text))
+}
+
+/// What a text edit inserts, which decides where a client reads it from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditText {
+    /// The label, so `insert_text` is omitted.
+    Label,
+    /// Something else, which the client needs as `insert_text`.
+    Other,
+}
+
 /// Takes the text the server would insert for `item`: `textEdit.newText`,
 /// else `insertText`; `None` for a snippet or when it only repeats the label.
 fn insert_text_of(item: &mut lsp_types::CompletionItem) -> Option<String> {
@@ -457,20 +484,28 @@ impl Translator {
 
         let redactions = self.server_text_redactions();
         let mut docs = DocBudget::new(&redactions);
-        let items = items
-            .into_iter()
-            .map(|mut item| {
-                let insert_text = insert_text_of(&mut item);
-                Completion {
-                    additional_edits: has_additional_edits(&item),
-                    label: item.label,
-                    kind: item.kind.map(lsp_kind_to_u32),
-                    detail: item.detail.and_then(|detail| docs.admit_text(detail)),
-                    insert_text: insert_text.and_then(|text| docs.admit_whole(text)),
-                    documentation: docs.admit(item.documentation),
+        let uri = doc.uri();
+        let mut completions = Vec::with_capacity(items.len());
+        for mut item in items {
+            let edit_range = text_edit_range(&item);
+            let insert_text = insert_text_of(&mut item).and_then(|text| docs.admit_whole(text));
+            let replace_range = match edit_range {
+                Some((range, text)) if text == EditText::Label || insert_text.is_some() => {
+                    Some(ctx.normalize_range(uri, range).await)
                 }
-            })
-            .collect();
+                _ => None,
+            };
+            completions.push(Completion {
+                additional_edits: has_additional_edits(&item),
+                label: item.label,
+                kind: item.kind.map(lsp_kind_to_u32),
+                detail: item.detail.and_then(|detail| docs.admit_text(detail)),
+                insert_text,
+                replace_range,
+                documentation: docs.admit(item.documentation),
+            });
+        }
+        let items = completions;
 
         Ok(CompletionsResult {
             items,
@@ -647,7 +682,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -694,7 +729,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -751,7 +786,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -808,7 +842,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -889,7 +922,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, content).unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -1360,7 +1392,7 @@ mod tests {
                 Some(&serde_json::json!({"quiescent": quiescent})),
             );
         }
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
@@ -1618,7 +1650,6 @@ mod completion_detail_tests {
         );
         let path = dir.path().join("main.rs");
         fs::write(&path, "doc.getEl").unwrap();
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -1705,6 +1736,39 @@ mod completion_detail_tests {
 
         assert!(wire.get("unresolved_items").is_none());
         assert!(wire["items"][0]["detail"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_replace_range_is_reported_when_the_edit_inserts_the_label() {
+        let range = serde_json::json!({
+            "start": {"line": 0, "character": 4},
+            "end": {"line": 0, "character": 9},
+        });
+        let items = serde_json::json!([
+            {"label": "getElementById", "textEdit": {"range": range, "newText": "getElementById"}},
+            {
+                "label": "getElements",
+                "insertTextFormat": 2,
+                "textEdit": {"range": range, "newText": "getElements"},
+            },
+        ]);
+        let wire = complete(false, items, 0, |_| None).await;
+        let item = |label: &str| {
+            wire["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["label"] == label)
+                .unwrap()
+                .clone()
+        };
+
+        assert!(item("getElementById").get("insert_text").is_none());
+        assert_eq!(
+            item("getElementById")["replace_range"]["start"]["character"],
+            5
+        );
+        assert!(item("getElements").get("replace_range").is_none());
     }
 
     #[tokio::test]

@@ -293,7 +293,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("queried.rs");
         fs::write(&path, "fn queried() {}").unwrap();
@@ -328,7 +328,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("queried.rs");
         fs::write(&path, "fn queried() {}").unwrap();
@@ -359,17 +359,21 @@ mod tests {
     #[tokio::test]
     async fn test_handle_incoming_calls_with_nonexistent_file_uri_returns_file_io_not_invalid_uri()
     {
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         // A workspace root is required so `validate_path` reaches
         // `canonicalize()` instead of failing closed on `NoWorkspaceRoots`.
         #[cfg(windows)]
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[std::path::PathBuf::from(r"C:\")]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[std::path::PathBuf::from(r"C:\")]).unwrap(),
+            )
+            .build();
         #[cfg(not(windows))]
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[std::path::PathBuf::from("/")]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[std::path::PathBuf::from("/")]).unwrap(),
+            )
+            .build();
         // `Url::to_file_path` on Windows requires a drive-letter first path
         // segment; a Unix-style path with none fails to convert at all
         // (`uri_to_path` returns `None`, i.e. `Error::NotFileUri`)
@@ -411,7 +415,7 @@ mod tests {
     /// character in it is escaped.
     #[tokio::test]
     async fn test_handle_incoming_calls_bounds_the_echo_of_a_non_file_uri() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let uri = format!("x\n{}", "Z".repeat(1 << 20));
         let item = serde_json::json!({
             "name": "foo",
@@ -452,17 +456,21 @@ mod tests {
     #[tokio::test]
     async fn test_handle_outgoing_calls_with_nonexistent_file_uri_returns_file_io_not_invalid_uri()
     {
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         // A workspace root is required so `validate_path` reaches
         // `canonicalize()` instead of failing closed on `NoWorkspaceRoots`.
         #[cfg(windows)]
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[std::path::PathBuf::from(r"C:\")]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[std::path::PathBuf::from(r"C:\")]).unwrap(),
+            )
+            .build();
         #[cfg(not(windows))]
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[std::path::PathBuf::from("/")]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[std::path::PathBuf::from("/")]).unwrap(),
+            )
+            .build();
         #[cfg(windows)]
         let uri = "file:///C:/this/path/does/not/exist/anywhere.rs";
         #[cfg(not(windows))]
@@ -565,7 +573,6 @@ mod tests {
             out_of_workspace: false,
         };
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let item = serde_json::to_value(item).unwrap();
@@ -652,7 +659,6 @@ mod tests {
             out_of_workspace: false,
         };
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let item = checked_hierarchy_item(serde_json::to_value(item).unwrap());
@@ -755,7 +761,6 @@ mod tests {
             out_of_workspace: false,
         };
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let item = serde_json::to_value(item).unwrap();
@@ -854,7 +859,6 @@ mod tests {
             out_of_workspace: false,
         };
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let item = serde_json::to_value(item).unwrap();
@@ -950,7 +954,6 @@ mod tests {
             out_of_workspace: false,
         };
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let item = serde_json::to_value(item).unwrap();
@@ -1039,7 +1042,6 @@ mod tests {
             "test fixture must exercise percent-encoding"
         );
 
-        let translator = Arc::new(translator);
         let mut wire = BufReader::new(&mut server.write_stdout);
 
         let prepare_handle = {
@@ -1159,7 +1161,6 @@ mod tests {
         let queried_uri = Url::from_file_path(&queried_path).unwrap().to_string();
         let item = call_hierarchy_item_json(&queried_uri);
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1329,7 +1330,6 @@ mod tests {
             fs::write(&path, "fn queried() {}").unwrap();
             let uri = Url::from_file_path(&path).unwrap().to_string();
 
-            let translator = Arc::new(translator);
             let handle = {
                 let translator = Arc::clone(&translator);
                 let path = path.to_string_lossy().into_owned();

@@ -944,7 +944,6 @@ mod tests {
         let file_path = canonical_dir(&dir).join("main.rs");
         fs::write(&file_path, "fn old_name() {}").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = file_path.to_str().unwrap().to_string();
@@ -1052,7 +1051,6 @@ mod tests {
         let inside_uri = Url::from_file_path(&file_path).unwrap().to_string();
         let outside_uri = "file:///outside/workspace/evil.rs";
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = file_path.to_str().unwrap().to_string();
@@ -1129,11 +1127,13 @@ mod tests {
     async fn test_handle_code_actions_valid_kind_quickfix() {
         use tempfile::TempDir;
 
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -1153,11 +1153,13 @@ mod tests {
     async fn test_handle_code_actions_valid_kind_refactor() {
         use tempfile::TempDir;
 
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -1176,11 +1178,13 @@ mod tests {
     async fn test_handle_code_actions_valid_kind_refactor_extract() {
         use tempfile::TempDir;
 
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -1199,11 +1203,13 @@ mod tests {
     async fn test_handle_code_actions_valid_kind_source() {
         use tempfile::TempDir;
 
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -1222,11 +1228,13 @@ mod tests {
     async fn test_handle_code_actions_empty_range() {
         use tempfile::TempDir;
 
-        let mut translator = Translator::new();
+        let translator = Translator::builder();
         let temp_dir = TempDir::new().unwrap();
-        translator.set_workspace_roots(
-            WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
-        );
+        let translator = translator
+            .with_workspace_roots(
+                WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         let test_file = temp_dir.path().join("test.rs");
         fs::write(&test_file, "fn main() {}").unwrap();
 
@@ -2352,7 +2360,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -2399,7 +2407,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -2473,7 +2481,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let file_path = canonical_dir(&dir).join("main.rs");
         fs::write(&file_path, "fn main() {}").unwrap();
@@ -2582,7 +2590,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let file_path = dir.path().join("main.rs");
         fs::write(&file_path, "fn main() {}").unwrap();
@@ -2665,7 +2673,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let file_path = dir.path().join("main.rs");
         fs::write(&file_path, "fn main() {}").unwrap();
@@ -2757,7 +2765,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let file_path = canonical_dir(&dir).join("main.rs");
         fs::write(&file_path, "fn main() {}").unwrap();
@@ -2862,7 +2870,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let file_path = dir.path().join("main.rs");
         fs::write(&file_path, "fn main() {}").unwrap();
@@ -2938,7 +2946,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn old_name() {}").unwrap();
@@ -2985,7 +2993,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn old_name() {}").unwrap();
@@ -3361,7 +3369,8 @@ mod tests {
                 .map(|(index, &line)| diagnostic(index, line))
                 .collect(),
         );
-        let translator = translator.with_notification_cache(Arc::new(Mutex::new(cache)));
+        let translator = translator
+            .reconfigured(|builder| builder.with_notification_cache(Arc::new(Mutex::new(cache))));
         let file = client_path(path.to_string_lossy().into_owned());
         let handle = tokio::spawn(async move {
             translator

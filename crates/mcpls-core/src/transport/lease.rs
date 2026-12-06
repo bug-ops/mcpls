@@ -21,6 +21,8 @@ use std::time::Duration;
 use futures::task::AtomicWaker;
 use tokio::time::{Instant, Sleep};
 
+use crate::util::deadline_after;
+
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 /// Lifetime window of a listen stream: each stream draws its own length
@@ -151,10 +153,7 @@ impl ListenLeaseSlot {
     pub fn start(&self) {
         if self
             .deadline
-            .set(super::saturating_deadline(
-                Instant::now(),
-                self.window.draw(),
-            ))
+            .set(deadline_after(Instant::now(), self.window.draw()))
             .is_ok()
         {
             self.waker.wake();

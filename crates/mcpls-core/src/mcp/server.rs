@@ -56,13 +56,13 @@ use crate::bridge::{
     ClientPath, CodeActionsResult, CompletionsResult, DiagnosticInfo, DiagnosticsAvailability,
     DiagnosticsOrigin, DiagnosticsResult, DocumentDiagnosticsResult, DocumentHighlightsResult,
     DocumentOpenState, DocumentSymbolsResult, DocumentVersion, FoldingRangesResult,
-    FormatDocumentResult, HierarchyItem, HoverResult, IncomingCallsResult, IndentationRequest,
-    Indexed, InlayHintsResult, KindFilter, KindFilterField, KindFilterInput, LocationsResult,
-    NotificationCache, OutgoingCallsResult, Position, PositionEncoding, PositionRange,
-    PrepareRenameResult, ReferencesResult, RenameResult, RestartServerResult, RouteSignals,
-    SelectionRangesResult, ServerLogsResult, ServerMessagesResult, SignatureHelpResult,
-    SymbolTarget, Translator, TypeHierarchyResult, WorkspaceQuery, WorkspaceRoots,
-    WorkspaceSymbolResult,
+    FormatDocumentResult, HierarchyItem, HoverResult, IncomingCallsResult, IndentStyle,
+    IndentationRequest, Indexed, InlayHintsResult, KindFilter, KindFilterField, KindFilterInput,
+    LocationsResult, NotificationCache, OutgoingCallsResult, Position, PositionEncoding,
+    PositionRange, PrepareRenameResult, ReferencesResult, RenameResult, RestartServerResult,
+    RouteSignals, SelectionRangesResult, ServerLogsResult, ServerMessagesResult,
+    SignatureHelpResult, SymbolTarget, TabSize, Translator, TypeHierarchyResult, WorkspaceQuery,
+    WorkspaceRoots, WorkspaceSymbolResult, disclosing,
 };
 use crate::config::{LocationFormat, McpConfig, ProjectConfigStatus, ServerId};
 use crate::error::BackgroundTask;
@@ -392,6 +392,24 @@ fn parse_bounded_range(range: &RangeParams) -> Result<BoundedRange, McpError> {
     BoundedRange::try_from(parse_range(range)?).map_err(client_input_error)
 }
 
+/// The formatting indentation a client asked for; the wire states the style as
+/// `insert_spaces`.
+fn indentation_request(
+    tab_size: Option<TabSize>,
+    insert_spaces: Option<bool>,
+) -> IndentationRequest {
+    IndentationRequest {
+        tab_size,
+        style: insert_spaces.map(|spaces| {
+            if spaces {
+                IndentStyle::Spaces
+            } else {
+                IndentStyle::Tabs
+            }
+        }),
+    }
+}
+
 /// Builds an error with `data` as its payload; a failed serialization is
 /// logged and the error is sent without `data` rather than lost.
 fn error_with_data(code: ErrorCode, message: String, data: &impl Serialize) -> McpError {
@@ -670,7 +688,7 @@ impl McplsServer {
     ///
     /// let stop = CancellationToken::new();
     /// let _server = McplsServer::new(
-    ///     Arc::new(Translator::new()),
+    ///     Translator::builder().build(),
     ///     Arc::new(Mutex::new(NotificationCache::new())),
     ///     WorkspaceRoots::default(),
     ///     SubscriptionRegistry::new(),
@@ -714,7 +732,7 @@ impl McplsServer {
     /// use tokio::sync::Mutex;
     ///
     /// let server = McplsServer::new(
-    ///     Arc::new(Translator::new()),
+    ///     Translator::builder().build(),
     ///     Arc::new(Mutex::new(NotificationCache::new())),
     ///     WorkspaceRoots::default(),
     ///     SubscriptionRegistry::new(),
@@ -923,28 +941,21 @@ impl McplsServer {
         });
 
         // Sampled before and after the pull: indexing may finish, or a respawn may mark push-degraded, mid-pull.
-        let before = {
-            let cache = self.context.notification_cache.lock().await;
-            RouteSignals::sample(&cache, route_id.as_ref())
-        };
-
         // Merging push-model (flycheck/clippy) diagnostics into the pull
         // result, including the pull-error-but-cache-has-data fallback, is
         // handled inside handle_diagnostics itself -- see its doc comment.
-        let result = async {
-            let path = validated?;
-            self.context
-                .translator
-                .handle_validated_diagnostics(&path, context, &self.context.notification_cache)
-                .await
-        }
+        let (result, signals) = disclosing::<RouteSignals, _>(
+            Some(self.context.notification_cache.as_ref()),
+            route_id.as_ref(),
+            async {
+                let path = validated?;
+                self.context
+                    .translator
+                    .handle_validated_diagnostics(&path, context, &self.context.notification_cache)
+                    .await
+            },
+        )
         .await;
-
-        let after = {
-            let cache = self.context.notification_cache.lock().await;
-            RouteSignals::sample(&cache, route_id.as_ref())
-        };
-        let signals = before.union(after);
 
         self.structured_result(result.map(|answer| DiagnosticsResponse {
             result: answer.result,
@@ -1035,13 +1046,7 @@ impl McplsServer {
         self.structured_result(
             self.context
                 .translator
-                .handle_format_document(
-                    file_path,
-                    IndentationRequest {
-                        tab_size,
-                        insert_spaces,
-                    },
-                )
+                .handle_format_document(file_path, indentation_request(tab_size, insert_spaces))
                 .await,
         )
     }
@@ -1311,10 +1316,7 @@ impl McplsServer {
                 .handle_format_range(
                     file_path,
                     parse_bounded_range(&range)?,
-                    IndentationRequest {
-                        tab_size,
-                        insert_spaces,
-                    },
+                    indentation_request(tab_size, insert_spaces),
                 )
                 .await,
         )
@@ -2467,7 +2469,7 @@ mod tests {
         mcp: McpConfig,
         workspace_roots: WorkspaceRoots,
     ) -> McplsServer {
-        let translator = Arc::new(Translator::new());
+        let translator = Translator::builder().build();
         let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
         McplsServer::new(
             translator,
@@ -2746,9 +2748,11 @@ mod tests {
     #[tokio::test]
     async fn test_render_error_redacts_with_no_live_client() {
         let startup = std::sync::Arc::new(two_server_redactions("bravo-secret-222"));
-        let translator = Translator::new().with_startup_redactions(startup);
+        let translator = Translator::builder()
+            .with_startup_redactions(startup)
+            .build();
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::default(),
             SubscriptionRegistry::new(),
@@ -3663,7 +3667,7 @@ mod tests {
 
         let server_id = ServerId::from_static("rust");
         let dir = TempDir::new().unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -3671,10 +3675,9 @@ mod tests {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let (client, mut fake_server) = fake_lsp_client();
         translator.register_client(server_id.clone(), client);
 
@@ -3738,7 +3741,7 @@ mod tests {
 
         let server_id = ServerId::from_static("rust");
         let dir = TempDir::new().unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -3746,10 +3749,9 @@ mod tests {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let (client, mut fake_server) = fake_lsp_client();
         translator.register_client(server_id.clone(), client);
 
@@ -3811,7 +3813,7 @@ mod tests {
 
         let server_id = ServerId::from_static("rust");
         let dir = TempDir::new().unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -3819,10 +3821,9 @@ mod tests {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let (client, mut fake_server) = fake_lsp_client();
         translator.register_client(server_id.clone(), client);
 
@@ -3900,7 +3901,7 @@ mod tests {
 
         let server_id = ServerId::from_static("rust");
         let dir = tempfile::TempDir::new().unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -3908,10 +3909,9 @@ mod tests {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let (client, fake) = fake_lsp_client();
         translator.register_client(server_id.clone(), client);
 
@@ -4220,7 +4220,7 @@ mod tests {
 
         let server_id = ServerId::from_static("rust");
         let dir = TempDir::new().unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 server_id.clone(),
                 LanguageId::from_static("rust"),
@@ -4228,10 +4228,9 @@ mod tests {
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
-        let translator = Arc::new(translator);
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let (client, mut fake_server) = fake_lsp_client();
         translator.register_client(server_id.clone(), client);
 
@@ -4936,17 +4935,16 @@ mod tests {
         // an actual crash + respawn.
         let owner = ServerId::from_static("rust");
         let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
-        let translator = Arc::new(
-            Translator::new()
-                .with_router(ToolRouter::catch_all([(
-                    owner.clone(),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )])),
-        );
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                owner.clone(),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .build();
         let _fake = register_fake_client(&translator, &owner);
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("test.rs");
@@ -5001,17 +4999,16 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Arc::new(
-            Translator::new()
-                .with_router(ToolRouter::catch_all([(
-                    owner.clone(),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )])),
-        );
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                owner.clone(),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .build();
         let _fake = register_fake_client(&translator, &owner);
         let temp_dir = TempDir::new().unwrap();
         let server = McplsServer::new(
@@ -5060,17 +5057,16 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Arc::new(
-            Translator::new()
-                .with_router(ToolRouter::catch_all([(
-                    owner.clone(),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )])),
-        );
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                owner.clone(),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .build();
         let _fake = register_fake_client(&translator, &owner);
         let temp_dir = TempDir::new().unwrap();
         let server = McplsServer::new(
@@ -5177,18 +5173,17 @@ sleep 0.3
         let seed = LspServer::spawn(config).await.unwrap().server;
 
         let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
-        let translator = Arc::new(
-            Translator::new()
-                .with_router(ToolRouter::catch_all([(
-                    id.clone(),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_notification_cache(Arc::clone(&notification_cache))
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )])),
-        );
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                id.clone(),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_notification_cache(Arc::clone(&notification_cache))
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .build();
         translator.register_server_complete(seed);
 
         let server = McplsServer::new(
@@ -5299,12 +5294,13 @@ sleep 0.3
         std::fs::write(&file, "fn main() {}").unwrap();
 
         let id = ServerId::from_static("rust");
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
             )]))
-            .with_extensions(crate::test_lsp::test_extensions());
+            .with_extensions(crate::test_lsp::test_extensions())
+            .build();
         translator.record_startup_failures(&[ServerSpawnFailure {
             server_id: id,
             language_id: LanguageId::from_static("rust"),
@@ -5318,7 +5314,7 @@ sleep 0.3
         translator.clear_expected_servers();
 
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::from_paths(&[root]).unwrap(),
             SubscriptionRegistry::new(),
@@ -6146,9 +6142,9 @@ sleep 0.3
         use crate::error::Error;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let mut translator = Translator::new();
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        let translator = Translator::builder()
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let result = translator
             .validate_path(&client_path(dir.path().join("this/path/does/not/exist.rs")))
             .await;
@@ -6564,10 +6560,11 @@ sleep 0.3
             through_file.display().to_string(),
         ] {
             let roots = WorkspaceRoots::from_paths(&[temp_dir.path().to_path_buf()]).unwrap();
-            let mut translator = Translator::new();
-            translator.set_workspace_roots(roots.clone());
+            let translator = Translator::builder()
+                .with_workspace_roots(roots.clone())
+                .build();
             let server = McplsServer::new(
-                Arc::new(translator),
+                translator,
                 Arc::new(Mutex::new(NotificationCache::new())),
                 roots,
                 SubscriptionRegistry::new(),
@@ -6584,10 +6581,11 @@ sleep 0.3
 
     fn server_over(workspace: &Path) -> McplsServer {
         let roots = WorkspaceRoots::from_paths(&[workspace.to_path_buf()]).unwrap();
-        let mut translator = Translator::new();
-        translator.set_workspace_roots(roots.clone());
+        let translator = Translator::builder()
+            .with_workspace_roots(roots.clone())
+            .build();
         McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             roots,
             SubscriptionRegistry::new(),
@@ -7065,7 +7063,7 @@ sleep 0.3
         std::fs::write(&python_file, "pass").unwrap();
 
         let id = ServerId::from_static("rust");
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(HashMap::from([
                 (
                     FileExtension::from_static("rs"),
@@ -7079,9 +7077,9 @@ sleep 0.3
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap());
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap())
+            .build();
         match state {
             RustServerState::Starting => translator.set_expected_servers(HashSet::from([id])),
             RustServerState::FailedToStart => {
@@ -7098,7 +7096,7 @@ sleep 0.3
             }
         }
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap(),
             SubscriptionRegistry::new(),
@@ -7449,7 +7447,7 @@ sleep 0.3
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("a.rs");
         std::fs::write(&file, "fn main() {}").unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all(servers.iter().map(
                 |(id, language, _)| {
                     (
@@ -7477,9 +7475,9 @@ sleep 0.3
                     )
                 }))
                 .collect::<std::collections::HashMap<_, _>>(),
-            );
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+            )
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .build();
         let mut fake_servers = Vec::new();
         for (id, _, caps) in servers {
             let (client, fake) = fake_lsp_client();
@@ -7488,7 +7486,7 @@ sleep 0.3
             fake_servers.push(fake);
         }
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
             SubscriptionRegistry::new(),
@@ -7934,12 +7932,13 @@ sleep 0.3
             "#,
         )
         .unwrap();
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(config.build_effective_language_map())
-            .with_router(ToolRouter::from_configs(config.lsp_servers.iter()).unwrap());
+            .with_router(ToolRouter::from_configs(config.lsp_servers.iter()).unwrap())
+            .build();
         let dir = tempfile::TempDir::new().unwrap();
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
             SubscriptionRegistry::new(),
@@ -8100,7 +8099,7 @@ sleep 0.3
 
         use crate::config::{ServerId, ToolRouter};
 
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("rust"),
                 LanguageId::from_static("rust"),
@@ -8108,10 +8107,11 @@ sleep 0.3
             .with_extensions(std::collections::HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.set_expected_servers(HashSet::from([ServerId::from_static("rust")]));
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::default(),
             SubscriptionRegistry::new(),

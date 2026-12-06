@@ -17,15 +17,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use lsp_types::{ProgressParams, ProgressToken};
+use lsp_types::ProgressParams;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use super::load_book::{Eviction, LoadBook, Observed};
 use crate::config::ServerId;
-use crate::lsp::types::{
-    PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN, ProgressKind, ServerStatusReading,
-};
+use crate::lsp::types::{ProgressKind, ServerStatusReading};
 
 /// How a server's tracked [`IndexingState`] is reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,22 +188,17 @@ enum Signalled {
 #[derive(Debug, Clone)]
 struct ProgressEntry {
     last_updated: Instant,
-    /// Progress tokens with an outstanding `begin` and no matching `end`
-    /// yet, each paired with when its `begin` was accepted.
+    /// Progress tokens with an outstanding `begin` and no matching `end` yet.
     ///
-    /// A `HashMap`, not a `HashSet`: a single lost
-    /// `end` -- realistic, since `try_send` drops frames once the
-    /// lifecycle lane is full -- used to leave a token in the set forever,
-    /// pinning [`IndexingTracker::state`] at `Loading` for the process
-    /// lifetime even while unrelated later frames on the same server kept
-    /// refreshing `last_updated` and masking the entry-wide staleness
-    /// self-heal below. `observe_progress` evicts tokens older than
-    /// `INDEXING_STALENESS_BOUND` on every write, and `state` additionally
-    /// treats any individually stale token as absent even between writes,
-    /// so the self-heal no longer depends on `last_updated` alone. Also
-    /// capped at [`PROGRESS_OPEN_CAP`] so worst-case memory is bounded
-    /// independent of eviction timing.
-    open: HashMap<ProgressToken, Instant>,
+    /// A lost `end` -- realistic, since `try_send` drops frames once the
+    /// lifecycle lane is full -- must not pin [`IndexingTracker::state`] at
+    /// `Loading` for the process lifetime even while unrelated later frames
+    /// keep refreshing `last_updated`. The book therefore evicts on every
+    /// accepted frame, by each token's `begin` ([`Eviction::EveryFrame`]), and
+    /// `state` additionally treats any individually stale token as absent
+    /// between writes. The book also caps the table at `PROGRESS_OPEN_CAP`,
+    /// so worst-case memory is bounded independent of eviction timing.
+    book: LoadBook,
     /// When `open` most recently became empty, if it ever has. `None` means
     /// "never been empty" -- critically different from "became empty a long
     /// time ago": both `state` and `latch` reads must treat them
@@ -227,7 +221,7 @@ impl ProgressEntry {
     fn new() -> Self {
         Self {
             last_updated: Instant::now(),
-            open: HashMap::new(),
+            book: LoadBook::new(Eviction::EveryFrame),
             empty_since: None,
             latched: false,
         }
@@ -407,8 +401,8 @@ impl IndexingTracker {
     /// [`PROGRESS_SETTLE`]/[`PROGRESS_LATCH_IDLE`] docs for the two
     /// thresholds this balances):
     /// - an unparseable frame (`report`, or missing/unrecognized `kind`) is
-    ///   ignored outright, as is a `ProgressToken::String` longer than
-    ///   [`PROGRESS_TOKEN_MAX_LEN`], so that [`PROGRESS_OPEN_CAP`] cannot be
+    ///   ignored outright, as is a token beyond
+    ///   the token bound ([`LoadBook::admits`]), so that `PROGRESS_OPEN_CAP` cannot be
     ///   multiplied into unbounded memory;
     /// - once `latched`, every later frame is ignored;
     /// - every accepted frame first evicts tokens whose `begin` is older
@@ -425,7 +419,7 @@ impl IndexingTracker {
     ///   always open normally, never latch -- otherwise the entire
     ///   feature silently no-ops on the very first workspace load. Anything
     ///   short of the latch threshold inserts the token (unless
-    ///   [`PROGRESS_OPEN_CAP`] is already reached, in which case the frame
+    ///   `PROGRESS_OPEN_CAP` is already reached, in which case the frame
     ///   is then dropped rather than grown further) and clears
     ///   `empty_since` normally, including the ordinary inter-phase gap a
     ///   multi-phase load leaves between `PROGRESS_SETTLE` and
@@ -457,10 +451,7 @@ impl IndexingTracker {
                 _ => {}
             }
         }
-        if let ProgressToken::String(token) = &params.token
-            && token.len() > PROGRESS_TOKEN_MAX_LEN
-        {
-            // Reject outright, before PROGRESS_OPEN_CAP could be multiplied by an oversized token.
+        if !LoadBook::admits(&params.token) {
             return;
         }
 
@@ -481,34 +472,25 @@ impl IndexingTracker {
         }
 
         let now = Instant::now();
-        // Age out tokens whose `begin` never got a matching `end` -- see `ProgressEntry::open`'s doc.
-        entry
-            .open
-            .retain(|_, began| began.elapsed() < INDEXING_STALENESS_BOUND);
-
-        match kind {
-            ProgressKind::Begin => {
-                if entry.open.is_empty()
+        match entry.book.observe_progress(&params.token, kind, now) {
+            Observed::Begun { was_empty, .. } => {
+                if was_empty
                     && entry
                         .empty_since
                         .is_some_and(|since| since.elapsed() >= PROGRESS_LATCH_IDLE)
                 {
                     entry.latched = true;
-                    entry.open.clear();
+                    entry.book.clear_open();
                     return;
                 }
-                if entry.open.len() < PROGRESS_OPEN_CAP {
-                    entry.open.insert(params.token.clone(), now);
-                }
-                // Else at PROGRESS_OPEN_CAP already -- deliberately not inserted; `state` fails open instead.
                 entry.empty_since = None;
             }
-            ProgressKind::Report => {}
-            ProgressKind::End => {
-                if entry.open.remove(&params.token).is_some() && entry.open.is_empty() {
+            Observed::Ended { was_open } => {
+                if was_open && entry.book.is_empty() {
                     entry.empty_since = Some(now);
                 }
             }
+            Observed::Rejected | Observed::Reported => {}
         }
         entry.last_updated = now;
     }
@@ -537,7 +519,7 @@ impl IndexingTracker {
     /// after `empty_since`, `Ready` once past that -- but only when
     /// `empty_since` is `Some`, i.e. a real `begin`-then-`end` transition
     /// was actually observed to complete. `empty_since == None` reads
-    /// `Unknown` instead of `Ready`: the only way to reach `open` empty
+    /// `Unknown` instead of `Ready`: the only way to reach an empty open-token table
     /// with `empty_since` still `None` is an entry whose first-ever
     /// `$/progress` frame was an unmatched `end` (e.g. its `begin` was
     /// dropped) -- there is no evidence indexing ever finished, so this
@@ -591,17 +573,13 @@ impl IndexingTracker {
         if entry.last_updated.elapsed() >= INDEXING_STALENESS_BOUND {
             return IndexingState::Unknown;
         }
-        if entry.open.len() >= PROGRESS_OPEN_CAP {
+        if entry.book.is_full() {
             return IndexingState::Unknown;
         }
-        let has_live_open = entry
-            .open
-            .values()
-            .any(|began| began.elapsed() < INDEXING_STALENESS_BOUND);
-        if has_live_open {
+        if entry.book.latest_live_token().is_some() {
             return IndexingState::Loading;
         }
-        if entry.open.is_empty() {
+        if entry.book.is_empty() {
             match entry.empty_since {
                 Some(since) if since.elapsed() < PROGRESS_SETTLE => IndexingState::Loading,
                 Some(_) => IndexingState::Ready,
@@ -638,7 +616,10 @@ impl IndexingTracker {
 
 #[cfg(test)]
 mod tests {
+    use lsp_types::ProgressToken;
+
     use super::*;
+    use crate::lsp::types::{PROGRESS_OPEN_CAP, PROGRESS_TOKEN_MAX_LEN};
 
     fn test_server() -> ServerId {
         ServerId::from_static("test-server")

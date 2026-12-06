@@ -31,7 +31,7 @@ related:
 > **Priority**: P3
 > **Author**: Andrei G.
 > **Source**: continuous-improvement competitor gap analysis
-> **Issue**: #889; #1051
+> **Issue**: #889; #1051; #1049, #1073, #1074, #1078, #1088, #1089, #1092, #1093
 
 > [!abstract]
 > mcpls re-syncs a document it has open when its `(mtime, size)` changes, but it never tells a
@@ -226,7 +226,7 @@ THEN memory held for pending events never exceeds the bound
 | FR-014 | WHEN `--workspace-trust untrusted` is active THE SYSTEM SHALL keep the feature fully off (no capability, no registry, no watcher), and no environment variable or config key SHALL enable or relax it | must |
 | FR-015 | THE feature SHALL work on Linux, macOS and Windows, including case-insensitive file systems, and SHALL NOT depend on event ordering or timing guarantees that differ between platform watcher backends | must |
 | FR-016 | Not applicable: the decided shape has no explicit tool | may |
-| FR-017 | THE SYSTEM SHALL watch only workspace roots, apply the skip rules of FR-023, and stop the watcher, sweeps and delivery tasks on shutdown without leaking threads or handles | should |
+| FR-017 | THE SYSTEM SHALL watch only workspace roots, apply the skip rules of FR-023, and stop the watcher, sweeps and delivery tasks on shutdown without leaking threads or handles. A stop SHALL end the directory enumeration and wait for it at most 2 s before any new one can start; a walk stuck in a system call is detached and sends nothing more (#1078) | should |
 | FR-018 | THE log output for dropped, coalesced or rejected events SHALL be rate limited and SHALL NOT include server-controlled or file-content data | must |
 | FR-019 | Not done: no tool reports whether file watching is active; truncated registrations and partial coverage are logged at WARN (Section 9) | may |
 | FR-020 | Regression and integration tests SHALL cover registration, matching, coalescing, bounds, containment, respawn and the untrusted-mode behavior, using a fake server that registers watchers | must |
@@ -241,14 +241,33 @@ THEN memory held for pending events never exceeds the bound
 | FR-024 | THE SYSTEM SHALL sweep (walk and compare modification times, at most 100,000 entries) only on a trigger: lost events (`Rescan`), a failed or refused delivery or a registration lapse (`Lost`), the first registration of a connection, once, 1 s after it, and again for a root when its Linux directory enumeration finishes (`Registered`), a partially watched root every 120 s (`Partial`), and a directory whose listing was cut (`Cut`). `Registered` and `Cut` sweeps are exempt from the spacing that otherwise separates sweeps of one root by at least 10 s and 20 times the last sweep duration. There is no periodic polling of a fully watched root | must |
 | FR-025 | AFTER a `Rescan`, `Lost` or `Partial` sweep THE SYSTEM SHALL report as deleted every known path under the swept directory that is gone, closing its tracked document. Known paths are a bounded set of 10,000 reported files. A failed sweep delivery is made up for from that sweep's own starting point, and a failed `Cut` delivery lists that directory again | must |
 | FR-026 | WHEN a directory appears (created or moved in) THE SYSTEM SHALL list it, at most 10,000 files and 10,000 directories, and report the files as created. A cut listing gets one `Cut` sweep of that directory, which also reports files with old modification times and recovers no deletions | must |
-| FR-027 | A root SHALL be partial only when some directory has no watch: on Linux a directory-capped listing, the watch cap or the system watch limit; on any platform a recursive watch that could not be installed, or a watcher that failed to start. A recursive backend never becomes partial from a cut listing | must |
+| FR-027 | A root SHALL be partial only when part of it may go unreported: on Linux a directory-capped listing, the watch cap, the system watch limit, a directory whose watch was refused (it is asked for again), or new directories still appearing after 64 watch-and-list rounds or `MAX_SCANNED_DIRS` (10,000); on any platform a directory or entry that cannot be read (FR-036), a recursive watch that could not be installed, or a watcher that failed to start. A recursive backend never becomes partial from a cut listing. A newly watched directory SHALL be listed again after its watch is installed, so a file created between the first listing and the watch is reported (#1092, #1093) | must |
 | FR-028 | BEFORE a routed request to a server with at least one registered watcher THE SYSTEM SHALL send it the pending changes, waiting at most 250 ms and never for another server | must |
-| FR-029 | PER connection: 64 registrations, 512 watchers, 1,024 B per glob, 256 B per registration id. An over-bound registration is truncated and answered normally, and undecodable parameters are answered `-32602`. A relative pattern whose base is outside the workspace roots never matches, and a glob that does not compile is skipped. Per request at most 1,024 watchers are parsed; past it the registration is truncated. A registration whose globs do not compile together is matched watcher by watcher. Globs use literal separators and are case-insensitive on macOS and Windows | must |
+| FR-029 | PER connection: 64 registrations, 512 watchers, 1,024 B per glob, 64 KiB of glob text, 256 B per registration id. An over-bound registration is truncated and answered normally, and undecodable parameters are answered `-32602`. A relative pattern whose base is outside the workspace roots never matches, and a glob that does not compile is skipped. Per request at most 1,024 watchers are parsed; past it the registration is truncated. A registration whose globs do not compile together is matched watcher by watcher. Globs use literal separators and are case-insensitive on macOS and Windows | must |
 | FR-030 | Event bounds: 8,192 queued events and 20,000 pending paths (past either, rescan), 4,096 B per path, 1,000 events per notification, flush after 100 ms of quiet or 1 s of age, 8 queued batches per connection (past it the delivery counts as lost) | must |
 | FR-031 | THE SYSTEM SHALL keep an internal `Placed` change kind for a file that appeared by rename into place, was not removed first and is not known. WHEN a notification is built for a connection, `Placed` SHALL become created if the watcher wants created, else changed if it wants changed, else nothing. A watcher without the create kind therefore still hears the first atomic save of a never-reported file (#1058) | must |
-| FR-032 | WHEN a connection registers (the `Registered` trigger) THE SYSTEM SHALL record per connection and root whether the first walk finished (`First`) or was covered (`Covered`). A walk that finishes `Complete` or `Truncated` makes the root `Covered`. A stop never loses the span of a queued or running `Registered` or `Lost` sweep: a stopped `First` walk is run again; the span of a stopped `Covered` walk, lapse sweep or loss redo is owed to the next catch-up or lapse sweep, which starts at or before it. A later catch-up or lapse sweep starts from the end of the previous coverage minus the slack, not from the session start. Entries of connections that are no longer live are dropped at reconcile (#1055) | must |
+| FR-032 | WHEN a connection registers (the `Registered` trigger) THE SYSTEM SHALL record per connection and root whether the first walk finished (`First`) or was covered (`Covered`). A walk that finishes `Complete` or `Truncated` makes the root `Covered`. A stop never loses the span of a queued or running `Registered` or `Lost` sweep: a stopped `First` walk is run again; the span of a stopped `Covered` walk, lapse sweep or loss redo is owed to the next catch-up or lapse sweep, which starts at or before it. A later catch-up or lapse sweep starts from the end of the previous coverage minus the slack, not from the session start. Entries of connections that are no longer live are dropped at reconcile (#1055). A stop also keeps the suspected deletions of a queued or unfinished recovery sweep, to be told to that connection once it registers again (#1073, #1074) | must |
 | FR-033 | THE `Registered` sweeps of several connections for one root SHALL share one walk. Each connection receives only modifications at or after its own start point, with kinds computed against that start point. A sweep clears a connection's `Lost` delivery state only when it was `Complete`, the connection was in its audience and the connection's start point is not later than the loss. A registration made during a running walk costs a second walk (#1053) | must |
 | FR-034 | WHEN a connection's watchers lapse and another connection keeps the root watched THE SYSTEM SHALL remember, per connection, the paths deleted while it was lapsed (what the shared record of known files no longer holds once reported), up to `MAX_SCANNED_FILES` (10,000), so a later `Lost` sweep reports their deletions. Past the cap the rest is not remembered and one `debug!` is logged. A `Cut` sweep skips a path whose modification time equals the one recorded when the listing was reported, up to 10,000 recorded paths per plan, past which a file can be reported twice (#1054, #1056) | must |
+| FR-035 | BEFORE a server is spawned (every start, respawn and restart) THE SYSTEM SHALL record a baseline of the recently modified workspace files, and WHILE the connection holds it a sweep SHALL skip a file only when its device, inode, size, modification time and change time all equal the recorded ones. A missing entry or any difference sends the file as before, and the 2 s registration tolerance is unchanged (#1049). Rules below | should |
+| FR-036 | WHEN a sweep cannot read a directory THE SYSTEM SHALL remember it per root with the time from which its changes are unaccounted for, SHALL keep the root partial while any is remembered, and WHEN it becomes readable again SHALL sweep that subtree for every registered connection from that time minus the 1 s slack (#1088). Rules below | must |
+
+#### Pre-spawn baseline (FR-035)
+
+- Unix only (other platforms expose no change time). Not recorded when file watching is off for the server (including untrusted mode) or no watcher is listening, when the previous connection of the same server id never registered a watcher, or after an earlier probe of that server exceeded its bounds or deadline.
+- The probe follows the skip rules of FR-023 and records only files modified since 2 s before the walk began whose modification and change times both have a non-zero sub-second part.
+- Bounds: 100,000 visited entries, 32 MiB of path bytes and 1 s of walking; the spawn waits at most 1.5 s. Past any of them there is no baseline.
+- When something was recorded, the spawn waits a further 50 ms. Assumption: where the sub-second part is non-zero, change-time granularity is at most 50 ms, so a write in the same tick as its fingerprint precedes the spawn and the server reads it.
+- The baseline is dropped once the connection's first sweeps of every root have finished, including the catch-up sweeps of a Linux directory enumeration, or 60 s after spawn, whichever comes first.
+
+#### Unreadable directories (FR-036)
+
+- Only an access or other I/O error counts as unreadable; a directory that is missing or no longer a directory has vanished and does not affect coverage.
+- The recorded time is where the finding sweep looked back to; for a `Cut` sweep, which looks back to the epoch, it is the root's partial watermark, else the sweep's start. Every later sweep that finds the directory unreadable again lowers the stored time to the earlier of the stored value and its own.
+- A sweep whose only gaps are already remembered directories counts as `Complete`: it settles a `Lost` delivery, advances the partial watermark and makes the root `Covered`, so a permanently unreadable directory does not freeze the root.
+- A sweep with a gap that is new or names no place is not `Complete`: it settles no loss, a `Partial` sweep keeps its starting point, and a `Registered` sweep leaves the connection `First` and the root partial.
+- At most 1,024 directories are remembered per root; past that, every sweep with an unreadable directory counts as not `Complete` for that root.
+- The record of unreadable directories ends when watching stops (tracked in #1098).
 
 ## 4. Non-Functional Requirements
 
@@ -265,7 +284,7 @@ THEN memory held for pending events never exceeds the bound
 | NFR-009 | Compatibility | Any new tool or capability field is recorded in `CHANGELOG.md` with its PR link; pre-1.0 compatibility is not a constraint |
 | NFR-010 | Dependencies | A new dependency requires justification in `CHANGELOG.md` and the PR; the `fuzz/Cargo.lock` refresh rule applies |
 | NFR-011 | Idle cost | With no registered watcher and no explicit call, the feature adds no thread, handle or per-event work |
-| NFR-012 | Matching cost | Each registration is compiled once and reused until replaced, outside the lock that readers of the registry take. Changes are matched against an immutable snapshot, installed before a register or unregister request is answered and before delivery is signalled, on the blocking pool, with relative bases found by looking up the ancestors of the changed path, so the cost does not grow with the number of bases (#1051) |
+| NFR-012 | Matching cost | Each registration is compiled once and reused until replaced, outside the lock that readers of the registry take, on the blocking pool and off the message loop, which keeps reading meanwhile. Changes are matched against an immutable snapshot. A register or unregister request is answered only after a snapshot containing its effect (or a later one) is installed and delivery is signalled; requests are applied in order, and among queued requests for one id the last wins. Per connection at most 256 replies are owed and 8 MiB of request data is queued; a request past either bound is answered `-32603` at once and changes nothing. A queued registration is first trimmed to the limits of FR-029 and reads as truncated. When the connection closes, nothing more is applied and owed replies are dropped. Relative bases are found in one pass over the components of the changed path, so the cost does not grow with the number of bases (#1051, #1089) |
 
 ## 5. Data Model
 
@@ -294,6 +313,9 @@ THEN memory held for pending events never exceeds the bound
 | Over-long or excess registrations | Truncated, answered, one WARN per connection |
 | `client/unregisterCapability` for an unknown id | Answered, no state change |
 | Server removes its last watcher and registers again | A `Lost` sweep covers the lapse |
+| Directory that stays unreadable | The root stays partial and is swept every 120 s; sweeps still settle losses and advance (FR-036) |
+| Unreadable directory becomes readable | Its subtree is swept from the time its changes became unaccounted for (FR-036) |
+| Too many pending registration requests | Answered `-32603`, no state change (NFR-012) |
 | Server restarted, respawned or idle-stopped | Its registry dies with the connection (FR-012) |
 | Watcher fails to start | Every root is partial and swept every 120 s; one WARN. Changes can be up to 120 s late and deletions are found only for known files |
 | Linux watch limit or cap reached | The affected root is partial (FR-027), one WARN |
@@ -317,7 +339,7 @@ THEN memory held for pending events never exceeds the bound
 | Issue | Bound |
 |-------|-------|
 | Limits of FR-031 to FR-034 | A registration during a running walk costs a second walk; lapse deletions beyond 10,000 paths per connection are not reported; a directory over `MAX_SCANNED_DIRS` or `MAX_SWEPT_ENTRIES` leaves its root partially watched; a `Cut` plan records at most 10,000 reported paths (#1053 to #1056) |
-| #1073 | A delivery that fails while watching stops is not redone; its span is not owed |
+| #1073 | A delivery that fails only after watching has stopped is not retried until the next loss |
 | #1057 | A write right after watching starts can reach the server after the next request |
 
 ## 7. Success Criteria
@@ -420,5 +442,5 @@ typescript-language-server and clangd.
 - [[bridge/002-document-tracker-synchronization/spec|bridge/002]] — open-document `(mtime, size)` re-sync and settle rule
 - [[bridge/010-workspace-containment-single-predicate/spec|bridge/010]] — the containment predicate
 - [[runtime/003-workspace-supplied-code-execution/spec|runtime/003]] — untrusted-workspace mode
-- Code: `crates/mcpls-core/src/lsp/lifecycle.rs` (client capabilities), `crates/mcpls-core/src/lsp/client.rs` (`server_request_result`), `crates/mcpls-core/src/lsp/watched_files.rs` (registrations and matching), `crates/mcpls-core/src/bridge/state.rs`, `crates/mcpls-core/src/bridge/workspace_roots.rs`
+- Code: `crates/mcpls-core/src/lsp/lifecycle.rs` (client capabilities), `crates/mcpls-core/src/lsp/client.rs` (`server_request_result`), `crates/mcpls-core/src/lsp/watched_files.rs` (registrations and matching), `crates/mcpls-core/src/lsp/watch_baseline.rs` (pre-spawn baseline), `crates/mcpls-core/src/bridge/state.rs`, `crates/mcpls-core/src/bridge/workspace_roots.rs`
 - [LSP 3.17: workspace/didChangeWatchedFiles](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_didChangeWatchedFiles)

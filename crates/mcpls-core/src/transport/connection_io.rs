@@ -24,7 +24,7 @@ use tokio::time::{Instant, Sleep};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::config::{HeaderReadTimeout, WriteStallTimeout};
-use super::saturating_deadline;
+use crate::util::deadline_after;
 
 /// Longest the lingering close waits for the next byte or the EOF.
 const LINGER_READ_IDLE: Duration = Duration::from_secs(2);
@@ -148,7 +148,7 @@ impl<T> ConnectionIo<T> {
             (None, Poll::Pending) => {
                 self.timer
                     .as_mut()
-                    .reset(saturating_deadline(Instant::now(), self.write_stall));
+                    .reset(deadline_after(Instant::now(), self.write_stall));
                 stall.insert(StallWindow { progress: 0 })
             }
             (None, Poll::Ready(_)) => return poll,
@@ -176,10 +176,10 @@ impl<T> ConnectionIo<T> {
             return;
         }
         let now = Instant::now();
-        let total_deadline = saturating_deadline(now, self.linger_total);
+        let total_deadline = deadline_after(now, self.linger_total);
         self.timer
             .as_mut()
-            .reset(saturating_deadline(now, LINGER_READ_IDLE).min(total_deadline));
+            .reset(deadline_after(now, LINGER_READ_IDLE).min(total_deadline));
         self.discarded = 0;
         self.phase = Phase::Lingering { total_deadline };
     }
@@ -222,7 +222,7 @@ impl<T: AsyncRead + Unpin> ConnectionIo<T> {
         if progressed {
             self.timer
                 .as_mut()
-                .reset(saturating_deadline(Instant::now(), LINGER_READ_IDLE).min(total_deadline));
+                .reset(deadline_after(Instant::now(), LINGER_READ_IDLE).min(total_deadline));
         }
         if self.timer.as_mut().poll(cx).is_ready() {
             return self.finish_linger();

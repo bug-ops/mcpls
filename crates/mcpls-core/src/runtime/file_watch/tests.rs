@@ -1,6 +1,7 @@
 //! The engine against a fake event source and fake connections, in paused
 //! time.
 
+use std::assert_matches;
 use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 
@@ -8,6 +9,7 @@ use lsp_types::FileChangeType;
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::sweep::Recipient;
 use super::*;
 use crate::bridge::WorkspaceRoots;
 use crate::util::lock_std;
@@ -148,8 +150,7 @@ impl Harness {
                 Some(Box::new(FakeSource(Arc::clone(&factory))) as Box<dyn EventSource>)
             }),
             roots: vec![root.clone()],
-            per_directory: false,
-            max_watched_dirs: MAX_WATCHED_DIRS,
+            mode: WatchMode::Recursive,
             active: Arc::clone(&active),
         };
         let handle = spawn_engine(setup, received, CancellationToken::new());
@@ -308,10 +309,10 @@ async fn a_file_created_and_deleted_between_flushes_is_not_reported() {
     let mut harness = Harness::new();
     let mut connected = harness.watching(Takes::All).await;
 
-    harness.event("brief", source::EventHint::CREATE);
-    harness.event("brief", source::EventHint::REMOVE);
+    harness.event("brief", source::EventHint::of(source::EventFlag::Create));
+    harness.event("brief", source::EventHint::of(source::EventFlag::Remove));
     harness.write("kept");
-    harness.event("kept", source::EventHint::CREATE);
+    harness.event("kept", source::EventHint::of(source::EventFlag::Create));
     harness.flush(&connected).await;
 
     assert_eq!(
@@ -336,7 +337,7 @@ async fn a_placed_file_is_told_by_the_kind_the_watcher_wants() {
     tokio::time::sleep(REGISTERED_DELAY * 2).await;
 
     harness.write("saved");
-    harness.event("saved", source::EventHint::RENAME_TO);
+    harness.event("saved", source::EventHint::of(source::EventFlag::RenameTo));
     harness.flush(&changes_only).await;
 
     assert_eq!(
@@ -355,7 +356,7 @@ async fn lost_events_are_swept_and_known_deletions_recovered() {
     let mut harness = Harness::new();
     let mut connected = harness.watching(Takes::All).await;
     harness.write("known");
-    harness.event("known", source::EventHint::CREATE);
+    harness.event("known", source::EventHint::of(source::EventFlag::Create));
     harness.flush(&connected).await;
     connected.next().await;
 
@@ -376,7 +377,7 @@ async fn a_failed_delivery_is_made_up_by_a_sweep() {
     let mut connected = harness.watching(Takes::FailsOnce).await;
 
     harness.write("missed");
-    harness.event("missed", source::EventHint::CREATE);
+    harness.event("missed", source::EventHint::of(source::EventFlag::Create));
     harness.flush(&connected).await;
     assert!(connected.nothing_yet());
 
@@ -392,7 +393,7 @@ async fn a_connection_that_does_not_read_delays_no_other() {
     let _wedged = harness.watching(Takes::Nothing).await;
     let mut connected = harness.watching(Takes::All).await;
     harness.write("a");
-    harness.event("a", source::EventHint::CREATE);
+    harness.event("a", source::EventHint::of(source::EventFlag::Create));
     let started = Instant::now();
 
     harness.flush(&connected).await;
@@ -426,7 +427,7 @@ async fn many_changes_are_sent_in_bounded_notifications() {
     for index in 0..CHUNK + 5 {
         let name = format!("f{index:05}");
         harness.write(&name);
-        harness.event(&name, source::EventHint::CREATE);
+        harness.event(&name, source::EventHint::of(source::EventFlag::Create));
     }
 
     let mut sizes = Vec::new();
@@ -452,13 +453,14 @@ fn directory_watches_leave_skipped_and_package_contents_out() {
     }
     let (batches, mut received) = mpsc::channel(4);
 
-    enumerate(root, &batches);
+    enumerate(root, &batches, &Arc::default());
     drop(batches);
     let mut watched = Vec::new();
     let mut finished = Vec::new();
     while let Ok(sent) = received.try_recv() {
         match sent {
             Enumerated::Directories(batch) => watched.extend(batch),
+            Enumerated::Unreadable(root) => panic!("unreadable: {}", root.display()),
             Enumerated::Finished(root) => finished.push(root),
         }
     }
@@ -469,8 +471,68 @@ fn directory_watches_leave_skipped_and_package_contents_out() {
     assert_eq!(watched, expected);
 }
 
+impl Engine {
+    /// Watches with `source`, in the mode of the setup, without a directory walk.
+    fn install_source(&mut self, source: Box<dyn EventSource>) {
+        let mode = match self.setup.mode {
+            WatchMode::Recursive => ModeState::Recursive,
+            WatchMode::PerDirectory { max_watched_dirs } => ModeState::PerDirectory(PerDirectory {
+                watched: BTreeSet::new(),
+                max_watched_dirs,
+                started: SystemTime::now(),
+                enumeration: None,
+            }),
+        };
+        self.watching = Watching::Active(ActiveWatch::new(source, mode));
+    }
+
+    /// Stops watching and sets the mode the next start uses.
+    fn stop_in(&mut self, mode: WatchMode) {
+        self.setup.mode = mode;
+        self.watching = Watching::Stopped;
+    }
+
+    /// Makes `batches` the walk of a per-directory watch.
+    fn install_enumeration(&mut self, batches: mpsc::Receiver<Enumerated>) {
+        self.watching
+            .per_directory_mut()
+            .expect("a per-directory watch")
+            .enumeration = Some(Enumeration {
+            batches,
+            stop: Arc::default(),
+            walk: None,
+            finished: BTreeSet::new(),
+        });
+    }
+
+    fn is_enumerating(&self) -> bool {
+        self.watching
+            .per_directory()
+            .is_some_and(|directories| directories.enumeration.is_some())
+    }
+
+    fn partial_roots(&self) -> BTreeSet<PathBuf> {
+        self.watching.partial().cloned().unwrap_or_default()
+    }
+
+    fn watched_dirs(&self) -> BTreeSet<PathBuf> {
+        self.watching
+            .per_directory()
+            .map_or_default(|directories| directories.watched.clone())
+    }
+}
+
 /// An engine that already watches, driven by hand.
 fn driven_engine(root: &Path) -> (Engine, Arc<FakeFleet>) {
+    driven_engine_in(
+        root,
+        WatchMode::PerDirectory {
+            max_watched_dirs: MAX_WATCHED_DIRS,
+        },
+    )
+}
+
+fn driven_engine_in(root: &Path, mode: WatchMode) -> (Engine, Arc<FakeFleet>) {
     let fleet = Arc::new(FakeFleet::default());
     let source = Arc::<StdMutex<SourceLog>>::default();
     let setup = Setup {
@@ -481,12 +543,11 @@ fn driven_engine(root: &Path) -> (Engine, Arc<FakeFleet>) {
             move |_| Some(Box::new(FakeSource(Arc::clone(&source))) as Box<dyn EventSource>)
         }),
         roots: vec![root.to_path_buf()],
-        per_directory: true,
-        max_watched_dirs: MAX_WATCHED_DIRS,
+        mode,
         active: Arc::default(),
     };
     let mut engine = Engine::new(setup);
-    engine.source = Some(Box::new(FakeSource(source)));
+    engine.install_source(Box::new(FakeSource(source)));
     (engine, fleet)
 }
 
@@ -535,16 +596,13 @@ async fn a_wedged_connection_is_lost_at_its_queue_bound_and_delays_no_flush() {
         received.recv().await.expect("the good connection");
     }
 
-    assert!(matches!(
-        engine.couriers[&wedged].delivery,
-        Delivery::Lost { .. }
-    ));
+    assert_matches!(engine.couriers[&wedged].delivery, Delivery::Lost { .. });
     assert_eq!(engine.couriers[&good].delivery, Delivery::Ok);
     assert!(
         engine
             .plans
             .iter()
-            .any(|(_, plan)| plan.cause == SweepCause::Lost && plan.since_of(wedged).is_some())
+            .any(|(_, plan)| plan.cause() == SweepCause::Lost && plan.since_of(wedged).is_some())
     );
     let started = Instant::now();
     let (done, flushed) = oneshot::channel();
@@ -571,15 +629,15 @@ async fn a_file_created_during_enumeration_is_reported_after_it() {
         (connection, root.clone()),
         RootCoverage::Covered { owed: None },
     );
-    engine.source = None;
+    engine.watching = Watching::Stopped;
 
     engine.start_watching().await;
     std::fs::write(root.join("sub/early"), "x").unwrap();
-    while engine.enumeration.is_some() {
-        let batch = next_batch(&mut engine.enumeration).await;
+    while engine.is_enumerating() {
+        let batch = next_batch(engine.watching.batches()).await;
         engine.watch_batch(batch).await;
     }
-    assert!(engine.watched.contains(&root.join("sub")));
+    assert!(engine.watched_dirs().contains(&root.join("sub")));
     engine.start_sweep();
     let done = finished(&mut engine.running).await;
     engine.running = None;
@@ -613,8 +671,7 @@ async fn a_write_inside_a_moved_directory_is_reported() {
             Some(Box::new(source) as Box<dyn EventSource>)
         }),
         roots: vec![root.clone()],
-        per_directory: cfg!(target_os = "linux"),
-        max_watched_dirs: MAX_WATCHED_DIRS,
+        mode: WatchMode::of_platform(),
         active: Arc::default(),
     };
     let handle = spawn_engine(setup, received, CancellationToken::new());
@@ -681,18 +738,18 @@ async fn a_source_that_cannot_start_leaves_every_root_to_sweeps() {
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
     engine.setup.source = Arc::new(|_| None);
-    engine.source = None;
+    engine.watching = Watching::Stopped;
     registered(&fleet, &root, Takes::All);
 
     engine.reconcile().await;
     engine.reconcile().await;
 
-    assert!(engine.partial.contains(&root));
+    assert!(engine.partial_roots().contains(&root));
     assert_eq!(
         engine
             .plans
             .iter()
-            .filter(|(_, plan)| plan.cause == SweepCause::Partial)
+            .filter(|(_, plan)| plan.cause() == SweepCause::Partial)
             .count(),
         1
     );
@@ -704,7 +761,7 @@ async fn a_sweep_of_an_unwatched_root_reports_a_known_file_that_is_gone() {
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
     engine.setup.source = Arc::new(|_| None);
-    engine.source = None;
+    engine.watching = Watching::Stopped;
     let (_, mut received) = registered(&fleet, &root, Takes::All);
     engine.known.insert(root.join("gone"), SystemTime::now());
 
@@ -712,7 +769,7 @@ async fn a_sweep_of_an_unwatched_root_reports_a_known_file_that_is_gone() {
     // Only the Partial sweep: the registration's own does not look for deletions.
     engine
         .plans
-        .retain(|(_, plan)| plan.cause == SweepCause::Partial);
+        .retain(|(_, plan)| plan.cause() == SweepCause::Partial);
     tokio::time::advance(PARTIAL_PERIOD).await;
     engine.start_sweep();
     let done = finished(&mut engine.running).await;
@@ -746,7 +803,7 @@ fn planned(engine: &Engine) -> Vec<(SweepCause, &Path)> {
     engine
         .plans
         .iter()
-        .map(|(_, plan)| (plan.cause, plan.root.as_path()))
+        .map(|(_, plan)| (plan.cause(), plan.root()))
         .collect()
 }
 
@@ -755,8 +812,7 @@ async fn a_recursive_watch_sweeps_a_cut_directory_once_and_stays_whole() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let new = appeared_with_files(&root, MAX_SCANNED_FILES + 1);
-    let (mut engine, fleet) = driven_engine(&root);
-    engine.setup.per_directory = false;
+    let (mut engine, fleet) = driven_engine_in(&root, WatchMode::Recursive);
     let (_, mut received) = registered(&fleet, &root, Takes::All);
 
     let changes = engine.scan_appeared(vec![new.clone()]).await;
@@ -777,7 +833,7 @@ async fn a_recursive_watch_sweeps_a_cut_directory_once_and_stays_whole() {
         }
     }
     tokio::time::advance(PARTIAL_PERIOD).await;
-    assert!(engine.partial.is_empty());
+    assert!(engine.partial_roots().is_empty());
     assert_eq!(planned(&engine), []);
 }
 
@@ -790,7 +846,7 @@ async fn a_file_cut_alone_leaves_a_per_directory_root_whole() {
 
     engine.scan_appeared(vec![new.clone()]).await;
 
-    assert!(engine.partial.is_empty());
+    assert!(engine.partial_roots().is_empty());
     assert_eq!(planned(&engine), [(SweepCause::Cut, new.as_path())]);
 }
 
@@ -815,7 +871,7 @@ async fn a_tree_of_directories_past_the_cap_leaves_a_per_directory_root_partial(
 
     engine.scan_appeared(vec![new.clone()]).await;
 
-    assert!(engine.partial.contains(&root));
+    assert!(engine.partial_roots().contains(&root));
     let plans = planned(&engine);
     assert!(
         plans.contains(&(SweepCause::Cut, new.as_path())),
@@ -874,8 +930,7 @@ async fn a_server_that_registers_again_is_told_what_it_missed() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let (mut engine, fleet) = driven_engine(&root);
-        engine.setup.per_directory = false;
-        engine.source = None;
+        engine.stop_in(WatchMode::Recursive);
         let (connection, mut received) = registered(&fleet, &root, Takes::All);
         let registry = Arc::clone(&lock_std(&fleet.connections)[0].registry);
         engine.reconcile().await;
@@ -945,9 +1000,9 @@ async fn the_next_partial_sweep_looks_back_to_where_the_last_one_began() {
     let (_, next) = engine
         .plans
         .iter()
-        .find(|(_, plan)| plan.cause == SweepCause::Partial)
+        .find(|(_, plan)| plan.cause() == SweepCause::Partial)
         .expect("the next sweep");
-    assert!(next.since <= before, "{:?} > {before:?}", next.since);
+    assert!(next.since() <= before, "{:?} > {before:?}", next.since());
 }
 
 #[cfg(unix)]
@@ -1028,12 +1083,7 @@ async fn a_failed_cut_delivery_lists_that_directory_again() {
     engine.plans.clear();
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::new(
-            SweepCause::Cut,
-            new.clone(),
-            Audience::All,
-            SystemTime::UNIX_EPOCH,
-        ),
+        SweepPlan::cut(new.clone(), CutAudience::All, BTreeMap::new()),
     );
 
     run_next_sweep(&mut engine).await;
@@ -1041,9 +1091,10 @@ async fn a_failed_cut_delivery_lists_that_directory_again() {
     let planned: Vec<_> = engine
         .plans
         .iter()
-        .map(|(_, plan)| (plan.cause, plan.root.clone(), plan.audience.clone()))
+        .map(|(_, plan)| (plan.cause(), plan.root().to_path_buf(), plan.recipients()))
         .collect();
-    assert_eq!(planned, [(SweepCause::Cut, new, Audience::One(connection))]);
+    let told = vec![(Recipient::One(connection), SystemTime::UNIX_EPOCH)];
+    assert_eq!(planned, [(SweepCause::Cut, new, told)]);
     run_next_sweep(&mut engine).await;
 
     assert_eq!(names(&received.recv().await.unwrap()), ["a"]);
@@ -1054,8 +1105,7 @@ async fn a_registration_sweep_that_never_ran_is_planned_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
-    engine.setup.per_directory = false;
-    engine.source = None;
+    engine.stop_in(WatchMode::Recursive);
     let (connection, _received) = registered(&fleet, &root, Takes::All);
     let registry = Arc::clone(&lock_std(&fleet.connections)[0].registry);
     engine.reconcile().await;
@@ -1077,7 +1127,7 @@ async fn a_registration_sweep_that_never_ran_is_planned_again() {
 
     let started = registry.started();
     assert!(engine.plans.iter().any(|(_, plan)| {
-        plan.cause == SweepCause::Registered
+        plan.cause() == SweepCause::Registered
             && plan
                 .since_of(connection)
                 .is_some_and(|since| since < started)
@@ -1126,12 +1176,7 @@ async fn a_stopped_lapse_sweep_owes_its_span() {
         );
         engine.plan_sweep(
             Instant::now(),
-            SweepPlan::new(
-                SweepCause::Lost,
-                root.clone(),
-                Audience::One(connection),
-                long_ago,
-            ),
+            SweepPlan::lost(root.clone(), connection, long_ago, Vec::new()),
         );
         if running {
             engine.start_sweep();
@@ -1163,8 +1208,7 @@ async fn a_lapsed_connection_hears_of_deletions_made_while_another_watched() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
-    engine.setup.per_directory = false;
-    engine.source = None;
+    engine.stop_in(WatchMode::Recursive);
     let (_watching, _unread) = registered(&fleet, &root, Takes::All);
     let (lapsing, mut received) = registered(&fleet, &root, Takes::All);
     let registry = registry_of(&fleet, lapsing);
@@ -1259,7 +1303,11 @@ async fn a_catch_up_looks_back_as_far_as_the_connection_needs() {
     let (first, _c) = registered(&fleet, &root, Takes::All);
     let enumerated = SystemTime::now() + Duration::from_hours(1);
     let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
-    engine.enumeration_started = enumerated;
+    engine
+        .watching
+        .per_directory_mut()
+        .expect("a per-directory watch")
+        .started = enumerated;
     engine.coverage.insert(
         (covered, root.clone()),
         RootCoverage::Covered { owed: None },
@@ -1317,8 +1365,7 @@ async fn a_finished_registration_sweep_marks_the_root_covered() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
-    engine.setup.per_directory = false;
-    engine.source = None;
+    engine.stop_in(WatchMode::Recursive);
     let (connection, _received) = registered(&fleet, &root, Takes::All);
     engine.reconcile().await;
     let key = (connection, root.clone());
@@ -1367,7 +1414,7 @@ async fn stopping_under_a_registration_sweep_keeps_what_it_owed() {
             owed: Some(long_ago)
         }
     );
-    assert!(!engine.coverage.contains_key(&(first, root)));
+    assert_eq!(engine.coverage[&(first, root)], RootCoverage::FirstOwed);
 }
 
 #[tokio::test]
@@ -1511,10 +1558,10 @@ async fn a_directory_cut_by_files_has_every_subdirectory_watched() {
     let (_, plan) = engine
         .plans
         .iter()
-        .find(|(_, plan)| plan.cause == SweepCause::Cut)
+        .find(|(_, plan)| plan.cause() == SweepCause::Cut)
         .expect("a cut sweep");
-    assert_eq!(plan.already.len(), MAX_SCANNED_FILES);
-    assert!(engine.watched.contains(&new.join("sub")));
+    assert_eq!(plan.already_reported(), MAX_SCANNED_FILES);
+    assert!(engine.watched_dirs().contains(&new.join("sub")));
 }
 
 /// Files the listing reported are not reported again by the cut sweep, even
@@ -1524,8 +1571,7 @@ async fn a_cut_sweep_does_not_repeat_what_the_listing_reported() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let new = appeared_with_files(&root, MAX_SCANNED_FILES + 1);
-    let (mut engine, fleet) = driven_engine(&root);
-    engine.setup.per_directory = false;
+    let (mut engine, fleet) = driven_engine_in(&root, WatchMode::Recursive);
     let (_, mut received) = registered(&fleet, &root, Takes::All);
 
     let changes = engine.scan_appeared(vec![new]).await;
@@ -1565,12 +1611,7 @@ async fn a_cut_sweep_leaves_a_loss_standing() {
     engine.couriers.get_mut(&connection).unwrap().delivery = lost;
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::new(
-            SweepCause::Cut,
-            new,
-            Audience::One(connection),
-            SystemTime::UNIX_EPOCH,
-        ),
+        SweepPlan::cut(new, CutAudience::One(connection), BTreeMap::new()),
     );
 
     run_next_sweep(&mut engine).await;
@@ -1610,7 +1651,7 @@ async fn watching_a_cut_listing_marks_the_root_partial() {
 
     engine.watch_appeared(&[(root.clone(), new)]).await;
 
-    assert!(engine.partial.contains(&root));
+    assert!(engine.partial_roots().contains(&root));
 }
 
 #[test]
@@ -1631,29 +1672,13 @@ async fn sweeps_after_a_loss_are_spaced_and_registrations_are_not() {
     engine.reconcile().await;
     engine.plans.clear();
     let before = Instant::now();
-    engine.plan_sweep(
-        before,
-        SweepPlan::new(
-            SweepCause::Rescan,
-            root.clone(),
-            Audience::All,
-            SystemTime::now(),
-        ),
-    );
+    engine.plan_sweep(before, SweepPlan::rescan(root.clone(), SystemTime::now()));
     run_next_sweep(&mut engine).await;
     let not_before = engine.not_before[&root];
     assert!(not_before >= before + SWEEP_SPACING, "{not_before:?}");
 
     let now = Instant::now();
-    engine.plan_sweep(
-        now,
-        SweepPlan::new(
-            SweepCause::Rescan,
-            root.clone(),
-            Audience::All,
-            SystemTime::now(),
-        ),
-    );
+    engine.plan_sweep(now, SweepPlan::rescan(root.clone(), SystemTime::now()));
     assert_eq!(engine.sweep_due(), Some(not_before.max(now)));
     engine.plan_sweep(
         now,
@@ -1661,7 +1686,7 @@ async fn sweeps_after_a_loss_are_spaced_and_registrations_are_not() {
     );
     assert_eq!(engine.sweep_due(), Some(now));
     let (index, _) = engine.next_sweep().unwrap();
-    assert_eq!(engine.plans[index].1.cause, SweepCause::Registered);
+    assert_eq!(engine.plans[index].1.cause(), SweepCause::Registered);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1674,7 +1699,7 @@ async fn a_partially_watched_root_is_swept_every_two_minutes() {
     engine.mark_partial(&root);
 
     let (due, plan) = &engine.plans[0];
-    assert_eq!(plan.cause, SweepCause::Partial);
+    assert_eq!(plan.cause(), SweepCause::Partial);
     assert_eq!(*due, now + PARTIAL_PERIOD);
     assert_eq!(PARTIAL_PERIOD, Duration::from_mins(2));
 }
@@ -1683,14 +1708,18 @@ async fn a_partially_watched_root_is_swept_every_two_minutes() {
 async fn directories_past_the_watch_cap_leave_the_root_partial() {
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
-    let (mut engine, _fleet) = driven_engine(&root);
-    engine.setup.max_watched_dirs = 2;
+    let (mut engine, _fleet) = driven_engine_in(
+        &root,
+        WatchMode::PerDirectory {
+            max_watched_dirs: 2,
+        },
+    );
     let directories: Vec<PathBuf> = ["", "a", "b", "c"].map(|name| root.join(name)).to_vec();
 
     engine.watch_directories(directories).await;
 
-    assert_eq!(engine.watched.len(), 2);
-    assert!(engine.partial.contains(&root));
+    assert_eq!(engine.watched_dirs().len(), 2);
+    assert!(engine.partial_roots().contains(&root));
 }
 
 #[test]
@@ -1699,3 +1728,14 @@ fn roots_inside_roots_are_watched_once() {
 
     assert_eq!(outermost(roots), ["/other", "/ws"].map(PathBuf::from));
 }
+
+mod acceptance;
+mod acceptance_pending;
+#[cfg(target_os = "linux")]
+#[path = "linux_tests.rs"]
+mod linux_tests;
+mod review_fixes;
+mod state_machine;
+
+#[cfg(unix)]
+mod baseline_acceptance;

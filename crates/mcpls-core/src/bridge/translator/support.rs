@@ -837,10 +837,12 @@ mod tests {
         use crate::lsp::LspServer;
 
         let id = ServerId::from_static("rust");
-        let translator = Translator::new().with_router(ToolRouter::catch_all([(
-            id.clone(),
-            LanguageId::from_static("rust"),
-        )]));
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                id.clone(),
+                LanguageId::from_static("rust"),
+            )]))
+            .build();
         let check = |step: &str| {
             let snap = translator.tool_support_snapshot();
             assert_ne!(
@@ -1020,8 +1022,8 @@ mod tests {
     }
 
     /// A translator routing `rust` to a server that never started for `reason`.
-    fn unstarted_translator(dir: &TempDir, reason: StartupFailure) -> Translator {
-        let mut translator = Translator::new()
+    fn unstarted_translator(dir: &TempDir, reason: StartupFailure) -> Arc<Translator> {
+        let translator = Translator::builder()
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
@@ -1029,10 +1031,11 @@ mod tests {
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("rust"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator.set_workspace_roots(
-            crate::bridge::WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
-        );
+            )]))
+            .with_workspace_roots(
+                crate::bridge::WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
+            )
+            .build();
         translator.record_startup_failures(&[startup_failure("rust", reason)]);
         translator.rebind_router_to_settled();
         translator

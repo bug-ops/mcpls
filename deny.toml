@@ -42,6 +42,9 @@ allow = ["BSL-1.0"]
 multiple-versions = "warn"
 wildcards = "allow"
 highlight = "all"
+deny = [
+    { crate = "ring", reason = "no post-quantum key exchange; use rustls with aws-lc-rs and prefer-post-quantum" },
+]
 workspace-default-features = "allow"
 external-default-features = "allow"
 

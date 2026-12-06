@@ -124,7 +124,7 @@ mod tests {
         use crate::config::McpConfig;
         use crate::mcp::{McplsServer, SubscriptionRegistry};
 
-        let translator = Arc::new(Translator::new());
+        let translator = Translator::builder().build();
         let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
         let workspace_roots = WorkspaceRoots::default();
         let subs = SubscriptionRegistry::new();

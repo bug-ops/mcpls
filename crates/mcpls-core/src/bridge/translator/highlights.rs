@@ -121,7 +121,6 @@ mod tests {
         let path = dir.path().join("a.rs");
         fs::write(&path, source).unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().into_owned();

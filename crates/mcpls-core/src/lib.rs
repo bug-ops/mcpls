@@ -60,11 +60,13 @@ mod panic_acceptance_tests;
 mod test_lsp;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod util_acceptance_tests;
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use bridge::{NotificationCache, Translator, WorkspaceRoots};
+use bridge::{NotificationCache, Translator, TranslatorBuilder, WorkspaceRoots};
 use config::{IdleStopSecs, ServerId, ToolRouter};
 pub use config::{
     ProjectConfigStatus, ProjectConfigTrust, ServerAllowlist, ServerConfig, WorkspaceTrust,
@@ -79,9 +81,12 @@ use lsp::ServerInitConfig;
 use lsp::watched_files::FileWatching;
 use mcp::SubscriptionRegistry;
 use runtime::disk_sweep::{spawn_disk_sweep, stop_disk_sweep};
-use runtime::file_watch::{spawn_file_watch, stop_file_watch};
+use runtime::file_watch::{
+    PreparedWatch, baseline_setup, prepare_file_watch, spawn_file_watch, stop_file_watch,
+};
 use runtime::idle_stop::{spawn_idle_stop, stop_idle_stop};
-use runtime::{StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
+use runtime::pump::{PumpShared, PumpWiring};
+use runtime::{EntryIndex, StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -146,11 +151,11 @@ async fn plan_off_runtime(
 /// A validated and planned run, before any server is started.
 struct Assembly {
     /// Router, expected servers and refusals are set; nothing is running.
-    translator: Translator,
+    translator: TranslatorBuilder,
     admitted: Vec<ServerInitConfig>,
     refusals: Vec<ServerSpawnFailure>,
     /// Positions in `ServerConfig::lsp_servers` that planning skipped.
-    not_applicable: BTreeSet<usize>,
+    not_applicable: BTreeSet<EntryIndex>,
     workspace_roots: WorkspaceRoots,
 }
 
@@ -181,7 +186,12 @@ async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
             .chain(&refused),
     )?;
 
-    let mut translator = Translator::new()
+    // Mark applicable servers as "expected" so a tool call that arrives while
+    // its server is still initializing gets a clear "still initializing" error
+    // (instead of "no server configured"), telling the caller to wait and retry.
+    let expected_servers: HashSet<ServerId> =
+        admitted.iter().map(|c| c.server_config().id()).collect();
+    let translator = Translator::builder()
         .with_startup_redactions(startup_redactions)
         .with_resource_limits(config.workspace.resource_limits())
         .with_workspace_trust(config.workspace_trust.clone())
@@ -193,16 +203,10 @@ async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
                 .flat_map(|server| server.file_patterns.iter().cloned()),
         )
         .with_router(router)
-        .with_indexing_ready_timeout(config.workspace.indexing_ready_timeout_seconds);
-    translator.set_workspace_roots(workspace_roots.clone());
-
-    // Mark applicable servers as "expected" so a tool call that arrives while
-    // its server is still initializing gets a clear "still initializing" error
-    // (instead of "no server configured"), telling the caller to wait and retry.
-    let expected_servers: HashSet<ServerId> =
-        admitted.iter().map(|c| c.server_config().id()).collect();
-    translator.set_expected_servers(expected_servers);
-    translator.record_refusals(&refusals);
+        .with_indexing_ready_timeout(config.workspace.indexing_ready_timeout_seconds)
+        .with_workspace_roots(workspace_roots.clone())
+        .with_expected_servers(expected_servers)
+        .with_refusals(&refusals);
 
     Ok(Assembly {
         translator,
@@ -301,12 +305,11 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     // Built here (rather than alongside `subscription_registry` below) so
     // it can be handed to the translator, which uses it to invalidate a
     // respawned server's stale cached diagnostics -- see
-    // `Translator::with_notification_cache`. Independent of `translator`
+    // `TranslatorBuilder::with_notification_cache`. Independent of `translator`
     // itself, which holds no outer lock: the pump only ever locks this
     // cache, so it never contends with a request handler running an
     // in-flight LSP round-trip.
     let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
-    let translator = translator.with_notification_cache(Arc::clone(&notification_cache));
 
     // moved, not cloned -- `config`'s last use is above
     let (project_config_status, mcp) = (config.project_config_status, config.mcp);
@@ -322,14 +325,6 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     // so cache-only handlers (e.g. `get_cached_diagnostics`, `read_resource`)
     // validate a path from their own copy without locking `translator` below.
 
-    let translator = Arc::new(translator);
-    translator.install_self();
-    let shortest_idle_bound = applicable_configs
-        .iter()
-        .filter_map(|config| config.server_config().idle_stop_seconds)
-        .map(IdleStopSecs::as_duration)
-        .min();
-    let applicable_configs = watching_configs(applicable_configs, &translator);
     // Shared across every session (one per HTTP session, or the sole stdio
     // session): each joins it on its first subscribe -- see
     // `SubscriptionRegistry`.
@@ -338,6 +333,22 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     // Cancels the pump and startup tasks; dropping `serve_with` cancels it too.
     let cancel = CancellationToken::new();
     let _cancel_on_drop = cancel.clone().drop_guard();
+
+    let pump_shared = PumpShared {
+        roles: runtime::pump::DiagnosticsRoles::default(),
+        notification_cache: Arc::clone(&notification_cache),
+        subs: subscription_registry.clone(),
+        workspace_roots: workspace_roots.clone(),
+    };
+    let shortest_idle_bound = shortest_idle_bound(&applicable_configs);
+    let prepared_watch = file_watching_wanted(&applicable_configs).then(prepare_file_watch);
+    let translator = share_translator(
+        translator,
+        &notification_cache,
+        PumpWiring::new(pump_shared.clone(), cancel.clone()),
+        prepared_watch.as_ref(),
+    );
+    let applicable_configs = watching_configs(applicable_configs, prepared_watch.as_ref());
 
     let lsp_init_handle = if applicable_configs.is_empty() {
         warn_protocol_only(if refusals.is_empty() {
@@ -354,10 +365,8 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
         Some(spawn_lsp_servers_background(
             applicable_configs,
             Arc::clone(&translator),
-            Arc::clone(&notification_cache),
-            subscription_registry.clone(),
+            pump_shared,
             cancel.clone(),
-            workspace_roots.clone(),
             max_concurrent_server_starts,
         ))
     };
@@ -368,7 +377,7 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
         &cancel,
     );
 
-    let file_watch = spawn_file_watch(&translator, &cancel);
+    let file_watch = prepared_watch.map(|watch| spawn_file_watch(&translator, watch, &cancel));
     let idle_stop = spawn_idle_stop(
         &translator,
         &subscription_registry,
@@ -409,22 +418,54 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     result
 }
 
-/// Turns file watching on when some server can be offered it, wiring every
-/// config to the translator's watch signal.
-fn watching_configs(
-    configs: Vec<ServerInitConfig>,
-    translator: &Translator,
-) -> Vec<ServerInitConfig> {
-    if !configs
+/// The shortest `idle_stop_seconds` among `configs`, when any has one.
+fn shortest_idle_bound(configs: &[ServerInitConfig]) -> Option<std::time::Duration> {
+    configs
+        .iter()
+        .filter_map(|config| config.server_config().idle_stop_seconds)
+        .map(IdleStopSecs::as_duration)
+        .min()
+}
+
+/// Completes the single-owner setup of `builder` and shares the translator.
+fn share_translator(
+    builder: TranslatorBuilder,
+    notification_cache: &Arc<Mutex<NotificationCache>>,
+    wiring: PumpWiring,
+    watch: Option<&PreparedWatch>,
+) -> Arc<Translator> {
+    let builder = builder
+        .with_notification_cache(Arc::clone(notification_cache))
+        .with_notification_wiring(Arc::new(wiring));
+    match watch {
+        Some(watch) => builder.with_file_watching(watch.wiring()),
+        None => builder,
+    }
+    .build()
+}
+
+/// Whether some server can be offered file watching.
+fn file_watching_wanted(configs: &[ServerInitConfig]) -> bool {
+    configs
         .iter()
         .any(|config| config.file_watching() == FileWatching::Enabled)
-    {
+}
+
+/// Wires every config to the watch signal of `watch`, when file watching is on.
+fn watching_configs(
+    configs: Vec<ServerInitConfig>,
+    watch: Option<&PreparedWatch>,
+) -> Vec<ServerInitConfig> {
+    let Some(watch) = watch else {
         return configs;
-    }
-    let signal = translator.enable_file_watching();
+    };
     configs
         .into_iter()
-        .map(|config| config.with_watch_signal(signal.clone()))
+        .map(|config| {
+            config
+                .with_watch_signal(watch.signal().clone())
+                .with_baseline(baseline_setup())
+        })
         .collect()
 }
 

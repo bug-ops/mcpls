@@ -1039,7 +1039,7 @@ mod pump_tests {
     /// have stalled here until the holder released the lock.
     #[tokio::test]
     async fn test_pump_makes_progress_while_translator_lock_held() {
-        let translator = Arc::new(Mutex::new(Translator::new()));
+        let translator = Arc::new(Mutex::new(Translator::builder().build()));
         let cache = make_cache();
         let subs = make_subs();
         let (tx, rx) = pump_feed();
@@ -2610,7 +2610,7 @@ mod pump_tests {
 
         let subs = make_subs();
         let server = mcp::McplsServer::new(
-            Arc::new(Translator::new()),
+            Translator::builder().build(),
             make_cache(),
             WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap(),
             subs.clone(),
@@ -2691,17 +2691,17 @@ mod pump_tests {
             let uri = bridge::resources::make_uri(&file).unwrap();
 
             let id = ServerId::from_static("rust");
-            let mut translator = Translator::new()
+            let translator = Translator::builder()
                 .with_extensions(crate::test_lsp::test_extensions())
                 .with_router(config::ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
-                )]));
-            translator.set_workspace_roots(
-                WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap(),
-            );
+                )]))
+                .with_workspace_roots(
+                    WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap(),
+                )
+                .build();
             translator.set_expected_servers(HashSet::from([id]));
-            let translator = Arc::new(translator);
 
             let subs = make_subs();
             let server = mcp::McplsServer::new(

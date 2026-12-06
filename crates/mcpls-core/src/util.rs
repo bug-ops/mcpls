@@ -3,13 +3,14 @@
 use std::borrow::Cow;
 use std::future::Future;
 use std::io::Read as _;
+use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::string::FromUtf8Error;
 use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::FutureExt as _;
 use tokio::task::JoinHandle;
@@ -798,11 +799,198 @@ pub fn lock_std<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Longest delay a deadline may be pushed out to: 30 years, which no process
+/// outlives and `Instant` arithmetic still represents.
+const FAR_FUTURE: Duration = Duration::from_hours(262_800);
+
+/// `now + after`, saturating at 30 years so an absurd configured duration
+/// cannot overflow `Instant` or end a wait at once; falls back to `now` only
+/// if even that overflows.
+pub fn deadline_after(now: tokio::time::Instant, after: Duration) -> tokio::time::Instant {
+    now.checked_add(after)
+        .or_else(|| now.checked_add(FAR_FUTURE))
+        .unwrap_or(now)
+}
+
+/// `time - by`, or the epoch (or `time` itself when already earlier) when
+/// that is not representable.
+///
+/// The result never exceeds `time`, so a lookback that overflows errs toward
+/// covering more rather than nothing.
+pub fn earlier_by(time: SystemTime, by: Duration) -> SystemTime {
+    time.checked_sub(by)
+        .unwrap_or_else(|| time.min(SystemTime::UNIX_EPOCH))
+}
+
+/// A closed enum whose variants are the members of a [`FlagSet`].
+///
+/// Implementors guarantee that [`Self::bit`] has exactly one bit set and
+/// differs per variant, so at most eight variants fit.
+pub trait Flag: Copy {
+    /// The single bit of this variant.
+    fn bit(self) -> u8;
+}
+
+/// A set of [`Flag`]s stored in one byte.
+#[derive(Debug)]
+pub struct FlagSet<F> {
+    bits: u8,
+    flags: PhantomData<fn() -> F>,
+}
+
+impl<F> Clone for FlagSet<F> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Copy for FlagSet<F> {}
+
+impl<F> Default for FlagSet<F> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<F> PartialEq for FlagSet<F> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl<F> Eq for FlagSet<F> {}
+
+impl<F> FlagSet<F> {
+    /// The set with no flag.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            bits: 0,
+            flags: PhantomData,
+        }
+    }
+
+    /// Whether no flag is set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    /// The flags in `self` or `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+            flags: PhantomData,
+        }
+    }
+
+    /// The flags in both `self` and `other`; may be empty.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & other.bits,
+            flags: PhantomData,
+        }
+    }
+
+    /// Whether any flag of `other` is set.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    /// Whether every set flag is one of `other`'s; true for the empty set.
+    #[must_use]
+    pub const fn within(self, other: Self) -> bool {
+        self.bits & !other.bits == 0
+    }
+}
+
+impl<F: Flag> FlagSet<F> {
+    /// The set holding only `flag`.
+    #[must_use]
+    pub fn of(flag: F) -> Self {
+        Self {
+            bits: flag.bit(),
+            flags: PhantomData,
+        }
+    }
+
+    /// `self` plus `flag`.
+    #[must_use]
+    pub fn with(self, flag: F) -> Self {
+        self.union(Self::of(flag))
+    }
+
+    /// Whether `flag` is set.
+    #[must_use]
+    pub fn contains(self, flag: F) -> bool {
+        self.bits & flag.bit() != 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Probe {
+        A,
+        B,
+        C,
+    }
+
+    impl Flag for Probe {
+        fn bit(self) -> u8 {
+            match self {
+                Self::A => 1,
+                Self::B => 1 << 1,
+                Self::C => 1 << 2,
+            }
+        }
+    }
+
+    #[test]
+    fn flag_bits_are_single_and_distinct() {
+        let bits = [Probe::A, Probe::B, Probe::C].map(Flag::bit);
+
+        assert!(bits.iter().all(|bit| bit.is_power_of_two()));
+        assert_eq!(bits.iter().fold(0, |all, bit| all | bit).count_ones(), 3);
+    }
+
+    #[test]
+    fn flag_set_operations_are_pure_set_algebra() {
+        let ab = FlagSet::of(Probe::A).with(Probe::B);
+        let bc = FlagSet::of(Probe::B).with(Probe::C);
+
+        assert!(ab.contains(Probe::A) && !ab.contains(Probe::C));
+        assert_eq!(ab.intersection(bc), FlagSet::of(Probe::B));
+        assert_eq!(ab.union(bc).intersection(ab), ab);
+        assert!(ab.intersects(bc));
+        assert!(!ab.intersects(FlagSet::of(Probe::C)));
+        assert!(FlagSet::of(Probe::B).within(ab));
+        assert!(!ab.within(bc));
+        assert!(FlagSet::<Probe>::empty().within(ab));
+        assert!(FlagSet::<Probe>::default().is_empty());
+        assert!(ab.intersection(FlagSet::of(Probe::C)).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_after_saturates_at_the_far_future() {
+        let now = tokio::time::Instant::now();
+
+        assert_eq!(deadline_after(now, Duration::MAX), now + FAR_FUTURE);
+    }
+
+    #[test]
+    fn earlier_by_on_a_time_before_the_epoch_never_moves_later() {
+        let before = SystemTime::UNIX_EPOCH - Duration::from_secs(5);
+
+        assert!(earlier_by(before, Duration::MAX) <= before);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn after_panic_escapes_the_panic_payload_in_the_log() {

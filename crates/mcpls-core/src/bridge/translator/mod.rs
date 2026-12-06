@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -21,8 +21,8 @@ use crate::bridge::indexing::IndexingReset;
 use crate::bridge::state::ResourceLimits;
 use crate::bridge::{DocumentOpenState, DocumentTracker, NotificationCache, WorkspaceRoots};
 use crate::config::{
-    FilePattern, IndexingReadyTimeoutSecs, LanguageId, LanguageMap, ServerId, ServerSettlement,
-    ToolKind, ToolRouter, WorkspaceTrust,
+    FilePattern, LanguageId, LanguageMap, ServerId, ServerSettlement, ToolKind, ToolRouter,
+    WorkspaceTrust,
 };
 use crate::error::{ErrorChain, ServerSpawnFailure, StartupFailure};
 use crate::lsp::{LspServer, ServerInitConfig};
@@ -32,9 +32,12 @@ use crate::util::lock_std;
 mod addressing;
 mod assist;
 mod availability;
+mod builder;
 mod call_hierarchy;
 #[cfg(test)]
 mod characterization;
+#[cfg(test)]
+mod completion_replace_range_tests;
 mod diagnostics;
 mod dto;
 mod edits;
@@ -80,6 +83,7 @@ pub use addressing::{
     ResolvedTarget, SymbolName, SymbolQuery, SymbolTarget,
 };
 pub use availability::{DiagnosticsAnswer, DiagnosticsAvailability, DiagnosticsOrigin};
+pub use builder::TranslatorBuilder;
 #[cfg(test)]
 pub use diagnostics::MAX_FAILED_PULLS_PER_STATE;
 pub use diagnostics::{
@@ -92,7 +96,7 @@ pub use enclosing::{
     EnrichmentSummary, LocationContext, NotComputedReason, ResultContext, SymbolFidelity,
     UnavailableReason,
 };
-pub use indentation::IndentationRequest;
+pub use indentation::{IndentStyle, IndentationRequest};
 pub use kind_filter::{
     CodeActionKindFilter, InvalidKindFilter, KindFilter, KindFilterField, KindFilterInput,
     RejectedKindFilter, Rejection, SymbolKindFilter,
@@ -107,7 +111,7 @@ pub use source::{ItemIndex, NavigationLocation, SourceOutcome, SourceSkipReason}
 pub use support::{
     MemberStatus, MemberSupport, NotStartedReason, RouteSupport, ToolSupportSnapshot,
 };
-pub use watching::ChangeFlush;
+pub use watching::{ChangeFlush, FileWatchWiring};
 
 /// Translator handles MCP tool calls by converting them to LSP requests.
 ///
@@ -145,10 +149,10 @@ pub struct Translator {
     /// Vanished files not yet announced to resource subscribers, bounded.
     vanished: StdMutex<VecDeque<PathBuf>>,
     /// Resource limits `document_tracker` was last built with. Kept
-    /// alongside `document_tracker` so [`Self::with_extensions`] and
-    /// [`Self::with_resource_limits`] can each rebuild the tracker from
+    /// alongside `document_tracker` so [`TranslatorBuilder::with_extensions`] and
+    /// [`TranslatorBuilder::with_resource_limits`] can each rebuild the tracker from
     /// whichever of (limits, language map) the other has already set,
-    /// regardless of call order -- see [`Self::with_resource_limits`].
+    /// regardless of call order -- see [`TranslatorBuilder::with_resource_limits`].
     resource_limits: ResourceLimits,
     /// Allowed workspace roots for path validation. Read-only after `serve()`
     /// setup, so no lock is needed.
@@ -164,7 +168,7 @@ pub struct Translator {
     /// as each server settles) never contends with an in-flight LSP round
     /// trip.
     router: Arc<StdMutex<Arc<ToolRouter>>>,
-    /// The routing table as installed by [`Self::with_router`], before any
+    /// The routing table as installed by [`TranslatorBuilder::with_router`], before any
     /// route to a server that failed to start is dropped. Read-only
     /// afterwards: the active `router` is derived from it on every
     /// settlement, and it lets a failed lookup be traced back to the server
@@ -172,29 +176,30 @@ pub struct Translator {
     configured_router: Arc<ToolRouter>,
     /// Diagnostics cache, shared with `serve_with`'s notification pump.
     ///
-    /// `None` for a `Translator` built without [`Self::with_notification_cache`]
+    /// `None` for a `Translator` built without [`TranslatorBuilder::with_notification_cache`]
     /// (e.g. most unit tests). When present, [`Self::respawn_if_dead`] uses
     /// it to invalidate a respawned server's stale cached diagnostics --
     /// see that method's docs for why that matters.
     notification_cache: Option<Arc<Mutex<NotificationCache>>>,
-    /// How to re-start a diagnostics pump for a restarted server. Installed
-    /// once initialization has registered the initial pumps; until then a
-    /// manual restart reports the server as still initializing.
-    wiring: OnceLock<Arc<dyn NotificationWiring>>,
+    /// How to re-start a diagnostics pump for a restarted server. `None` for
+    /// a translator that never starts servers (doctor, most unit tests); an
+    /// on-demand start or a restart then reports it cannot run.
+    wiring: Option<Arc<dyn NotificationWiring>>,
     /// Raised when the set of connections wanting file changes changes;
-    /// unset while file watching is off.
-    watch_signal: OnceLock<crate::lsp::watched_files::WatchSignal>,
-    /// This translator, for the tasks that start and stop servers.
-    myself: OnceLock<Weak<Self>>,
+    /// `None` while file watching is off.
+    watch_signal: Option<crate::lsp::watched_files::WatchSignal>,
+    /// This translator, for the tasks that start and stop servers; set by
+    /// [`TranslatorBuilder::build`], the only constructor.
+    myself: Weak<Self>,
     /// On-demand starts and idle stops in flight.
     transitions: TaskTracker,
     /// Cancels the transitions that outlive the shutdown grace.
     abort_transitions: CancellationToken,
     /// How a request flushes pending file changes before it is sent.
-    change_flush: OnceLock<Arc<dyn ChangeFlush>>,
+    change_flush: Option<Arc<dyn ChangeFlush>>,
     /// Bound `Self::wait_for_indexing_ready` waits for a routed server to
     /// report indexing readiness. Defaults to `navigation::INDEXING_READY_TIMEOUT`;
-    /// overridable via [`Self::with_indexing_ready_timeout`], wired from
+    /// overridable via [`TranslatorBuilder::with_indexing_ready_timeout`], wired from
     /// `workspace.indexing_ready_timeout_seconds` in `mcpls.toml` (#424).
     indexing_ready_timeout: std::time::Duration,
     /// How long after `initialized` the first settled request is held back.
@@ -205,17 +210,32 @@ pub struct Translator {
 }
 
 impl Translator {
-    /// Create a new translator.
+    /// Starts building a translator.
     ///
-    /// Starts with an empty router: nothing is routable until [`Self::with_router`]
-    /// installs one, which matches having no servers registered.
+    /// The builder is the only way to obtain a [`Translator`]: it ends in an
+    /// [`Arc`] whose self handle is set at construction, so a started server
+    /// can always reach its translator.
     ///
-    /// Also starts with no workspace roots, which makes every path-taking
-    /// operation fail closed with `Error::NoWorkspaceRoots` -- embedders
-    /// MUST call [`Self::set_workspace_roots`] before serving any
-    /// path-taking request.
-    #[must_use]
-    pub fn new() -> Self {
+    /// A builder with no workspace roots makes every path-taking operation
+    /// fail closed with `Error::NoWorkspaceRoots` -- embedders MUST call
+    /// [`TranslatorBuilder::with_workspace_roots`] before serving any
+    /// path-taking request. Likewise nothing is routable until
+    /// [`TranslatorBuilder::with_router`] installs a router.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcpls_core::bridge::Translator;
+    ///
+    /// let translator = Translator::builder().build();
+    /// assert!(translator.open_document_paths().is_empty());
+    /// ```
+    pub fn builder() -> TranslatorBuilder {
+        TranslatorBuilder::new()
+    }
+
+    /// A translator with nothing configured and no self handle yet.
+    fn unshared() -> Self {
         Self {
             servers: StdMutex::new(Servers::default()),
             phase: StdMutex::new(Phase::default()),
@@ -234,81 +254,16 @@ impl Translator {
             router: Arc::new(StdMutex::new(Arc::new(ToolRouter::default()))),
             configured_router: Arc::new(ToolRouter::default()),
             notification_cache: None,
-            wiring: OnceLock::new(),
-            watch_signal: OnceLock::new(),
-            change_flush: OnceLock::new(),
-            myself: OnceLock::new(),
+            wiring: None,
+            watch_signal: None,
+            change_flush: None,
+            myself: Weak::new(),
             transitions: TaskTracker::new(),
             abort_transitions: CancellationToken::new(),
             indexing_ready_timeout: navigation::INDEXING_READY_TIMEOUT,
             cold_window: positioned::COLD_WINDOW,
             workspace_trust: WorkspaceTrust::default(),
         }
-    }
-
-    /// Set the workspace roots for path validation.
-    ///
-    /// Only called during single-owner setup, before the translator is
-    /// shared, so this replaces the roots wholesale rather than locking.
-    ///
-    /// Mandatory for any embedder that will serve path-taking requests:
-    /// leaving `roots` empty (or never calling this) makes every such
-    /// operation reject with `Error::NoWorkspaceRoots` instead of allowing
-    /// unrestricted access.
-    pub fn set_workspace_roots(&mut self, roots: WorkspaceRoots) {
-        self.workspace_roots = roots;
-    }
-
-    /// Give the translator a handle to the shared diagnostics cache, so the
-    /// respawn path can invalidate a respawned server's stale entries.
-    ///
-    /// Only called during single-owner setup (mirrors [`Self::with_router`]),
-    /// before the translator is shared -- `serve_with` passes the same
-    /// `Arc<Mutex<NotificationCache>>` used by the notification pump tasks.
-    #[must_use]
-    pub fn with_notification_cache(mut self, cache: Arc<Mutex<NotificationCache>>) -> Self {
-        self.notification_cache = Some(cache);
-        self
-    }
-
-    /// Give the translator the secrets of every configured server.
-    ///
-    /// Only called during single-owner setup, before the translator is shared.
-    #[must_use]
-    pub(crate) fn with_startup_redactions(mut self, redactions: Arc<Redactions>) -> Self {
-        self.startup_redactions = redactions;
-        self
-    }
-
-    /// Override the bound `Self::wait_for_indexing_ready` waits for a routed
-    /// server to report indexing readiness, in place of the built-in
-    /// `navigation::INDEXING_READY_TIMEOUT` default.
-    ///
-    /// Only called during single-owner setup (mirrors [`Self::with_notification_cache`]),
-    /// before the translator is shared. `serve()` wires this from
-    /// `workspace.indexing_ready_timeout_seconds`, whose type already bounds it.
-    #[must_use]
-    pub const fn with_indexing_ready_timeout(mut self, timeout: IndexingReadyTimeoutSecs) -> Self {
-        self.indexing_ready_timeout = timeout.as_duration();
-        self
-    }
-
-    /// Replaces [`positioned::COLD_WINDOW`], which tests that do not measure
-    /// it set to zero.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn with_cold_window(mut self, window: std::time::Duration) -> Self {
-        self.cold_window = window;
-        self
-    }
-
-    /// Sets the workspace trust mode.
-    ///
-    /// Only called during single-owner setup, before the translator is shared.
-    #[must_use]
-    pub(crate) fn with_workspace_trust(mut self, trust: WorkspaceTrust) -> Self {
-        self.workspace_trust = trust;
-        self
     }
 
     /// Mark the set of servers that are expected (configured + applicable)
@@ -324,18 +279,6 @@ impl Translator {
     /// Clear the expected-servers set (e.g. after background init failed).
     pub fn clear_expected_servers(&self) {
         lock_std(&self.servers).clear_expected();
-    }
-
-    /// Install the per-tool routing table built from the applicable configs.
-    ///
-    /// Only called during single-owner setup, before the translator is
-    /// shared, so this replaces the `Arc`-wrapped router wholesale.
-    #[must_use]
-    pub fn with_router(mut self, router: ToolRouter) -> Self {
-        let router = Arc::new(router);
-        self.configured_router = Arc::clone(&router);
-        self.router = Arc::new(StdMutex::new(router));
-        self
     }
 
     /// Remember why each of `failures` never registered, so later tool calls
@@ -563,10 +506,10 @@ impl Translator {
     /// Rebuilds `document_tracker` from `self.resource_limits` and
     /// `self.language_map`, whatever the two are currently set to.
     ///
-    /// Called by every builder that touches either input ([`Self::with_extensions`],
-    /// [`Self::with_resource_limits`]), so each one only needs to set its own
+    /// Called by every builder that touches either input ([`TranslatorBuilder::with_extensions`],
+    /// [`TranslatorBuilder::with_resource_limits`]), so each one only needs to set its own
     /// field and call this -- it always reads *both* current values, so the
-    /// builders remain order-independent (see [`Self::with_resource_limits`])
+    /// builders remain order-independent (see [`TranslatorBuilder::with_resource_limits`])
     /// without each one needing to know the other's field. A future builder
     /// that adds a third tracker input should follow the same pattern:
     /// update its own field, then call this.
@@ -575,48 +518,6 @@ impl Translator {
             self.resource_limits,
             (*self.language_map).clone(),
         ));
-    }
-
-    /// Configure the `file_patterns` reported by no-server-for-language errors.
-    ///
-    /// Only called during single-owner setup, before the translator is shared.
-    #[must_use]
-    pub fn with_file_patterns(mut self, patterns: impl IntoIterator<Item = FilePattern>) -> Self {
-        self.file_patterns = patterns.into_iter().collect();
-        self
-    }
-
-    /// Configure the file extension and name mappings.
-    ///
-    /// This method sets the language map and updates the document tracker
-    /// to use the same mappings for language detection. A plain
-    /// extension-to-language `HashMap` is accepted too.
-    ///
-    /// Only called during single-owner setup, before the translator is
-    /// shared, so this replaces the `Arc`-wrapped fields wholesale.
-    #[must_use]
-    pub fn with_extensions(mut self, language_map: impl Into<LanguageMap>) -> Self {
-        self.language_map = Arc::new(language_map.into());
-        self.rebuild_document_tracker();
-        self
-    }
-
-    /// Configure resource limits (max open documents, max file size) for the
-    /// document tracker.
-    ///
-    /// Only called during single-owner setup, before the translator is
-    /// shared. This builder and [`Self::with_extensions`] may be called in
-    /// either order -- each rebuilds `document_tracker` from *both* of
-    /// `self.resource_limits`/`self.language_map`'s current values,
-    /// instead of one of them starting fresh from
-    /// `ResourceLimits::default()`/an empty language map, which previously
-    /// meant whichever builder ran last silently discarded the other's
-    /// effect.
-    #[must_use]
-    pub fn with_resource_limits(mut self, limits: ResourceLimits) -> Self {
-        self.resource_limits = limits;
-        self.rebuild_document_tracker();
-        self
     }
 
     /// Test-only: register a bare LSP client under its routing identity, next
@@ -789,15 +690,6 @@ async fn join_shutdown_tasks(
     }
 }
 
-impl Default for Translator {
-    /// Same as [`Translator::new`]: no workspace roots configured, so every
-    /// path-taking operation fails closed with `Error::NoWorkspaceRoots`
-    /// until [`Translator::set_workspace_roots`] is called.
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// A merged redaction set and the per-client sets it was built from.
 #[derive(Debug)]
 struct MergedRedactions {
@@ -870,7 +762,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_text_redactions_follow_live_clients_across_respawn() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         assert!(translator.server_text_redactions().is_empty());
 
         let (a, _fake_a, _lanes_a) = crate::test_lsp::fake_lsp_client_with_redactions(
@@ -899,7 +791,7 @@ mod tests {
     async fn test_server_text_redactions_are_cached_and_do_not_relog() {
         use tracing_subscriber::prelude::*;
 
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let (a, _fake_a, _lanes_a) = crate::test_lsp::fake_lsp_client_with_redactions(
             Redactions::new([("A_TOKEN".to_owned(), "alpha-secret-111".to_owned())]),
         );
@@ -927,7 +819,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_server_complete_fills_all_maps_under_init_config_id() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let config = crate::config::LspServerConfig::rust_analyzer();
         let id = config.id();
         translator.register_server_complete(crate::lsp::fake_lsp_server_with_config(config));
@@ -942,8 +834,9 @@ mod tests {
     fn test_diagnostics_role_is_authoritative_only_for_the_diagnostics_route() {
         let owner = named_config("owner", "rust", None);
         let other = named_config("other", "rust", Some(vec![ToolKind::Hover]));
-        let translator =
-            Translator::new().with_router(ToolRouter::from_configs([&owner, &other]).unwrap());
+        let translator = Translator::builder()
+            .with_router(ToolRouter::from_configs([&owner, &other]).unwrap())
+            .build();
         let rust = LanguageId::from_static("rust");
 
         assert_eq!(
@@ -1024,8 +917,9 @@ mod tests {
             batch.rebind_to_registered(&registered);
 
             for order in orders {
-                let translator =
-                    Translator::new().with_router(ToolRouter::from_configs(&configs).unwrap());
+                let translator = Translator::builder()
+                    .with_router(ToolRouter::from_configs(&configs).unwrap())
+                    .build();
                 translator.set_expected_servers(
                     configs
                         .iter()
@@ -1086,9 +980,10 @@ mod tests {
             Some(vec![ToolKind::Hover, ToolKind::Diagnostics]),
         );
         let c = named_config("c", "rust", None);
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::from_configs([&x, &c]).unwrap());
+            .with_router(ToolRouter::from_configs([&x, &c]).unwrap())
+            .build();
         translator.set_expected_servers([x.id(), c.id()].into_iter().collect());
         let path = PathBuf::from("/ws/main.rs");
         let logs = CapturedLogs::default();
@@ -1138,9 +1033,10 @@ mod tests {
             named_config("a", "rust", Some(vec![ToolKind::Hover])),
             named_config("b", "rust", None),
         ];
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::from_configs(&configs).unwrap());
+            .with_router(ToolRouter::from_configs(&configs).unwrap())
+            .build();
         translator.set_expected_servers(
             configs
                 .iter()
@@ -1176,9 +1072,10 @@ mod tests {
             named_config("a", "rust", Some(vec![ToolKind::Hover])),
             named_config("b", "rust", None),
         ];
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::from_configs(&configs).unwrap());
+            .with_router(ToolRouter::from_configs(&configs).unwrap())
+            .build();
         translator.set_expected_servers(
             configs
                 .iter()
@@ -1206,7 +1103,7 @@ mod tests {
     async fn test_init_panic_during_a_restart_does_not_fail_or_drop_the_restarting_server() {
         let config = crate::config::LspServerConfig::rust_analyzer();
         let id = config.id();
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator
             .register_server_complete(crate::lsp::fake_lsp_server_with_config(config.clone()));
         let lock_before = translator.respawn_lock(&id);
@@ -1232,7 +1129,9 @@ mod tests {
             named_config("b", "python", None),
             named_config("c", "typescript", None),
         ];
-        let translator = Translator::new().with_router(ToolRouter::from_configs(&configs).unwrap());
+        let translator = Translator::builder()
+            .with_router(ToolRouter::from_configs(&configs).unwrap())
+            .build();
         translator.set_expected_servers(
             configs
                 .iter()
@@ -1273,12 +1172,13 @@ mod tests {
     async fn test_settle_after_init_panic_turns_initializing_into_startup_failure() {
         let config = crate::config::LspServerConfig::rust_analyzer();
         let id = config.id();
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.set_expected_servers(HashSet::from([id.clone()]));
         let path = PathBuf::from("/ws/main.rs");
         let before = translator
@@ -1306,12 +1206,13 @@ mod tests {
     async fn test_settle_after_init_panic_keeps_registered_server_routable() {
         let config = crate::config::LspServerConfig::rust_analyzer();
         let id = config.id();
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
-            )]));
+            )]))
+            .build();
         translator.set_expected_servers(HashSet::from([id.clone()]));
         translator
             .register_server_complete(crate::lsp::fake_lsp_server_with_config(config.clone()));
@@ -1329,7 +1230,7 @@ mod tests {
 
     #[test]
     fn test_record_startup_failures_orders_listing_by_server_id() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let failure = |id: &str| ServerSpawnFailure {
             server_id: ServerId::new(id).unwrap(),
             language_id: LanguageId::new(id).unwrap(),
@@ -1360,22 +1261,24 @@ mod tests {
 
     #[test]
     fn test_translator_new() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         assert!(translator.workspace_roots.is_empty());
         assert_eq!(translator.registered_server_count(), 0);
     }
 
     #[test]
-    fn test_set_workspace_roots() {
-        let mut translator = Translator::new();
+    fn test_with_workspace_roots() {
+        let translator = Translator::builder();
         let roots = vec![PathBuf::from("/test/root1"), PathBuf::from("/test/root2")];
-        translator.set_workspace_roots(WorkspaceRoots::for_test(roots.clone(), Vec::new()));
+        let translator = translator
+            .with_workspace_roots(WorkspaceRoots::for_test(roots.clone(), Vec::new()))
+            .build();
         assert_eq!(translator.workspace_roots.canonical(), roots);
     }
 
     #[test]
     fn test_register_server() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
 
         // Initial state: no servers registered
         assert_eq!(translator.registered_server_count(), 0);
@@ -1394,7 +1297,7 @@ mod tests {
     /// rather than blocking (e.g. on a `JoinSet` that's never populated).
     #[tokio::test]
     async fn test_shutdown_servers_empty_registry_returns_promptly() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
 
         let result =
             tokio::time::timeout(Duration::from_secs(1), translator.shutdown_servers()).await;
@@ -1414,7 +1317,7 @@ mod tests {
     /// non-responsive servers.
     #[tokio::test]
     async fn test_shutdown_servers_drains_registered_servers() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.register_server(
             ServerId::from_static("server-a"),
             crate::lsp::fake_lsp_server(),
@@ -1453,10 +1356,12 @@ mod tests {
         let lang = LanguageMap::default().detect(&path);
         let id = ServerId::from(lang.clone());
 
-        let translator = Translator::new().with_router(ToolRouter::catch_all([(
-            id.clone(),
-            LanguageId::new(lang).unwrap(),
-        )]));
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all([(
+                id.clone(),
+                LanguageId::new(lang).unwrap(),
+            )]))
+            .build();
         let mut expected = HashSet::new();
         expected.insert(id);
         translator.set_expected_servers(expected);
@@ -1482,7 +1387,7 @@ mod tests {
             LanguageId::from_static("customlang"),
         );
 
-        let translator = Translator::new().with_extensions(extension_map);
+        let translator = Translator::builder().with_extensions(extension_map).build();
 
         assert_eq!(translator.language_map.detect(Path::new("a.nu")), "nushell");
         assert_eq!(
@@ -1505,9 +1410,10 @@ mod tests {
             max_documents: DocumentLimit::new(1),
             max_file_size: SizeLimit::UNLIMITED,
         };
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_resource_limits(limits)
-            .with_extensions(LanguageMap::default());
+            .with_extensions(LanguageMap::default())
+            .build();
 
         let dir = TempDir::new().unwrap();
         let path_a = dir.path().join("a.rs");
@@ -1542,7 +1448,7 @@ mod tests {
     /// `with_resource_limits` called *after* `with_extensions` (the reverse
     /// of `serve()`'s order) must still reach `document_tracker` -- the two
     /// builders must not clobber each other regardless of call order. See
-    /// `Translator::with_resource_limits`'s docs.
+    /// `TranslatorBuilder::with_resource_limits`'s docs.
     ///
     /// Uses a non-empty extension map (unlike the "before" test above) and
     /// asserts it survived `with_resource_limits`'s rebuild by checking the
@@ -1557,12 +1463,13 @@ mod tests {
             max_documents: DocumentLimit::new(1),
             max_file_size: SizeLimit::UNLIMITED,
         };
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
             )]))
-            .with_resource_limits(limits);
+            .with_resource_limits(limits)
+            .build();
 
         let dir = TempDir::new().unwrap();
         let path_a = dir.path().join("a.rs");
@@ -1611,8 +1518,9 @@ mod tests {
     #[test]
     fn test_record_refusals_without_refusals_leaves_translator_untouched() {
         let config = crate::config::LspServerConfig::rust_analyzer();
-        let translator =
-            Translator::new().with_router(ToolRouter::from_configs([&config]).unwrap());
+        let translator = Translator::builder()
+            .with_router(ToolRouter::from_configs([&config]).unwrap())
+            .build();
         let before = translator.router_snapshot();
 
         translator.record_refusals(&[]);
@@ -1624,9 +1532,10 @@ mod tests {
     #[test]
     fn test_refused_server_without_catch_all_reports_the_refusal() {
         let config = crate::config::LspServerConfig::rust_analyzer();
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::from_configs([&config]).unwrap());
+            .with_router(ToolRouter::from_configs([&config]).unwrap())
+            .build();
 
         translator.record_refusals(&[refusal_of(&config)]);
 
@@ -1644,9 +1553,10 @@ mod tests {
     async fn test_refused_explicit_server_leaves_allowed_catch_all_serving() {
         let explicit = named_config("explicit", "rust", Some(vec![ToolKind::Hover]));
         let catch_all = named_config("allowed", "rust", None);
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::from_configs([&explicit, &catch_all]).unwrap());
+            .with_router(ToolRouter::from_configs([&explicit, &catch_all]).unwrap())
+            .build();
         translator.set_expected_servers(HashSet::from([catch_all.id()]));
 
         translator.record_refusals(&[refusal_of(&explicit)]);

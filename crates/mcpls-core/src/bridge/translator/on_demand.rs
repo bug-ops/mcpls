@@ -5,6 +5,7 @@
 //! leaves its slot running or dormant on every exit path, so a panic or an
 //! aborted task can never strand it.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,43 +28,20 @@ use crate::error::{
     Error, ErrorChain, OnDemandFailure, Result, ServerSpawnFailure, StartupFailure,
 };
 use crate::lsp::{ExitGrace, ServerInitConfig};
-use crate::util::{catch_panic, lock_std};
+use crate::util::{catch_panic, deadline_after, lock_std};
 
 /// Longest shutdown waits for starts and stops in flight before aborting them.
 const TRANSITION_GRACE: Duration = crate::lsp::SHUTDOWN_TIMEOUT;
 
-/// Holds a slot in transition until the transition decides its state.
-struct TransitionGuard {
+/// What a transition leaves behind unless it is finished.
+struct Transition {
     translator: Arc<Translator>,
     id: ServerId,
     kind: TransitionKind,
     sender: watch::Sender<TransitionState>,
-    settled: bool,
 }
 
-impl TransitionGuard {
-    const fn new(
-        translator: Arc<Translator>,
-        id: ServerId,
-        kind: TransitionKind,
-        sender: watch::Sender<TransitionState>,
-    ) -> Self {
-        Self {
-            translator,
-            id,
-            kind,
-            sender,
-            settled: false,
-        }
-    }
-
-    /// Ends the transition with `state`, whose slot is already settled.
-    fn finish(mut self, state: TransitionState) {
-        self.settled = true;
-        // No waiter is not an error.
-        self.sender.send_replace(state);
-    }
-
+impl Transition {
     fn restore(&self) {
         let cause = match self.kind {
             TransitionKind::Starting => DormantCause::NotStarted,
@@ -71,14 +49,10 @@ impl TransitionGuard {
         };
         lock_std(&self.translator.servers).restore_dormant(&self.id, cause);
     }
-}
 
-impl Drop for TransitionGuard {
-    fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        // Waiters see the sender close and report the start as failed.
+    /// Runs when the guard drops unfinished; waiters see the sender close and
+    /// report the start as failed.
+    fn abandon(self) {
         self.restore();
         if self.kind == TransitionKind::Starting {
             self.translator.record_respawn_failure(&self.id);
@@ -86,16 +60,40 @@ impl Drop for TransitionGuard {
     }
 }
 
-impl Translator {
-    /// Lets the translator spawn tasks that outlive the request that needs
-    /// them. Call once, on the shared translator, before any server can
-    /// start on demand.
-    pub(crate) fn install_self(self: &Arc<Self>) {
-        if self.myself.set(Arc::downgrade(self)).is_err() {
-            debug!("translator already installed");
-        }
+/// Holds a slot in transition until the transition decides its state.
+struct TransitionGuard(DropGuard<Transition, fn(Transition)>);
+
+impl TransitionGuard {
+    fn new(
+        translator: Arc<Translator>,
+        id: ServerId,
+        kind: TransitionKind,
+        sender: watch::Sender<TransitionState>,
+    ) -> Self {
+        Self(DropGuard::new(
+            Transition {
+                translator,
+                id,
+                kind,
+                sender,
+            },
+            Transition::abandon,
+        ))
     }
 
+    /// Ends the transition with `state`, whose slot is already settled.
+    fn finish(self, state: TransitionState) {
+        let transition = DropGuard::dismiss(self.0);
+        // No waiter is not an error.
+        transition.sender.send_replace(state);
+    }
+
+    fn restore(&self) {
+        self.0.restore();
+    }
+}
+
+impl Translator {
     /// Registers `config` as a server that starts on demand.
     pub(crate) async fn register_dormant(&self, config: ServerInitConfig) {
         let id = config.server_config().id();
@@ -111,8 +109,7 @@ impl Translator {
 
     /// When a request that starts a server gives up waiting for it.
     pub(super) fn on_demand_deadline(&self) -> Instant {
-        let now = Instant::now();
-        now.checked_add(self.indexing_ready_timeout).unwrap_or(now)
+        deadline_after(Instant::now(), self.indexing_ready_timeout)
     }
 
     /// Starts the dormant server `id`, or waits for the start or stop in
@@ -188,10 +185,14 @@ impl Translator {
             return Err(initializing());
         }
         // Before the slot changes: without wiring the server could not push.
-        let (Some(wiring), Some(myself)) = (
-            self.wiring.get().cloned(),
-            self.myself.get().and_then(std::sync::Weak::upgrade),
-        ) else {
+        let Some(wiring) = self.wiring.clone() else {
+            return Err(self.failed_to_start(
+                id,
+                StartupFailure::OnDemandStartFailed(OnDemandFailure::NotWired),
+            ));
+        };
+        // Only empty while the translator is being dropped.
+        let Some(myself) = self.myself.upgrade() else {
             return Err(initializing());
         };
         if backoff == BackoffPolicy::Honor
@@ -281,7 +282,7 @@ impl Translator {
         if self.is_shutting_down() {
             return Vec::new();
         }
-        let Some(myself) = self.myself.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(myself) = self.myself.upgrade() else {
             return Vec::new();
         };
         let candidates = lock_std(&self.servers).begin_stops(is_past_idle_bound);
@@ -449,12 +450,13 @@ mod tests {
     }
 
     fn translator(wired: bool) -> Arc<Translator> {
-        let translator = Arc::new(Translator::new());
-        translator.install_self();
+        let builder = Translator::builder();
         if wired {
-            translator.install_wiring(Arc::new(NoopWiring::default()));
+            builder.with_notification_wiring(Arc::new(NoopWiring::default()))
+        } else {
+            builder
         }
-        translator
+        .build()
     }
 
     async fn dormant(translator: &Translator) -> ServerId {
@@ -478,7 +480,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_wiring_a_call_is_initializing_and_the_server_stays_dormant() {
+    async fn without_wiring_a_call_fails_as_not_wired_and_the_server_stays_dormant() {
         let translator = translator(false);
         let id = dormant(&translator).await;
 
@@ -487,7 +489,14 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_matches!(error, Error::ServerInitializing { .. });
+        assert_matches!(
+            error,
+            Error::ServerFailedToStart(failure)
+                if matches!(
+                    failure.reason,
+                    StartupFailure::OnDemandStartFailed(OnDemandFailure::NotWired)
+                )
+        );
         assert_eq!(idle_state(&translator, &id), Some(IdleState::Dormant));
     }
 
@@ -554,7 +563,7 @@ mod tests {
         )
         .finish(TransitionState::Started);
 
-        assert!(matches!(*done.borrow(), TransitionState::Started));
+        assert_matches!(*done.borrow(), TransitionState::Started);
         assert_eq!(idle_state(&translator, &id), Some(IdleState::Starting));
         assert!(translator.respawn_backoff_remaining(&id).is_none());
     }
@@ -595,10 +604,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_lease_or_a_respawn_in_flight_prevents_an_idle_stop() {
-        let translator = translator(false);
         let wiring = NoopWiring::default();
         let announced = Arc::clone(&wiring.announced);
-        translator.install_wiring(Arc::new(wiring));
+        let translator = Translator::builder()
+            .with_notification_wiring(Arc::new(wiring))
+            .build();
         let id = idle_server(&translator);
         assert_eq!(translator.stop_idle_servers().await.len(), 0);
         tokio::time::advance(Duration::from_secs(61)).await;
@@ -737,14 +747,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_dormant_route_reads_as_not_started_and_never_as_failed() {
-        let translator = Arc::new(
-            Translator::new()
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_router(ToolRouter::from_configs([&unstartable()]).unwrap()),
-        );
+        let translator = Translator::builder()
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_router(ToolRouter::from_configs([&unstartable()]).unwrap())
+            .build();
         dormant(&translator).await;
 
         let route = translator.diagnostics_route_for_path(std::path::Path::new("/ws/main.rs"));

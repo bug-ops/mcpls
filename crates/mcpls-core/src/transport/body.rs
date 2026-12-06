@@ -1,6 +1,7 @@
 //! Request-body wrappers for the HTTP transport.
 
 use super::config::HeaderReadTimeout;
+use crate::util::deadline_after;
 
 /// Shortest total time a request body may take, whatever the configured
 /// `header_read_timeout` is.
@@ -100,7 +101,7 @@ pub(super) async fn enforce_body_inactivity(
             inner: body,
             timeout: timeout.get(),
             sleep: Box::pin(tokio::time::sleep(timeout.get())),
-            total: Box::pin(tokio::time::sleep_until(super::saturating_deadline(
+            total: Box::pin(tokio::time::sleep_until(deadline_after(
                 tokio::time::Instant::now(),
                 body_deadline(timeout),
             ))),

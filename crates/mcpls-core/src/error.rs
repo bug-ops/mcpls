@@ -272,6 +272,9 @@ pub enum OnDemandFailure {
     Failed(Arc<Error>),
     /// The start ended without a result, as after a panic.
     Ended,
+    /// The translator was built without notification wiring, so it can never
+    /// start a server; a later call fails the same way.
+    NotWired,
 }
 
 impl fmt::Display for StartupFailure {
@@ -288,6 +291,9 @@ impl fmt::Display for StartupFailure {
             Self::OnDemandStartFailed(OnDemandFailure::Ended) => {
                 f.write_str("the start ended unexpectedly (see the mcpls log)")
             }
+            Self::OnDemandStartFailed(OnDemandFailure::NotWired) => f.write_str(
+                "this translator has no notification wiring, so it cannot start servers",
+            ),
         }
     }
 }
@@ -368,7 +374,9 @@ impl fmt::Display for FailedToStart<'_> {
                 "LSP server '{id}' for language '{language}' failed to start: {reason}; a later \
                  call tries again"
             ),
-            reason @ (StartupFailure::Spawn(_) | StartupFailure::InitTaskPanicked) => write!(
+            reason @ (StartupFailure::Spawn(_)
+            | StartupFailure::InitTaskPanicked
+            | StartupFailure::OnDemandStartFailed(OnDemandFailure::NotWired)) => write!(
                 f,
                 "LSP server '{id}' for language '{language}' failed to start: {reason}; restart \
                  mcpls after fixing it (startup failures are not retried)"

@@ -23,7 +23,7 @@ use super::routing::{
     Capability, FanOutMembers, FileLocalCapability, IndexingGate, MemberPresence, PreparedDocument,
     WorkspaceRouteLookup, is_untrusted_refusal, lookup_workspace_route, workspace_fan_out_members,
 };
-use crate::bridge::{ClientPath, Indexed};
+use crate::bridge::{ClientPath, Indexed, IndexingSignal, disclosing};
 use crate::config::{ServerId, ToolKind};
 use crate::error::{Error, Result, ServerSpawnFailure};
 use crate::util::lock_std;
@@ -473,12 +473,16 @@ impl Translator {
             return Err(MemberFailure::CapabilityNotAdvertised(error));
         }
         self.flush_changes(&client).await;
-        let before = self.sample_indexing(id).await;
-        let response = budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, params)
-            .await
-            .map_err(MemberFailure::from_request_error)?;
-        let after = self.sample_indexing(id).await;
-        Ok(Indexed::new(response, before.union(after)))
+        let (response, indexing) = disclosing::<IndexingSignal, _>(
+            self.notification_cache.as_deref(),
+            Some(id),
+            budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, params),
+        )
+        .await;
+        Ok(Indexed::new(
+            response.map_err(MemberFailure::from_request_error)?,
+            indexing,
+        ))
     }
 
     /// The server a workspace symbol search goes to.
@@ -989,7 +993,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_workspace_symbol_forgets_documents_whose_file_is_gone() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator
             .document_tracker()
             .open(
@@ -1010,7 +1014,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_workspace_symbol_no_server() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         let result = translator
             .handle_workspace_symbol(WorkspaceQuery::new("test").unwrap(), None, 100)
             .await;
@@ -1024,7 +1028,7 @@ mod tests {
     /// "still initializing" instead of the misleading "no server configured".
     #[tokio::test]
     async fn test_handle_workspace_symbol_reports_initializing_when_expected_but_not_registered() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.set_expected_servers(HashSet::from([ServerId::from_static("pyright")]));
 
         let result = translator
@@ -1037,7 +1041,7 @@ mod tests {
     /// failures instead of "no server configured".
     #[tokio::test]
     async fn test_handle_workspace_symbol_reports_startup_failures() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.record_startup_failures(&[crate::error::ServerSpawnFailure {
             server_id: ServerId::from_static("pyright"),
             language_id: LanguageId::from_static("python"),
@@ -1069,7 +1073,7 @@ mod tests {
         let router = ToolRouter::from_configs([&live, &failing]).unwrap();
         let failing_id = ServerId::from_static("failing");
 
-        let translator = Translator::new().with_router(router);
+        let translator = Translator::builder().with_router(router).build();
         translator.record_startup_failures(&[crate::error::ServerSpawnFailure {
             server_id: failing_id.clone(),
             language_id: LanguageId::from_static("rust"),
@@ -1091,7 +1095,7 @@ mod tests {
     /// A server still expected to register wins over a recorded failure.
     #[tokio::test]
     async fn test_handle_workspace_symbol_initializing_wins_over_recorded_failure() {
-        let translator = Translator::new();
+        let translator = Translator::builder().build();
         translator.set_expected_servers(HashSet::from([ServerId::from_static("pyright")]));
         translator.record_startup_failures(&[crate::error::ServerSpawnFailure {
             server_id: ServerId::from_static("other"),
@@ -1133,7 +1137,7 @@ mod tests {
             client_file_watching: None,
         }];
         let router = ToolRouter::from_configs(&configs).unwrap();
-        let translator = Translator::new().with_router(router);
+        let translator = Translator::builder().with_router(router).build();
 
         let result = translator
             .handle_workspace_symbol(WorkspaceQuery::new("test").unwrap(), None, 100)
@@ -1169,7 +1173,6 @@ mod tests {
         let path_str = path.to_string_lossy().to_string();
         let uri = Url::from_file_path(&path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1241,7 +1244,6 @@ mod tests {
         let path_str = path.to_string_lossy().to_string();
         let outside_uri = "file:///outside/workspace/does-not-exist.rs";
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1314,7 +1316,6 @@ mod tests {
         fs::write(&path, "aöb").unwrap();
         let path_str = path.to_string_lossy().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1385,7 +1386,6 @@ mod tests {
             .unwrap()
             .to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1457,7 +1457,6 @@ mod tests {
             ..Default::default()
         };
         let (translator, mut server) = translator_with_capabilities(&dir, &server_id, caps);
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1500,7 +1499,6 @@ mod tests {
         let uri = Url::from_file_path(dir.path().join("a.rs"))
             .unwrap()
             .to_string();
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1554,7 +1552,6 @@ mod tests {
             .to_string();
         let outside_uri = "file:///outside/workspace/evil.rs";
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1650,7 +1647,6 @@ mod tests {
             .unwrap()
             .to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -1726,7 +1722,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -1808,10 +1804,12 @@ mod fan_out_tests {
 
         fn with_router(members: &[(&str, Member)], router: ToolRouter) -> Self {
             let dir = TempDir::new().unwrap();
-            let mut translator = Translator::new().with_router(router);
-            translator.set_workspace_roots(
-                WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
-            );
+            let translator = Translator::builder()
+                .with_router(router)
+                .with_workspace_roots(
+                    WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
+                )
+                .build();
             let mut servers = HashMap::new();
             let mut expected = HashSet::new();
             for (id, member) in members {
@@ -1856,7 +1854,7 @@ mod fan_out_tests {
             translator.set_expected_servers(expected);
             Self {
                 dir,
-                translator: Arc::new(translator),
+                translator,
                 servers,
             }
         }
@@ -2316,11 +2314,9 @@ mod fan_out_tests {
                 Some(&json!({"quiescent": quiescent})),
             );
         }
-        p.translator = Arc::new(
-            Arc::into_inner(p.translator)
-                .expect("no other owner")
-                .with_notification_cache(cache),
-        );
+        p.translator = p
+            .translator
+            .reconfigured(|builder| builder.with_notification_cache(cache));
         let a = answer(p.take("a"), Duration::ZERO, json!([]));
         let b = answer(p.take("b"), Duration::ZERO, json!([]));
 

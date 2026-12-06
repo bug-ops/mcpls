@@ -24,7 +24,9 @@ pub mod pump;
 pub mod shutdown;
 pub mod startup;
 pub mod untrusted;
+#[cfg(test)]
+mod untrusted_entry_acceptance_tests;
 
 pub use shutdown::shutdown;
 pub use startup::spawn_lsp_servers_background;
-pub use untrusted::{StartPlan, plan_server_starts};
+pub use untrusted::{EntryIndex, StartPlan, entries, plan_server_starts};
