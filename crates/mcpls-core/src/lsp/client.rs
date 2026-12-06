@@ -443,6 +443,8 @@ struct InboundState {
     settings: Option<Arc<LspSettings>>,
     load: Arc<LoadWindow>,
     watches: Option<Arc<WatchRegistry>>,
+    /// The loop's own command channel, for replies sent after the loop moved on.
+    commands: Option<mpsc::Sender<ClientCommand>>,
 }
 
 /// Where an inbound notification goes, with the sender that takes it; see
@@ -482,6 +484,7 @@ impl CommandProbe {
         match self.0.try_recv().ok()? {
             ClientCommand::SendRequest { request } => Some(request.method),
             ClientCommand::SendNotification { method, .. } => Some(method),
+            ClientCommand::SendReply(_) => Some("<reply>".to_owned()),
             ClientCommand::Shutdown => Some("<shutdown>".to_owned()),
         }
     }
@@ -489,7 +492,7 @@ impl CommandProbe {
 
 /// Commands for client control.
 #[derive(Debug)]
-enum ClientCommand {
+pub enum ClientCommand {
     /// Send a request and wait for response.
     SendRequest { request: JsonRpcRequest },
     /// Send a notification (no response expected).
@@ -497,6 +500,8 @@ enum ClientCommand {
         method: String,
         params: Option<Value>,
     },
+    /// Answer a server request whose reply was deferred.
+    SendReply(JsonRpcReply),
     /// Shutdown the client.
     Shutdown,
 }
@@ -608,6 +613,7 @@ impl LspClient {
                 settings: Self::shared_settings(&config),
                 load: Arc::clone(&load),
                 watches: watches.clone(),
+                commands: Some(command_tx.clone()),
             },
         ));
 
@@ -1351,6 +1357,9 @@ impl LspClient {
                             })?;
                             transport.send(&notification).await?;
                         }
+                        ClientCommand::SendReply(reply) => {
+                            transport.send(&serde_json::to_value(&reply)?).await?;
+                        }
                         ClientCommand::Shutdown => {
                             debug!("Client shutdown requested");
                             // The reader task can run ahead of us (#451): drain whatever it
@@ -1469,6 +1478,7 @@ impl LspClient {
             settings,
             load,
             watches,
+            commands,
         } = inbound;
         let lanes = lanes.as_ref();
         let settings = settings.as_deref();
@@ -1517,7 +1527,13 @@ impl LspClient {
             | InboundMessage::UndecodableFrame => {}
             InboundMessage::Request(request) => {
                 debug!(method = %request.method, id = ?request.id, "Received server request");
-                let reply = Self::server_request_reply(request, settings, watches.as_deref());
+                let deferred =
+                    Self::defer_watch_request(&request, watches.as_deref(), commands.as_ref());
+                let reply = match deferred {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(error)) => JsonRpcReply::new(request.id, JsonRpcOutcome::Error(error)),
+                    None => Self::server_request_reply(request, settings, watches.as_deref()),
+                };
                 let value = serde_json::to_value(&reply)?;
                 transport.send(&value).await?;
             }
@@ -1578,6 +1594,28 @@ impl LspClient {
             }
             LspNotification::Progress(params) => redactions.redact_progress(&mut params.value),
             LspNotification::LostPublish(_) | LspNotification::Other { .. } => {}
+        }
+    }
+
+    /// Hands a watched-file registration change to the registry's worker, which
+    /// answers it after installing the change. `None` for any other request,
+    /// or when the loop has no registry or command channel.
+    fn defer_watch_request(
+        request: &JsonRpcRequest,
+        watches: Option<&WatchRegistry>,
+        commands: Option<&mpsc::Sender<ClientCommand>>,
+    ) -> Option<std::result::Result<(), JsonRpcError>> {
+        let (watches, commands) = watches.zip(commands)?;
+        let params = request.params.as_ref();
+        let id = request.id.clone();
+        match LspRequestMethod::from(request.method.as_str()) {
+            LspRequestMethod::ClientRegisterCapability => {
+                Some(watches.register_deferred(params, id, commands))
+            }
+            LspRequestMethod::ClientUnregisterCapability => {
+                Some(watches.unregister_deferred(params, id, commands))
+            }
+            _ => None,
         }
     }
 
