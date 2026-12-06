@@ -7,7 +7,7 @@
 //! no lock a reader takes held. A registry lives and dies with its connection.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
@@ -562,6 +562,45 @@ enum Change {
     Unregister(Vec<String>),
 }
 
+impl Change {
+    fn ids(&self) -> Vec<&str> {
+        match self {
+            Self::Register(registrations) => {
+                registrations.iter().map(|(id, _)| id.as_str()).collect()
+            }
+            Self::Unregister(ids) => ids.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// The change without the ids `later` requests touch again, and those ids.
+    fn split(self, later: &HashSet<String>) -> (Self, HashSet<String>) {
+        let mut superseded = HashSet::new();
+        let kept = match self {
+            Self::Register(mut registrations) => {
+                registrations.retain(|(id, _)| {
+                    let kept = !later.contains(id);
+                    if !kept {
+                        superseded.insert(id.clone());
+                    }
+                    kept
+                });
+                Self::Register(registrations)
+            }
+            Self::Unregister(mut ids) => {
+                ids.retain(|id| {
+                    let kept = !later.contains(id);
+                    if !kept {
+                        superseded.insert(id.clone());
+                    }
+                    kept
+                });
+                Self::Unregister(ids)
+            }
+        };
+        (kept, superseded)
+    }
+}
+
 /// Where the answer to a deferred request goes once its change is installed.
 #[derive(Debug)]
 struct Reply {
@@ -591,6 +630,13 @@ impl Reply {
             }
         }
     }
+}
+
+/// A reply that waits for the later requests that replace its ids.
+#[derive(Debug)]
+struct Waiting {
+    reply: Reply,
+    ids: HashSet<String>,
 }
 
 #[derive(Debug)]
@@ -658,34 +704,84 @@ impl Shared {
         job
     }
 
+    /// The ids that requests still queued touch.
+    fn queued_ids(&self) -> HashSet<String> {
+        lock_std(&self.queue)
+            .jobs
+            .iter()
+            .flat_map(|job| job.change.ids())
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Applies every queued request, so a synchronous change keeps the order.
     fn apply_queued(&self, held: &MutexGuard<'_, ()>, joint: BuildSet) {
+        let mut waiting = Vec::new();
         while let Some(job) = self.next_job() {
-            self.run(held, joint, job);
+            self.run(held, joint, job, &mut waiting);
         }
+        self.answer(
+            waiting.into_iter().map(|waiting| waiting.reply),
+            Applied::Done,
+        );
     }
 
     fn drain(&self, joint: BuildSet) {
         let _turn = DrainGuard(&self.queue);
         let held = lock_std(&self.changing);
+        let mut waiting = Vec::new();
         while let Some(job) = self.next_job_or_finish() {
-            self.run(&held, joint, job);
+            self.run(&held, joint, job, &mut waiting);
         }
+        self.answer(
+            waiting.into_iter().map(|waiting| waiting.reply),
+            Applied::Done,
+        );
     }
 
-    /// Applies `job`, then answers it, so the answer follows the install.
-    fn run(&self, held: &MutexGuard<'_, ()>, joint: BuildSet, job: Job) {
+    /// Applies `job` without the ids a later queued request touches again, then
+    /// answers every request whose ids are all installed now, in request order.
+    fn run(
+        &self,
+        held: &MutexGuard<'_, ()>,
+        joint: BuildSet,
+        job: Job,
+        waiting: &mut Vec<Waiting>,
+    ) {
         let Job { change, reply } = job;
-        let applied = self.apply(held, joint, change);
-        let Some(reply) = reply else {
-            return;
+        let (change, superseded) = change.split(&self.queued_ids());
+        let installed: Vec<String> = change.ids().into_iter().map(str::to_owned).collect();
+        let applied = if installed.is_empty() && !superseded.is_empty() {
+            Applied::Done
+        } else {
+            self.apply(held, joint, change)
         };
-        {
-            let mut queue = lock_std(&self.queue);
-            queue.owed = queue.owed.saturating_sub(1);
+        for pending in waiting.iter_mut() {
+            for id in &installed {
+                pending.ids.remove(id);
+            }
         }
-        if applied == Applied::Done {
-            reply.send();
+        waiting.extend(reply.map(|reply| Waiting {
+            reply,
+            ids: superseded,
+        }));
+        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(waiting)
+            .into_iter()
+            .partition(|pending| pending.ids.is_empty());
+        *waiting = rest;
+        self.answer(ready.into_iter().map(|pending| pending.reply), applied);
+    }
+
+    /// Sends each reply of `replies` unless the connection ended.
+    fn answer(&self, replies: impl IntoIterator<Item = Reply>, applied: Applied) {
+        for reply in replies {
+            {
+                let mut queue = lock_std(&self.queue);
+                queue.owed = queue.owed.saturating_sub(1);
+            }
+            if applied == Applied::Done && !self.is_closed() {
+                reply.send();
+            }
         }
     }
 
@@ -1784,5 +1880,35 @@ mod tests {
             assert!(sent.recv().await.is_some());
         }
         assert!(changed(&registry, "x.go"));
+    }
+
+    #[tokio::test]
+    async fn superseded_requests_of_one_id_compile_once_and_answer_after_the_last() {
+        static COMPILES: AtomicUsize = AtomicUsize::new(0);
+        let mut registry = registry();
+        registry.joint = |globs| {
+            COMPILES.fetch_add(1, Ordering::SeqCst);
+            build_set(globs)
+        };
+        let (commands, mut sent) = mpsc::channel(8);
+        let blocked = lock_std(&registry.shared.changing);
+
+        for (number, glob) in [(1, "**/*.a1"), (2, "**/*.a2"), (3, "**/*.a3")] {
+            registry
+                .register_deferred(
+                    Some(&registration("a", &[json!(glob)])),
+                    RequestId::Number(number),
+                    &commands,
+                )
+                .unwrap();
+        }
+        drop(blocked);
+
+        for _ in 0..3 {
+            assert!(sent.recv().await.is_some());
+            assert!(changed(&registry, "x.a3"));
+        }
+        assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
+        assert!(!changed(&registry, "x.a1"));
     }
 }
