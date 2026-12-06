@@ -96,7 +96,7 @@ The error names the command and the reason. Check that the server runs by itself
 
 ### Server starts on demand and is not running
 
-`ServerNotStarted` (`-32055`) comes from a cache read, such as `get_cached_diagnostics`, on a server with `start = "on_demand"` or one that [`idle_stop_seconds`](../reference/config.md#start-and-idle_stop_seconds) stopped. Cache reads never start a server. Call `get_diagnostics` or another tool on one of its files, then retry.
+`ServerNotStarted` (`-32055`) comes from a cache read, such as `get_cached_diagnostics`, on a server with `start = "on_demand"` or one that [`idle_stop_seconds`](../reference/config.md#start-and-idle_stop_seconds) stopped. Cache reads never start a server. Call `get_diagnostics` or another tool on one of its files, then retry. With a [`tool_prefix`](../reference/config.md#mcp), use the prefixed tool names.
 
 ### Queries are slow or time out
 

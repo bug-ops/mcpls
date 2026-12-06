@@ -672,6 +672,28 @@ mod tests {
         assert_eq!(asked.elapsed(), Duration::from_secs(4));
     }
 
+    /// #1030: a ready report during the cold window ends the wait at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_report_ends_the_cold_window_wait() {
+        let window = Arc::new(LoadWindow::default());
+        let started = Instant::now();
+        let reporter = Arc::clone(&window);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            reporter.observe(&status(true));
+        });
+
+        assert!(
+            window
+                .wait_warm(
+                    started + Duration::from_secs(2),
+                    started + Duration::from_secs(30)
+                )
+                .await
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(200));
+    }
+
     #[test]
     fn a_missing_anchor_is_pending_and_the_first_mark_wins() {
         let window = LoadWindow::default();

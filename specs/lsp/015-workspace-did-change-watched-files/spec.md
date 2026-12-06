@@ -245,6 +245,10 @@ THEN memory held for pending events never exceeds the bound
 | FR-028 | BEFORE a routed request to a server with at least one registered watcher THE SYSTEM SHALL send it the pending changes, waiting at most 250 ms and never for another server | must |
 | FR-029 | PER connection: 64 registrations, 512 watchers, 1,024 B per glob, 256 B per registration id. An over-bound registration is truncated and answered normally, and undecodable parameters are answered `-32602`. A relative pattern whose base is outside the workspace roots never matches, and a glob that does not compile is skipped. Per request at most 1,024 watchers are parsed; past it the registration is truncated. A registration whose globs do not compile together is matched watcher by watcher. Globs use literal separators and are case-insensitive on macOS and Windows | must |
 | FR-030 | Event bounds: 8,192 queued events and 20,000 pending paths (past either, rescan), 4,096 B per path, 1,000 events per notification, flush after 100 ms of quiet or 1 s of age, 8 queued batches per connection (past it the delivery counts as lost) | must |
+| FR-031 | THE SYSTEM SHALL keep an internal `Placed` change kind for a file that appeared by rename into place, was not removed first and is not known. WHEN a notification is built for a connection, `Placed` SHALL become created if the watcher wants created, else changed if it wants changed, else nothing. A watcher without the create kind therefore still hears the first atomic save of a never-reported file (#1058) | must |
+| FR-032 | WHEN a connection registers (the `Registered` trigger) THE SYSTEM SHALL record per connection and root whether the first walk finished (`First`) or was covered (`Covered`). A walk that finishes `Complete` or `Truncated` makes the root `Covered`. A stop never loses the span of a queued or running `Registered` or `Lost` sweep: a stopped `First` walk is run again; the span of a stopped `Covered` walk, lapse sweep or loss redo is owed to the next catch-up or lapse sweep, which starts at or before it. A later catch-up or lapse sweep starts from the end of the previous coverage minus the slack, not from the session start. Entries of connections that are no longer live are dropped at reconcile (#1055) | must |
+| FR-033 | THE `Registered` sweeps of several connections for one root SHALL share one walk. Each connection receives only modifications at or after its own start point, with kinds computed against that start point. A sweep clears a connection's `Lost` delivery state only when it was `Complete`, the connection was in its audience and the connection's start point is not later than the loss. A registration made during a running walk costs a second walk (#1053) | must |
+| FR-034 | WHEN a connection's watchers lapse and another connection keeps the root watched THE SYSTEM SHALL remember, per connection, the paths deleted while it was lapsed (what the shared record of known files no longer holds once reported), up to `MAX_SCANNED_FILES` (10,000), so a later `Lost` sweep reports their deletions. Past the cap the rest is not remembered and one `debug!` is logged. A `Cut` sweep skips a path whose modification time equals the one recorded when the listing was reported, up to 10,000 recorded paths per plan, past which a file can be reported twice (#1054, #1056) | must |
 
 ## 4. Non-Functional Requirements
 
@@ -255,7 +259,7 @@ THEN memory held for pending events never exceeds the bound
 | NFR-003 | Event rate | Notifications are coalesced by the settle window and bounded per notification (FR-030); there is no separate per-interval rate limit |
 | NFR-004 | Security | No path outside the workspace roots is reported; no symlink is followed out of a root; path and pattern lengths are bounded; server-supplied glob patterns cannot cause unbounded matching time |
 | NFR-005 | Untrusted mode | In `--workspace-trust untrusted` the feature is fully off |
-| NFR-006 | Portability | Tests do not rely on wall-clock timing, platform-specific event ordering or symlink availability on Windows; fake executables use `.exe` on Windows |
+| NFR-006 | Portability | Tests do not rely on platform-specific event ordering or symlink availability on Windows, and fake executables use `.exe` on Windows. Engine tests use an injected clock where one exists. Tests that drive a real watcher or a real process (the native-watcher engine test and the process-level `lifecycle_acceptance` tests) may poll until a deadline for an observable condition, and may use one bounded wait where the absence of an event is asserted or the first-sweep settle is awaited; they do not use a fixed sleep as the only synchronisation, except a short deliberate delay that simulates operating-system event latency (#1068) |
 | NFR-007 | Isolation | A slow or failed server does not block event processing for another server (graceful degradation, [[constitution]] Section I) |
 | NFR-008 | Concurrency | No registry or tracker lock is held across an `await` on an LSP write |
 | NFR-009 | Compatibility | Any new tool or capability field is recorded in `CHANGELOG.md` with its PR link; pre-1.0 compatibility is not a constraint |
@@ -293,7 +297,8 @@ THEN memory held for pending events never exceeds the bound
 | Server restarted, respawned or idle-stopped | Its registry dies with the connection (FR-012) |
 | Watcher fails to start | Every root is partial and swept every 120 s; one WARN. Changes can be up to 120 s late and deletions are found only for known files |
 | Linux watch limit or cap reached | The affected root is partial (FR-027), one WARN |
-| Very large new directory | Listed to the caps, then swept once; if that sweep is cut too, one WARN says some files are not reported |
+| Very large new directory | Counted before listing (at most 10,000 directories and `MAX_SWEPT_ENTRIES` entries); every subdirectory is watched before the listing, then the listing is reported once. A directory over either bound makes its root partial; a cut listing is swept once, skipping files already reported, and if that sweep is cut too one WARN says some files are not reported (FR-034) |
+| Atomic save (rename into place) of a never-reported file | Delivered as created to a watcher that wants it, else as changed (FR-031) |
 | Network file system | Remote changes raise no events (on Windows shares it depends on the file server); not detected; `restart_server` is the fallback |
 | Untrusted workspace | Feature off (FR-014) |
 
@@ -311,11 +316,9 @@ THEN memory held for pending events never exceeds the bound
 
 | Issue | Bound |
 |-------|-------|
-| #1054 | A very large appeared directory can be reported twice, and on Linux a write during its sweep can be missed |
-| #1055 | On Linux, registering again after all watchers were removed can resend every file modified since the server started. A `Registered` sweep already running when the registry empties is not planned again |
-| #1056 | A server that registers again misses deletions from the gap when another server was watching |
+| Limits of FR-031 to FR-034 | A registration during a running walk costs a second walk; lapse deletions beyond 10,000 paths per connection are not reported; a directory over `MAX_SCANNED_DIRS` or `MAX_SWEPT_ENTRIES` leaves its root partially watched; a `Cut` plan records at most 10,000 reported paths (#1053 to #1056) |
+| #1073 | A delivery that fails while watching stops is not redone; its span is not owed |
 | #1057 | A write right after watching starts can reach the server after the next request |
-| #1058 | The first atomic save of a never-reported file is sent as created, so a watcher without that kind misses it |
 
 ## 7. Success Criteria
 
@@ -328,15 +331,15 @@ THEN memory held for pending events never exceeds the bound
 | SC-005 | Files and symlinks outside the workspace roots | Zero reported |
 | SC-006 | Respawn and `restart_server` | Registrations and pending events cleared; none sent to the replacement before it registers |
 | SC-007 | Untrusted mode | No capability and no watcher, whatever the key |
-| SC-008 | CI on Linux, macOS and Windows | Feature tests pass without wall-clock sleeps beyond the injected clock |
+| SC-008 | CI on Linux, macOS and Windows | Feature tests pass; engine tests use the injected clock, while native-watcher and process-level tests synchronise by deadline polling, with a bounded wait only where absence is asserted (NFR-006) |
 | SC-009 | Existing tools with no registered watcher | No watch and no request delay (NFR-011); this feature adds no tool |
 | SC-010 | Linux directory enumeration and watch installation of about 50,000 directories, requests served meanwhile | At most 3 s |
 
 ### Open verification
 
-- [ ] SC-008: the tests pass in CI on Linux, macOS and Windows (main at 58ce09a7), but the
-  criterion is not met as written: the native-watcher engine test and the process-level acceptance
-  tests (`lifecycle_acceptance`, Unix only) wait on wall-clock time, not on an injected clock
+- [ ] SC-008: process-level and native-watcher tests poll to a deadline and keep one bounded wait
+  per absence check or first-sweep settle (#1068); met in the code of this change, but not
+  confirmed until CI on Linux, macOS and Windows passes after it merges
 - [x] SC-010: passed. 50,101 of 50,101 directories watched in 0.60, 1.28 and 1.23 s (three runs,
   from registration to the full inotify watch count, 0.1 s polling), with neither the 65,536 cap
   nor the system limits reached. Hover during enumeration was served at p50 1.4 to 7.1 ms, p95 100

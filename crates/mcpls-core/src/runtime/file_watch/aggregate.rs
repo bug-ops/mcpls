@@ -172,11 +172,38 @@ pub fn observe(path: &Path) -> Observed {
     }
 }
 
+/// What a change amounts to before it is matched against a connection's
+/// watchers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Created,
+    Changed,
+    Deleted,
+    /// A file renamed into place that was never reported: new, or an atomic
+    /// save over an existing one. Reported as created to a watcher that wants
+    /// creations, else as changed.
+    Placed,
+}
+
+impl ChangeKind {
+    /// The kind sent to a connection, or `None` when no watcher wants any
+    /// kind this change can be.
+    pub fn resolve(self, wanted: impl Fn(FileChangeKind) -> bool) -> Option<FileChangeKind> {
+        let candidates: &[FileChangeKind] = match self {
+            Self::Created => &[FileChangeKind::Created],
+            Self::Changed => &[FileChangeKind::Changed],
+            Self::Deleted => &[FileChangeKind::Deleted],
+            Self::Placed => &[FileChangeKind::Created, FileChangeKind::Changed],
+        };
+        candidates.iter().copied().find(|kind| wanted(*kind))
+    }
+}
+
 /// One change to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub path: PathBuf,
-    pub kind: FileChangeKind,
+    pub kind: ChangeKind,
 }
 
 /// What a batch of events amounts to.
@@ -211,9 +238,13 @@ pub fn classify(
                     && !events.first.intersects(EventHint::REMOVE)
                     && !known.contains(&path)
                 {
-                    FileChangeKind::Created
+                    if events.hints.intersects(EventHint::RENAME_TO) {
+                        ChangeKind::Placed
+                    } else {
+                        ChangeKind::Created
+                    }
                 } else {
-                    FileChangeKind::Changed
+                    ChangeKind::Changed
                 };
                 known.insert(path.clone(), modified);
                 out.changes.push(Change { path, kind });
@@ -233,7 +264,7 @@ pub fn classify(
                     if reported_gone.insert(gone.clone()) {
                         out.changes.push(Change {
                             path: gone,
-                            kind: FileChangeKind::Deleted,
+                            kind: ChangeKind::Deleted,
                         });
                     }
                 }
@@ -249,7 +280,7 @@ pub fn classify(
                 if path.parent().is_some_and(is_package_dir) {
                     out.changes.push(Change {
                         path,
-                        kind: FileChangeKind::Created,
+                        kind: ChangeKind::Created,
                     });
                 } else {
                     out.appeared.push(path);
@@ -349,7 +380,7 @@ mod tests {
         pending.take()
     }
 
-    fn change(path: &str, kind: FileChangeKind) -> Change {
+    fn change(path: &str, kind: ChangeKind) -> Change {
         Change {
             path: PathBuf::from(path),
             kind,
@@ -380,8 +411,8 @@ mod tests {
         assert_eq!(
             out.changes,
             [
-                change("/ws/a", FileChangeKind::Deleted),
-                change("/ws/b", FileChangeKind::Deleted),
+                change("/ws/a", ChangeKind::Deleted),
+                change("/ws/b", ChangeKind::Deleted),
             ]
         );
     }
@@ -398,8 +429,8 @@ mod tests {
         assert_eq!(
             out.changes,
             [
-                change("/ws/a/x", FileChangeKind::Deleted),
-                change("/ws/a", FileChangeKind::Deleted),
+                change("/ws/a/x", ChangeKind::Deleted),
+                change("/ws/a", ChangeKind::Deleted),
             ]
         );
         assert!(!known.contains(Path::new("/ws/a/x")));
@@ -425,9 +456,9 @@ mod tests {
         assert_eq!(
             out.changes,
             [
-                change("/ws/b/f1", FileChangeKind::Deleted),
-                change("/ws/b/f2", FileChangeKind::Deleted),
-                change("/ws/b", FileChangeKind::Deleted),
+                change("/ws/b/f1", ChangeKind::Deleted),
+                change("/ws/b/f2", ChangeKind::Deleted),
+                change("/ws/b", ChangeKind::Deleted),
             ]
         );
     }
@@ -447,11 +478,52 @@ mod tests {
         assert_eq!(
             out.changes,
             [
-                change("/ws/new", FileChangeKind::Created),
-                change("/ws/old", FileChangeKind::Changed),
-                change("/ws/replaced", FileChangeKind::Changed),
+                change("/ws/new", ChangeKind::Created),
+                change("/ws/old", ChangeKind::Changed),
+                change("/ws/replaced", ChangeKind::Changed),
             ]
         );
+    }
+
+    #[test]
+    fn a_file_renamed_into_place_is_placed_unless_reported_before() {
+        let mut known = KnownPaths::default();
+        known.insert(PathBuf::from("/ws/seen"), NOW);
+        let events = batch(&[
+            ("/ws/unseen", &[EventHint::RENAME_TO]),
+            ("/ws/seen", &[EventHint::RENAME_TO]),
+            ("/ws/both", &[EventHint::CREATE, EventHint::RENAME_TO]),
+        ]);
+        let file = Observed::File(NOW);
+
+        let out = classify(events, &[file, file, file], &mut known);
+
+        assert_eq!(
+            out.changes,
+            [
+                change("/ws/both", ChangeKind::Placed),
+                change("/ws/seen", ChangeKind::Changed),
+                change("/ws/unseen", ChangeKind::Placed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_placed_file_is_created_if_wanted_else_changed_else_nothing() {
+        use FileChangeKind::{Changed, Created, Deleted};
+        let resolve = |kind: ChangeKind, wants: &[FileChangeKind]| {
+            kind.resolve(|candidate| wants.contains(&candidate))
+        };
+
+        assert_eq!(
+            resolve(ChangeKind::Placed, &[Created, Changed]),
+            Some(Created)
+        );
+        assert_eq!(resolve(ChangeKind::Placed, &[Changed]), Some(Changed));
+        assert_eq!(resolve(ChangeKind::Placed, &[Deleted]), None);
+        assert_eq!(resolve(ChangeKind::Created, &[Changed]), None);
+        assert_eq!(resolve(ChangeKind::Changed, &[Changed]), Some(Changed));
+        assert_eq!(resolve(ChangeKind::Deleted, &[Deleted]), Some(Deleted));
     }
 
     #[test]
@@ -466,7 +538,7 @@ mod tests {
 
         assert_eq!(
             out.changes,
-            [change("/ws/node_modules/pkg", FileChangeKind::Created)]
+            [change("/ws/node_modules/pkg", ChangeKind::Created)]
         );
         assert_eq!(out.appeared, [PathBuf::from("/ws/src")]);
     }

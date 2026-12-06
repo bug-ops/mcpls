@@ -4,6 +4,7 @@ use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{Method, header};
 use futures::{Stream, StreamExt as _};
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, JsonRpcMessage, JsonRpcRequest};
 use serde_json::Value;
 
 use super::allowlist::{AllowedOrigin, effective_allowed_hosts};
@@ -248,6 +249,10 @@ async fn rewrite_body(
 
 /// `body` with the refused `skills/get` URI bounded, or `None` when it must
 /// pass unchanged. `rmcp` accepts no batch array, so only one object matters.
+///
+/// The body is rewritten only when `rmcp`'s own typed parse reads it as a
+/// `skills/get` request, so a body `rmcp` refuses as malformed keeps its
+/// answer (#1050). A repeated key resolves last-wins in both parses.
 fn bounded_skills_get_body(body: &[u8]) -> Option<Vec<u8>> {
     // JSON can spell the method with escapes, `\/` or any `\u`; those bodies
     // are parsed too and the decoded method decides.
@@ -257,10 +262,14 @@ fn bounded_skills_get_body(body: &[u8]) -> Option<Vec<u8>> {
     if !may_name_method {
         return None;
     }
-    let mut message: Value = serde_json::from_slice(body).ok()?;
-    if message.get("method")?.as_str()? != "skills/get" {
+    let Ok(JsonRpcMessage::Request(JsonRpcRequest {
+        request: ClientRequest::GetSkillRequest(_),
+        ..
+    })) = serde_json::from_slice::<ClientJsonRpcMessage>(body)
+    else {
         return None;
-    }
+    };
+    let mut message: Value = serde_json::from_slice(body).ok()?;
     let uri = message.get_mut("params")?.get_mut("uri")?;
     *uri = Value::String(bounded_skill_uri(uri.as_str()?)?);
     serde_json::to_vec(&message).ok()
@@ -639,6 +648,48 @@ mod tests {
         for body in bodies {
             assert_eq!(bounded_skills_get_body(&body), None);
         }
+    }
+
+    #[test]
+    fn test_a_body_rmcp_refuses_as_malformed_passes_unchanged() {
+        let long = "a".repeat(100_000);
+        let bodies = [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"ping","method":"skills/get","params":{{"uri":"{long}"}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"id":2,"method":"skills/get","params":{{"uri":"{long}"}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"skills/get","method":"ping","params":{{"uri":"{long}"}}}}"#
+            ),
+        ];
+
+        for body in bodies {
+            assert_eq!(bounded_skills_get_body(body.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn test_a_repeated_uri_passes_unchanged() {
+        let long = "a".repeat(100_000);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"skills/get","params":{{"uri":"skill://x/SKILL.md","uri":"{long}"}}}}"#
+        );
+
+        assert_eq!(bounded_skills_get_body(body.as_bytes()), None);
+    }
+
+    #[test]
+    fn test_a_repeated_key_inside_meta_stays_bounded() {
+        let long = "a".repeat(100_000);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"skills/get","params":{{"_meta":{{"k":1,"k":2}},"uri":"{long}"}}}}"#
+        );
+
+        let rewritten = bounded_skills_get_body(body.as_bytes()).unwrap();
+
+        assert!(rewritten.len() < 512);
     }
 
     /// What the layer hands on for `body`.

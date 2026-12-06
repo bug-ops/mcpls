@@ -105,8 +105,7 @@ pub enum SymbolFidelity {
 pub struct EnclosingSymbol {
     /// Symbol names from the outermost ancestor down to the symbol itself.
     pub name_path: Vec<String>,
-    /// LSP numeric symbol kind, the same value `get_document_symbols`
-    /// reports (usable as a `kind_filter`).
+    /// LSP numeric symbol kind, as document symbols report it (usable as a `kind_filter`).
     pub kind: u32,
     /// Range of the symbol (1-based).
     pub range: Range,

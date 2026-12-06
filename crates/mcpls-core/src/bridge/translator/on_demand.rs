@@ -21,7 +21,6 @@ use super::restart::{
 use super::servers::{
     BeginStart, DormantCause, IdleState, Stopping, TransitionKind, TransitionState,
 };
-use crate::bridge::DiagnosticsRole;
 use crate::bridge::indexing::IndexingReset;
 use crate::config::{LanguageId, ServerId};
 use crate::error::{
@@ -352,7 +351,7 @@ impl Translator {
                 &mut cache,
                 id,
                 IndexingReset::Forget,
-                DiagnosticsRole::from_route(self.is_diagnostics_route(language_id, id)),
+                self.diagnostics_role(language_id, id),
                 PushDelivery::Live,
             );
         }
@@ -406,8 +405,8 @@ mod tests {
 
     use super::*;
     use crate::bridge::{
-        DiagnosticsKey, NotificationReceivers, NotificationWiring, RestartFailure, RestartOutcome,
-        RestartTarget, ServerIds,
+        DiagnosticsKey, DiagnosticsRole, NotificationReceivers, NotificationWiring, RestartFailure,
+        RestartOutcome, RestartTarget, ServerIds,
     };
     use crate::config::{
         FileExtension, IdleStopSecs, LspServerConfig, PositionEncodings, ServerCommand,

@@ -77,7 +77,7 @@ A diagnostics URI that names a host (`lsp-diagnostics://server/share/...`) is al
 - a subscription made with the drive-letter URI receives `resources/updated`, also when the language server names the file by its share path (`file://server/share/...`);
 - `resources/list` does not show these files.
 
-mcpls accepts a share path from a language server only when it lies under a workspace root on that server and share. A workspace on a share addressed as `localhost` (`\\localhost\share`) gets no updates: call `get_diagnostics` or read the resource again to see changes.
+mcpls accepts a share path from a language server only when it lies under a workspace root on that server and share. A share addressed as `localhost` (`file://localhost/share/...`) is accepted only when a workspace root is on `localhost` (`\\localhost\share`); the drive-letter form `file://localhost/C:/...` is still refused.
 
 ### Subscriptions
 

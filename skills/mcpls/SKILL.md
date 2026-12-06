@@ -231,10 +231,9 @@ A minimal `mcpls.toml` — expand per-language via
 [Configuration Reference](https://bug-ops.github.io/mcpls/reference/config.html):
 
 A `[workspace]` table is deliberately omitted here: `roots` defaults to `[]`, which
-already auto-resolves to the current directory, and adding `[workspace]` for that
-alone would zero out the 30 built-in `language_extensions` mappings (see
-[`language_extensions`](references/configuration.md#workspace-fields)) unless you
-list them all back explicitly.
+already auto-resolves to the current directory. Setting `roots` alone keeps the 30
+built-in `language_extensions` mappings; supplying any mapping replaces them (see
+[`language_extensions`](references/configuration.md#workspace-fields)).
 
 ```toml
 [[lsp_servers]]

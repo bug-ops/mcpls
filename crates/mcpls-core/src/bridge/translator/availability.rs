@@ -25,7 +25,7 @@ pub enum DiagnosticsAvailability {
     Evicted,
 }
 
-/// Where a `get_diagnostics` answer came from.
+/// Where a diagnostics answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticsOrigin {

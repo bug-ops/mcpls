@@ -274,7 +274,6 @@ impl PublishedPathResolver {
                 };
                 PublishedDiagnosticsUri::from_canonical_path(
                     publication.uri,
-                    &source,
                     &canonical,
                     form,
                     roots,
@@ -722,7 +721,6 @@ mod tests {
         let published = out[0].as_ref().unwrap();
         assert_eq!(published.canonical(), real.uri());
         assert_eq!(published.source(), link.uri());
-        assert!(!published.is_canonical());
     }
 
     fn failing_then_ok(calls: &Arc<AtomicUsize>, failures: usize) -> Arc<CanonicalizeFn> {
@@ -764,7 +762,6 @@ mod tests {
 
         assert!(out[0].is_none());
         assert_eq!(out[1].as_ref().unwrap().canonical(), file.uri());
-        assert!(!out[1].as_ref().unwrap().is_canonical());
     }
 
     #[tokio::test]

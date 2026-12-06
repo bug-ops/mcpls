@@ -291,7 +291,7 @@ mapped drive), while the server and the cache name it `file://host/share/...`.
 | Reverting the file removes the only error | Merged view changes from one item to none: notify (US-002); the empty entry follows the existing empty-entry eviction preference (#284) |
 | Server not pull-capable (push-only, `-32601`) | No pull-sourced write; behavior identical to today (FR-006, FR-007) |
 | Server `push_degraded` (respawned, pump dark) | The cache cannot be fresh by push; a pull-sourced write is the only freshness path and is the case most helped by this feature. Pull writes proceed as usual and notifications carry no flag; the read-side `push_notifications_degraded` flag is unchanged |
-| File outside the workspace or symlink alias | Same `PublishedDiagnosticsUri` canonicalization as push (mcp/002, #552); a pull for an alias writes under its canonical file key |
+| File outside the workspace or symlink alias | Same `PublishedDiagnosticsUri` canonicalization as push (mcp/002, #552); a pull for an alias writes under its canonical file key. A push published under a spelling of the same path that differs from the canonical key (percent-encoding, drive case) is stored as an alias source of the canonical key, so a read through the canonical URI finds it (#1072) |
 | Many subscribed files, one bulk resync | One resync/pull per tracked file; one notification per subscribed URI per session; trigger concurrency bounded (NFR-002) |
 | Subscriber on a file the tracker has not opened | Subscribing does not open the document, and neither does the sweep (FR-018). The first pull by a tool call opens it and notifies |
 | Session disconnects mid-delivery | Handled by existing `Target::send` / `TargetClosed` path; no change |

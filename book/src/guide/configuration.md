@@ -187,7 +187,7 @@ instructions = "Prefer get_hover before get_definition."
 tool_prefix = "billing"
 ```
 
-With this prefix the tools are named `billing_get_hover`, `billing_get_references`, and so on. A configured `instructions` replaces the built-in guidance entirely.
+With this prefix the tools are named `billing_get_hover`, `billing_get_references`, and so on, and the tool descriptions, error hints and built-in instructions use the prefixed names. A configured `instructions` replaces the built-in guidance entirely.
 
 ## Shape what the assistant sees
 

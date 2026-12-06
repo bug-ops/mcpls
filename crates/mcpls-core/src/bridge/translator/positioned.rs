@@ -527,10 +527,17 @@ pub(super) trait SettledRequest: lsp_types::Request {
 
     /// Whether `result` names nothing: `null`, or an empty list or edit.
     fn is_empty(result: &Self::Result) -> bool;
+
+    /// The work-done progress fields of `params`, where the request token goes.
+    fn work_done(params: &mut Self::Params) -> &mut WorkDoneProgressParams;
 }
 
 impl SettledRequest for lsp_types::RenameRequest {
     const UNSETTLED: Unsettled = Unsettled::Fail;
+
+    fn work_done(params: &mut Self::Params) -> &mut WorkDoneProgressParams {
+        &mut params.work_done_progress_params
+    }
 
     fn is_empty(result: &Self::Result) -> bool {
         result.as_ref().is_none_or(|edit| {
@@ -549,6 +556,10 @@ macro_rules! settled_lists {
 
             fn is_empty(result: &Self::Result) -> bool {
                 result.as_ref().is_none_or(Vec::is_empty)
+            }
+
+            fn work_done(params: &mut Self::Params) -> &mut WorkDoneProgressParams {
+                &mut params.work_done_progress_params
             }
         }
     )+};
@@ -861,10 +872,12 @@ impl Translator {
     {
         let client = doc.client();
         if !self.settles(doc.server_id()).await {
-            return budgeted::<R>(client, params).await.map(|result| Settled {
-                result,
-                settlement: Settlement::Settled,
-            });
+            return budgeted::<R>(client, tokened::<R>(params))
+                .await
+                .map(|result| Settled {
+                    result,
+                    settlement: Settlement::Settled,
+                });
         }
         let window = client.load_window();
         let still_indexing = || Error::WorkspaceIndexing {
@@ -1065,6 +1078,13 @@ const fn wait_basis(unsettled: Unsettled) -> LoadBasis {
     }
 }
 
+/// `params` with a fresh work-done token, so that the progress a server wraps
+/// around this one request is told from a project load (#1023).
+fn tokened<R: SettledRequest>(mut params: R::Params) -> R::Params {
+    R::work_done(&mut params).work_done_token = Some(LspClient::request_progress_token());
+    params
+}
+
 /// Sends `params`, and sends them once more if the server was loading while it
 /// answered -- work already open, or begun since the document was synced: it
 /// may have answered from a partial index. Returns the best answer and whether
@@ -1097,7 +1117,7 @@ where
     // A rejection is a load's whenever work still reports, whatever the request
     // is willing to wait for.
     let reporting = window.is_open(LoadBasis::Active);
-    let first = match budgeted_classified::<R>(client, params.clone()).await {
+    let first = match budgeted_classified::<R>(client, tokened::<R>(params.clone())).await {
         Ok(first) => first,
         Err(error) => {
             let during_load = error.server_error().is_some()
@@ -1122,7 +1142,10 @@ where
     // Work that begins and ends within the resend is the server's own
     // per-request progress and does not count.
     let loading = window.is_open(basis);
-    match (budgeted::<R>(client, params).await, R::UNSETTLED) {
+    match (
+        budgeted::<R>(client, tokened::<R>(params)).await,
+        R::UNSETTLED,
+    ) {
         (Ok(second), _) if R::is_empty(&second) && !R::is_empty(&first) => Ok((first, false)),
         (Ok(second), unsettled) => Ok((second, !(unsettled == Unsettled::Fail && loading))),
         // ASSUMPTION: a failed resend must not add an error these tools did not have.
@@ -1157,7 +1180,7 @@ where
     if !window.wait_idle(deadline, basis).await {
         return Err(still_indexing());
     }
-    match budgeted_classified::<R>(client, params).await {
+    match budgeted_classified::<R>(client, tokened::<R>(params)).await {
         Ok(answer) => Ok((answer, true)),
         Err(error)
             if error.server_error().is_some()
@@ -1426,6 +1449,17 @@ mod settled_tests {
         }
     }
 
+    /// Progress under the request's own work-done token, like pyright's.
+    const fn wrapped_by_token(size: usize) -> Step {
+        Step {
+            before: &[("request", "begin"), ("request", "end")],
+            after: &[],
+            size,
+            delay: Duration::ZERO,
+            reply: Reply::Items,
+        }
+    }
+
     const fn left_open(token: &'static [(&'static str, &'static str)], size: usize) -> Step {
         Step {
             before: token,
@@ -1518,7 +1552,14 @@ mod settled_tests {
                 let uri = params
                     .pointer("/textDocument/uri")
                     .unwrap_or_else(|| &params["item"]["uri"]);
-                progress(&mut server, step.before).await;
+                let own = params["workDoneToken"].as_str().unwrap_or_default();
+                let own_token = |frames: &'static [(&'static str, &'static str)]| {
+                    frames
+                        .iter()
+                        .map(|&(token, kind)| (if token == "request" { own } else { token }, kind))
+                        .collect::<Vec<_>>()
+                };
+                progress(&mut server, &own_token(step.before)).await;
                 tokio::time::sleep(step.delay).await;
                 let writer = &mut server.read_half_stdin;
                 match step.reply {
@@ -1532,7 +1573,7 @@ mod settled_tests {
                             .await;
                     }
                 }
-                progress(&mut server, step.after).await;
+                progress(&mut server, &own_token(step.after)).await;
             }
         });
         requests
@@ -1652,6 +1693,22 @@ mod settled_tests {
         assert_eq!(fixture.rename().await.unwrap(), 1);
         assert_eq!(fixture.references().await.unwrap(), 1);
         assert_eq!(fixture.requests(), 6);
+    }
+
+    /// #1023: progress under the token mcpls put on the request is not a load,
+    /// so no call is sent twice and the load window never begins.
+    #[tokio::test]
+    async fn progress_under_the_request_token_is_neither_a_load_nor_a_resend() {
+        let fixture = fixture(vec![wrapped_by_token(1)]);
+        let client = window_client(&fixture);
+        let mark = client.load_window().mark();
+
+        assert_eq!(fixture.references().await.unwrap(), 1);
+        assert_eq!(fixture.rename().await.unwrap(), 1);
+        assert_eq!(fixture.references().await.unwrap(), 1);
+
+        assert_eq!(fixture.requests(), 3);
+        assert!(!client.load_window().began_since(mark));
     }
 
     #[tokio::test]
