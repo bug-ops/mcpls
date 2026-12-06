@@ -6,6 +6,11 @@
 mod client_path;
 mod encoding;
 mod indexing;
+#[cfg(test)]
+mod indexing_lost_end_tests;
+mod load_book;
+#[cfg(test)]
+mod load_book_acceptance_tests;
 mod notifications;
 mod published_uri;
 pub mod resources;
@@ -26,6 +31,7 @@ pub(crate) use indexing::{
     DEFAULT_INDEXING_READY_TIMEOUT_SECS, INDEXING_STALENESS_BOUND, IndexingReset, PROGRESS_SETTLE,
 };
 pub use indexing::{IndexingPolicy, IndexingState};
+pub(crate) use load_book::{Eviction, LoadBook, Observed, TokenAge, is_live};
 pub(crate) use notifications::{
     BoundedDiagnostics, DiagnosticsKey, MAX_DIAGNOSTIC_ENTRIES, PushWrite, diagnostics_cache_key,
     on_lifecycle, on_lifecycle_locked,
@@ -37,6 +43,7 @@ pub use notifications::{
 #[cfg(test)]
 pub(crate) use published_uri::resolve_one;
 pub(crate) use published_uri::{Publication, PublicationKind, PublishedPathResolver};
+pub(crate) use signals::disclosing;
 pub use signals::{Indexed, IndexingSignal, RouteSignals};
 pub use state::{
     Access, DocumentOpenState, DocumentTracker, DocumentVersion, OpenRequest, ResourceLimits,

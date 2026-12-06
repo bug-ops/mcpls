@@ -81,10 +81,12 @@ use lsp::ServerInitConfig;
 use lsp::watched_files::FileWatching;
 use mcp::SubscriptionRegistry;
 use runtime::disk_sweep::{spawn_disk_sweep, stop_disk_sweep};
-use runtime::file_watch::{PreparedWatch, prepare_file_watch, spawn_file_watch, stop_file_watch};
+use runtime::file_watch::{
+    PreparedWatch, baseline_setup, prepare_file_watch, spawn_file_watch, stop_file_watch,
+};
 use runtime::idle_stop::{spawn_idle_stop, stop_idle_stop};
 use runtime::pump::{PumpShared, PumpWiring};
-use runtime::{StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
+use runtime::{EntryIndex, StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -153,7 +155,7 @@ struct Assembly {
     admitted: Vec<ServerInitConfig>,
     refusals: Vec<ServerSpawnFailure>,
     /// Positions in `ServerConfig::lsp_servers` that planning skipped.
-    not_applicable: BTreeSet<usize>,
+    not_applicable: BTreeSet<EntryIndex>,
     workspace_roots: WorkspaceRoots,
 }
 
@@ -459,7 +461,11 @@ fn watching_configs(
     };
     configs
         .into_iter()
-        .map(|config| config.with_watch_signal(watch.signal().clone()))
+        .map(|config| {
+            config
+                .with_watch_signal(watch.signal().clone())
+                .with_baseline(baseline_setup())
+        })
         .collect()
 }
 

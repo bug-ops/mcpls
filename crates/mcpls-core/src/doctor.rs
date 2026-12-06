@@ -21,6 +21,7 @@ use crate::error::{BackgroundTask, Error, ServerSpawnFailure};
 use crate::lsp::command_path::resolve_command;
 use crate::lsp::{LspServer, ServerInitConfig, ServerStartOutcome, SpawnedServer, process_env};
 use crate::redaction::Redactions;
+use crate::runtime::{EntryIndex, entries};
 use crate::util::{MAX_ERROR_MESSAGE_CALLER_BYTES, on_blocking_pool, truncate_string};
 use crate::{ServerConfig, assemble, runtime};
 
@@ -249,7 +250,7 @@ async fn resolve_executables(
 struct Findings {
     snapshot: ToolSupportSnapshot,
     redactions: Arc<Redactions>,
-    not_applicable: BTreeSet<usize>,
+    not_applicable: BTreeSet<EntryIndex>,
     executables: HashMap<ServerId, Option<PathBuf>>,
     failures: Vec<ServerSpawnFailure>,
     refusals: Vec<ServerSpawnFailure>,
@@ -257,9 +258,7 @@ struct Findings {
 
 impl Findings {
     fn into_report(self, configured: &[LspServerConfig]) -> DoctorReport {
-        let servers: Vec<ServerReport> = configured
-            .iter()
-            .enumerate()
+        let servers: Vec<ServerReport> = entries(configured)
             .map(|(position, server)| ServerReport {
                 id: server.id(),
                 language: server.language_id.clone(),
@@ -276,7 +275,7 @@ impl Findings {
 
     /// Ids are unique among applicable entries only, so applicability is
     /// decided per entry before anything is looked up by id.
-    fn applicability(&self, position: usize, server: &LspServerConfig) -> Applicability {
+    fn applicability(&self, position: EntryIndex, server: &LspServerConfig) -> Applicability {
         if self.not_applicable.contains(&position) {
             return Applicability::NotApplicable;
         }
