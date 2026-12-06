@@ -648,7 +648,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": false})),
         );
-        let translator = translator.with_notification_cache(cache);
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -695,7 +695,7 @@ mod tests {
             "experimental/serverStatus",
             Some(&serde_json::json!({"quiescent": true})),
         );
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -752,7 +752,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -809,7 +808,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -890,7 +888,6 @@ mod tests {
         let path = dir.path().join("main.rs");
         fs::write(&path, content).unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();
@@ -1361,7 +1358,7 @@ mod tests {
                 Some(&serde_json::json!({"quiescent": quiescent})),
             );
         }
-        let translator = Arc::new(translator.with_notification_cache(cache));
+        let translator = translator.reconfigured(|builder| builder.with_notification_cache(cache));
 
         let path = dir.path().join("main.rs");
         fs::write(&path, "fn main() {}\n").unwrap();
@@ -1619,7 +1616,6 @@ mod completion_detail_tests {
         );
         let path = dir.path().join("main.rs");
         fs::write(&path, "doc.getEl").unwrap();
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().to_string();

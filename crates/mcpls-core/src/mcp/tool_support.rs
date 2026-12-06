@@ -856,13 +856,14 @@ mod tests {
         config
     }
 
-    fn translator_for(configs: &[&LspServerConfig]) -> Translator {
-        Translator::new()
+    fn translator_for(configs: &[&LspServerConfig]) -> Arc<Translator> {
+        Translator::builder()
             .with_extensions(HashMap::from([(
                 FileExtension::from_static("rs"),
                 LanguageId::from_static("rust"),
             )]))
             .with_router(ToolRouter::from_configs(configs.iter().copied()).unwrap())
+            .build()
     }
 
     async fn make_dormant(translator: &Translator, config: &LspServerConfig) {
@@ -1025,9 +1026,11 @@ mod tests {
             .map(LanguageId::from_static)
             .collect();
         let ids = ["rust", "pyright", "tsserver", "gopls"].map(ServerId::from_static);
-        let translator = Translator::new().with_router(ToolRouter::catch_all(
-            ids.iter().cloned().zip(languages.iter().cloned()),
-        ));
+        let translator = Translator::builder()
+            .with_router(ToolRouter::catch_all(
+                ids.iter().cloned().zip(languages.iter().cloned()),
+            ))
+            .build();
         let failures: Vec<ServerSpawnFailure> = ids
             .iter()
             .zip(&languages)

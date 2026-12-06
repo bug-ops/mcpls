@@ -62,11 +62,11 @@ async fn prepare_rename_redacting(
     let dir = TempDir::new().unwrap();
     let (translator, mut server) =
         translator_with_capabilities(&dir, &ServerId::from_static("rust"), prepare_caps());
-    let translator = translator.with_startup_redactions(Arc::new(redactions));
+    let translator =
+        translator.reconfigured(|builder| builder.with_startup_redactions(Arc::new(redactions)));
     let path = dir.path().join("a.rs");
     fs::write(&path, "fn old_name() {}").unwrap();
 
-    let translator = Arc::new(translator);
     let handle = {
         let translator = Arc::clone(&translator);
         let path = path.to_string_lossy().into_owned();
@@ -306,7 +306,7 @@ fn tracked_translator(
     dir: &TempDir,
     caps: lsp_types::ServerCapabilities,
     source: &str,
-) -> (Translator, std::path::PathBuf, impl Sized) {
+) -> (Arc<Translator>, std::path::PathBuf, impl Sized) {
     let (translator, server) =
         translator_with_capabilities(dir, &ServerId::from_static("rust"), caps);
     let path = dir.path().join("a.rs");
@@ -544,7 +544,6 @@ async fn prepare_rename_character_past_the_line_end_is_forwarded() {
         translator_with_capabilities(&dir, &ServerId::from_static("rust"), prepare_caps());
     let path = dir.path().join("a.rs");
     fs::write(&path, "fn a() {}").unwrap();
-    let translator = Arc::new(translator);
     let handle = {
         let translator = Arc::clone(&translator);
         let path = path.to_string_lossy().into_owned();
@@ -646,14 +645,14 @@ async fn prepare_rename_routes_with_rename() {
         handles_config("renamer", vec![ToolKind::Rename]),
         handles_config("hoverer", vec![ToolKind::Hover]),
     ];
-    let mut translator = Translator::new()
+    let translator = Translator::builder()
         .with_extensions(std::collections::HashMap::from([(
             FileExtension::from_static("rs"),
             crate::config::LanguageId::from_static("rust"),
         )]))
-        .with_router(ToolRouter::from_configs(&configs).unwrap());
-    translator
-        .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        .with_router(ToolRouter::from_configs(&configs).unwrap())
+        .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+        .build();
 
     let (renamer_client, mut renamer) = fake_lsp_client();
     let (hoverer_client, _hoverer) = fake_lsp_client();
@@ -679,7 +678,6 @@ async fn prepare_rename_routes_with_rename() {
         })
     );
 
-    let translator = Arc::new(translator);
     let handle = {
         let translator = Arc::clone(&translator);
         tokio::spawn(async move {
@@ -723,7 +721,6 @@ async fn format_range_with(
     let path = dir.path().join("a.rs");
     fs::write(&path, source).unwrap();
 
-    let translator = Arc::new(translator);
     let handle = {
         let translator = Arc::clone(&translator);
         let path = path.to_string_lossy().into_owned();
@@ -840,7 +837,6 @@ async fn format_range_end_character_past_the_line_end_is_forwarded() {
         translator_with_capabilities(&dir, &ServerId::from_static("rust"), range_caps());
     let path = dir.path().join("a.rs");
     fs::write(&path, "a\nb\nc").unwrap();
-    let translator = Arc::new(translator);
     let handle = {
         let translator = Arc::clone(&translator);
         let path = path.to_string_lossy().into_owned();

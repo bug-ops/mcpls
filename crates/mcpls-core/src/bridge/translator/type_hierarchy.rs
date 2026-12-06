@@ -183,7 +183,6 @@ mod tests {
         fs::write(&path, "struct Base;").unwrap();
         let uri = Url::from_file_path(&path).unwrap().to_string();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().into_owned();
@@ -231,7 +230,6 @@ mod tests {
         let path = dir.path().join("a.rs");
         fs::write(&path, "let x = 1;").unwrap();
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let path = path.to_string_lossy().into_owned();
@@ -289,7 +287,6 @@ mod tests {
         let uri = Url::from_file_path(&path).unwrap().to_string();
         let item = checked_item(&uri);
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move {
@@ -369,7 +366,6 @@ mod tests {
         let raw_uri = format!("{}/sub/../a.rs", root_uri.trim_end_matches('/'));
         assert_ne!(raw_uri, canonical_uri);
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             let item = checked_item(&raw_uri);
@@ -394,7 +390,8 @@ mod tests {
 
     #[tokio::test]
     async fn walk_rejects_non_file_uri() {
-        let result = Translator::new()
+        let result = Translator::builder()
+            .build()
             .handle_subtypes(checked_item("https://example.com/a.rs"))
             .await;
         assert!(result.is_err());
@@ -410,7 +407,6 @@ mod tests {
         let uri = Url::from_file_path(&path).unwrap().to_string();
         let item = checked_item(&uri);
 
-        let translator = Arc::new(translator);
         let handle = {
             let translator = Arc::clone(&translator);
             tokio::spawn(async move { translator.handle_subtypes(item).await })

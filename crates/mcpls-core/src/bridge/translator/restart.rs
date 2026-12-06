@@ -748,18 +748,6 @@ impl Translator {
             .map_or_default(|slot| slot.restart.generation)
     }
 
-    /// Install how restarted servers get their diagnostics pump back.
-    ///
-    /// Called once, before the first server settles, so each initial pump is
-    /// registered with [`Self::set_notification_task`] as its server
-    /// registers; a repeat call keeps the first wiring. Restarts stay blocked
-    /// until startup has settled (see [`Self::begin_startup`]).
-    pub(crate) fn install_wiring(&self, wiring: Arc<dyn NotificationWiring>) {
-        if self.wiring.set(wiring).is_err() {
-            tracing::debug!("notification wiring already installed");
-        }
-    }
-
     /// Record the task consuming `id`'s notification lanes, so a restart can
     /// stop it before starting its replacement.
     pub(crate) fn set_notification_task(&self, id: &ServerId, handle: AbortHandle) {
@@ -852,8 +840,15 @@ impl Translator {
                 message: "startup was interrupted by a panic, so servers cannot be restarted; restart mcpls".to_string(),
             });
         }
-        let wiring = match (phase, self.wiring.get()) {
-            (Phase::Settling, _) | (_, None) => return Err(RestartOutcome::Initializing),
+        let wiring = match (phase, self.wiring.as_ref()) {
+            (Phase::Settling, _) => return Err(RestartOutcome::Initializing),
+            (_, None) => {
+                return Err(RestartOutcome::NotRunning {
+                    message:
+                        "this translator has no notification wiring, so servers cannot be restarted"
+                            .to_string(),
+                });
+            }
             (_, Some(wiring)) => wiring,
         };
         self.restart_cooldown_remaining(id)
@@ -983,7 +978,7 @@ impl Translator {
             }
             None => Vec::new(),
         };
-        if let Some(wiring) = self.wiring.get() {
+        if let Some(wiring) = &self.wiring {
             wiring.publish_invalidated(&cleared).await;
         }
     }
@@ -1238,25 +1233,26 @@ mod tests {
         let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
         let id = ServerId::from_static("rust");
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
             )]))
-            .with_notification_cache(Arc::clone(&cache));
-        translator.set_workspace_roots(roots.clone());
+            .with_notification_cache(Arc::clone(&cache))
+            .with_workspace_roots(roots.clone())
+            .with_notification_wiring(Arc::new(PumpWiring::new(
+                PumpShared {
+                    roles: DiagnosticsRoles::default(),
+                    notification_cache: cache,
+                    subs: SubscriptionRegistry::new(),
+                    workspace_roots: roots.clone(),
+                },
+                CancellationToken::new(),
+            )))
+            .build();
         translator.register_server_complete(crate::lsp::fake_lsp_server_with_config(
             crate::config::LspServerConfig::rust_analyzer(),
         ));
-        translator.install_wiring(Arc::new(PumpWiring::new(
-            PumpShared {
-                roles: DiagnosticsRoles::default(),
-                notification_cache: cache,
-                subs: SubscriptionRegistry::new(),
-                workspace_roots: translator.workspace_roots.clone(),
-            },
-            CancellationToken::new(),
-        )));
         vet_server_arguments(&translator, &id, roots, &tool);
 
         let result = translator
@@ -1312,15 +1308,27 @@ mod tests {
         async fn fixture(dir: TempDir, script: &Path, wired: bool) -> Fixture {
             let id = ServerId::from_static("rust");
             let cache = Arc::new(Mutex::new(NotificationCache::new()));
-            let mut translator = Translator::new()
+            let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
+            let wiring = PumpWiring::new(
+                PumpShared {
+                    roles: crate::runtime::pump::DiagnosticsRoles::default(),
+                    notification_cache: Arc::clone(&cache),
+                    subs: SubscriptionRegistry::new(),
+                    workspace_roots: roots.clone(),
+                },
+                CancellationToken::new(),
+            );
+            let mut builder = Translator::builder()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache));
-            translator.set_workspace_roots(
-                WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
-            );
+                .with_notification_cache(Arc::clone(&cache))
+                .with_workspace_roots(roots);
+            if wired {
+                builder = builder.with_notification_wiring(Arc::new(wiring.clone()));
+            }
+            let translator = builder.build();
 
             let crate::lsp::SpawnedServer { server, lanes } =
                 crate::lsp::LspServer::spawn(stub_server_config("rust", script))
@@ -1329,22 +1337,10 @@ mod tests {
             let receivers = NotificationReceivers::new(lanes, None);
             translator.register_server_complete(server);
 
-            let wiring = PumpWiring::new(
-                PumpShared {
-                    roles: crate::runtime::pump::DiagnosticsRoles::default(),
-                    notification_cache: Arc::clone(&cache),
-                    subs: SubscriptionRegistry::new(),
-                    workspace_roots: translator.workspace_roots.clone(),
-                },
-                CancellationToken::new(),
-            );
             let pump = wiring.spawn_pump(id.clone(), receivers, DiagnosticsRole::Authoritative);
             translator.set_notification_task(&id, pump);
-            if wired {
-                translator.install_wiring(Arc::new(wiring));
-            }
             Fixture {
-                translator: Arc::new(translator),
+                translator,
                 cache,
                 id,
                 dir,
@@ -1557,10 +1553,12 @@ mod tests {
         #[tokio::test]
         async fn test_restart_of_a_startup_failed_server_reports_not_running() {
             let id = ServerId::from_static("rust");
-            let translator = Translator::new().with_router(ToolRouter::catch_all([(
-                id.clone(),
-                LanguageId::from_static("rust"),
-            )]));
+            let translator = Translator::builder()
+                .with_router(ToolRouter::catch_all([(
+                    id.clone(),
+                    LanguageId::from_static("rust"),
+                )]))
+                .build();
             translator.record_startup_failures(&[ServerSpawnFailure {
                 server_id: id.clone(),
                 language_id: LanguageId::from_static("rust"),
@@ -1585,8 +1583,9 @@ mod tests {
         #[tokio::test]
         async fn test_restart_all_reports_a_refused_server_as_not_running() {
             let config = crate::config::LspServerConfig::rust_analyzer();
-            let translator =
-                Translator::new().with_router(ToolRouter::from_configs([&config]).unwrap());
+            let translator = Translator::builder()
+                .with_router(ToolRouter::from_configs([&config]).unwrap())
+                .build();
             translator.record_refusals(&[ServerSpawnFailure {
                 server_id: config.id(),
                 language_id: config.language_id.clone(),
@@ -1640,7 +1639,7 @@ mod tests {
         #[tokio::test]
         async fn test_restart_permit_classifies_in_order() {
             let id = ServerId::from_static("rust");
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             assert_matches!(
                 translator.restart_permit(&id),
                 Err(RestartOutcome::NotRunning { .. })
@@ -1665,12 +1664,22 @@ mod tests {
             );
 
             let config = crate::config::LspServerConfig::rust_analyzer();
-            let running = Translator::new();
+            let running = Translator::builder().build();
             running
                 .register_server_complete(crate::lsp::fake_lsp_server_with_config(config.clone()));
             let rid = config.id();
             assert_matches!(
                 running.restart_permit(&rid),
+                Err(RestartOutcome::NotRunning { .. })
+            );
+
+            let wired = Translator::builder()
+                .with_notification_wiring(Arc::new(crate::test_lsp::GatedWiring::closed()))
+                .build();
+            wired.register_server_complete(crate::lsp::fake_lsp_server_with_config(config));
+            let _settling = wired.begin_startup();
+            assert_matches!(
+                wired.restart_permit(&rid),
                 Err(RestartOutcome::Initializing)
             );
 
@@ -1691,7 +1700,7 @@ mod tests {
 
         #[test]
         fn test_dropping_the_startup_guard_clears_the_flag() {
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             let startup = translator.begin_startup();
             assert_eq!(*lock_std(&translator.phase), Phase::Settling);
             drop(startup);
@@ -1702,10 +1711,12 @@ mod tests {
         async fn test_restart_of_a_startup_failed_server_while_startup_settles_reports_not_running()
         {
             let id = ServerId::from_static("rust");
-            let translator = Translator::new().with_router(ToolRouter::catch_all([(
-                id.clone(),
-                LanguageId::from_static("rust"),
-            )]));
+            let translator = Translator::builder()
+                .with_router(ToolRouter::catch_all([(
+                    id.clone(),
+                    LanguageId::from_static("rust"),
+                )]))
+                .build();
             translator.record_startup_failures(&[ServerSpawnFailure {
                 server_id: id,
                 language_id: LanguageId::from_static("rust"),
@@ -1729,10 +1740,12 @@ mod tests {
         #[tokio::test]
         async fn test_restart_of_a_still_expected_server_reports_initializing() {
             let id = ServerId::from_static("rust");
-            let translator = Translator::new().with_router(ToolRouter::catch_all([(
-                id.clone(),
-                LanguageId::from_static("rust"),
-            )]));
+            let translator = Translator::builder()
+                .with_router(ToolRouter::catch_all([(
+                    id.clone(),
+                    LanguageId::from_static("rust"),
+                )]))
+                .build();
             translator.set_expected_servers(HashSet::from([id]));
 
             let result = translator
@@ -1744,7 +1757,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn test_restart_before_the_wiring_is_installed_reports_initializing() {
+        async fn test_restart_without_wiring_reports_not_running() {
             let dir = TempDir::new().unwrap();
             let log = dir.path().join("server.log");
             let script = write_protocol_server_script(dir.path(), &log, None);
@@ -1756,7 +1769,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(*only_outcome(&result), RestartOutcome::Initializing);
+            assert_matches!(
+                only_outcome(&result),
+                RestartOutcome::NotRunning { message } if message.contains("notification wiring")
+            );
             assert_eq!(read_log(&log).matches("started").count(), 1);
             assert!(fx.registered());
         }
@@ -1981,7 +1997,7 @@ mod tests {
         async fn test_take_leaves_the_server_expected_in_the_same_step_and_restore_runs_it_again() {
             let config = crate::config::LspServerConfig::rust_analyzer();
             let id = config.id();
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.register_server_complete(crate::lsp::fake_lsp_server_with_config(config));
 
             let held = Deregistered::take(&translator, &id).unwrap();
@@ -2009,19 +2025,21 @@ mod tests {
         async fn test_overlapping_requests_over_more_than_four_servers_restart_each_once() {
             let dir = TempDir::new().unwrap();
             let cache = Arc::new(Mutex::new(NotificationCache::new()));
-            let mut translator = Translator::new().with_notification_cache(Arc::clone(&cache));
-            translator.set_workspace_roots(
-                WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
-            );
+            let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
             let wiring = PumpWiring::new(
                 PumpShared {
                     roles: crate::runtime::pump::DiagnosticsRoles::default(),
                     notification_cache: Arc::clone(&cache),
                     subs: SubscriptionRegistry::new(),
-                    workspace_roots: translator.workspace_roots.clone(),
+                    workspace_roots: roots.clone(),
                 },
                 CancellationToken::new(),
             );
+            let translator = Translator::builder()
+                .with_notification_cache(Arc::clone(&cache))
+                .with_workspace_roots(roots)
+                .with_notification_wiring(Arc::new(wiring.clone()))
+                .build();
             let mut logs = Vec::new();
             for index in 0..6 {
                 let name = format!("s{index}");
@@ -2040,7 +2058,6 @@ mod tests {
                 translator.set_notification_task(&id, pump);
                 logs.push(log);
             }
-            translator.install_wiring(Arc::new(wiring));
 
             let (a, b) = tokio::join!(
                 translator.restart_servers(RestartTarget::All),
@@ -2101,7 +2118,7 @@ mod tests {
         #[tokio::test]
         async fn test_an_unregistered_server_is_never_throttled() {
             let id = ServerId::from_static("rust");
-            let translator = Translator::new();
+            let translator = Translator::builder().build();
             translator.set_expected_servers(HashSet::from([id.clone()]));
             lock_std(&translator.servers)
                 .get_mut(&id)

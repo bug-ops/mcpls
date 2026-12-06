@@ -64,7 +64,7 @@ fn fixture() -> Fixture {
         translator_with_capabilities(&dir, &ServerId::from_static("rust"), full_caps());
     Fixture {
         dir,
-        translator: Arc::new(translator),
+        translator,
         server,
     }
 }

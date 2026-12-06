@@ -249,16 +249,16 @@ async fn test_sweep_leaves_a_dead_server_alone() {
     let dir = tempfile::TempDir::new().unwrap();
     let id = ServerId::from_static("rust");
     let dead = crate::lsp::fake_lsp_server_with_dead_loop_and_live_child();
-    let mut translator = Translator::new()
+    let translator = Translator::builder()
         .with_extensions(crate::test_lsp::test_extensions())
         .with_router(crate::config::ToolRouter::catch_all([(
             id.clone(),
             crate::config::LanguageId::from_static("rust"),
-        )]));
-    translator.set_workspace_roots(WorkspaceRoots::from_paths(&[canonical_dir(&dir)]).unwrap());
+        )]))
+        .with_workspace_roots(WorkspaceRoots::from_paths(&[canonical_dir(&dir)]).unwrap())
+        .build();
     translator.register_client(id.clone(), dead.client().clone());
     translator.register_server(id.clone(), dead);
-    let translator = Arc::new(translator);
     lock_std(&translator.servers)
         .server_mut(&id)
         .unwrap()
@@ -520,7 +520,6 @@ async fn messages_for_a_swept_edit(capabilities: lsp_types::ServerCapabilities) 
     let dir = TempDir::new().unwrap();
     let id = Fixture::rust();
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator);
     let file = canonical_dir(&dir).join("lib.rs");
     fs::write(&file, "fn main() {}").unwrap();
     drop(
@@ -612,7 +611,6 @@ async fn test_sweep_sends_did_save_once_per_change() {
     let id = Fixture::rust();
     let capabilities = sync_options(Some(lsp_types::Save::Bool(true)));
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator);
     let file = canonical_dir(&dir).join("lib.rs");
     fs::write(&file, "fn main() {}").unwrap();
     drop(
@@ -653,7 +651,8 @@ async fn test_sweep_sends_no_did_save_in_an_untrusted_workspace() {
     let id = Fixture::rust();
     let capabilities = sync_options(Some(lsp_types::Save::Bool(true)));
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator.with_workspace_trust(WorkspaceTrust::untrusted([id])));
+    let translator = translator
+        .reconfigured(|builder| builder.with_workspace_trust(WorkspaceTrust::untrusted([id])));
     let file = canonical_dir(&dir).join("lib.rs");
     fs::write(&file, "fn main() {}").unwrap();
     drop(
@@ -687,10 +686,12 @@ async fn test_sweep_sends_did_save_for_a_reopened_file() {
     let id = Fixture::rust();
     let capabilities = sync_options(Some(lsp_types::Save::Bool(true)));
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator.with_resource_limits(ResourceLimits {
-        max_documents: DocumentLimit::new(1),
-        ..ResourceLimits::default()
-    }));
+    let translator = translator.reconfigured(|builder| {
+        builder.with_resource_limits(ResourceLimits {
+            max_documents: DocumentLimit::new(1),
+            ..ResourceLimits::default()
+        })
+    });
     let (file, other) = (
         canonical_dir(&dir).join("lib.rs"),
         canonical_dir(&dir).join("other.rs"),
@@ -736,10 +737,12 @@ async fn test_sweep_sends_no_did_save_for_a_reopen_with_identical_content() {
     let id = Fixture::rust();
     let capabilities = sync_options(Some(lsp_types::Save::Bool(true)));
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator.with_resource_limits(ResourceLimits {
-        max_documents: DocumentLimit::new(1),
-        ..ResourceLimits::default()
-    }));
+    let translator = translator.reconfigured(|builder| {
+        builder.with_resource_limits(ResourceLimits {
+            max_documents: DocumentLimit::new(1),
+            ..ResourceLimits::default()
+        })
+    });
     let (file, other) = (
         canonical_dir(&dir).join("lib.rs"),
         canonical_dir(&dir).join("other.rs"),
@@ -774,7 +777,6 @@ async fn test_sweep_sends_did_save_for_a_change_a_tool_call_resynced_outside_the
     let id = Fixture::rust();
     let capabilities = sync_options(Some(lsp_types::Save::Bool(true)));
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator);
     let file = canonical_dir(&dir).join("lib.rs");
     fs::write(&file, "fn main() {}").unwrap();
     drop(
@@ -811,7 +813,6 @@ async fn test_sweep_sends_did_save_for_an_edit_made_after_the_memo_forgot_the_fi
     let id = Fixture::rust();
     let capabilities = sync_options(Some(lsp_types::Save::Bool(true)));
     let (translator, mut server) = translator_with_capabilities(&dir, &id, capabilities);
-    let translator = Arc::new(translator);
     let file = canonical_dir(&dir).join("lib.rs");
     fs::write(&file, "fn main() {}").unwrap();
     drop(

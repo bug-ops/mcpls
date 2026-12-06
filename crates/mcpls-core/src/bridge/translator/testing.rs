@@ -133,22 +133,22 @@ pub(super) fn translator_with_capabilities(
     dir: &TempDir,
     server_id: &ServerId,
     capabilities: lsp_types::ServerCapabilities,
-) -> (Translator, FakeServer) {
+) -> (Arc<Translator>, FakeServer) {
     let mut extensions = HashMap::new();
     extensions.insert(
         FileExtension::from_static("rs"),
         LanguageId::from_static("rust"),
     );
 
-    let mut translator = Translator::new()
+    let translator = Translator::builder()
         .with_cold_window(std::time::Duration::ZERO)
         .with_extensions(extensions)
         .with_router(ToolRouter::catch_all([(
             server_id.clone(),
             LanguageId::from_static("rust"),
-        )]));
-    translator
-        .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        )]))
+        .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+        .build();
 
     let (client, server) = fake_lsp_client();
     translator.register_client(server_id.clone(), client);
@@ -165,22 +165,22 @@ pub(super) fn translator_with_capabilities_and_encoding(
     server_id: &ServerId,
     capabilities: lsp_types::ServerCapabilities,
     position_encoding: lsp_types::PositionEncodingKind,
-) -> (Translator, FakeServer) {
+) -> (Arc<Translator>, FakeServer) {
     let mut extensions = HashMap::new();
     extensions.insert(
         FileExtension::from_static("rs"),
         LanguageId::from_static("rust"),
     );
 
-    let mut translator = Translator::new()
+    let translator = Translator::builder()
         .with_cold_window(std::time::Duration::ZERO)
         .with_extensions(extensions)
         .with_router(ToolRouter::catch_all([(
             server_id.clone(),
             LanguageId::from_static("rust"),
-        )]));
-    translator
-        .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
+        )]))
+        .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+        .build();
 
     let (client, server) = fake_lsp_client();
     translator.register_client(server_id.clone(), client);

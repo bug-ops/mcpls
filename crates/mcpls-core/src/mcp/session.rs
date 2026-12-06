@@ -667,7 +667,7 @@ struct RegistryInner {
 /// // on their first subscribe.
 /// let registry = SubscriptionRegistry::new();
 /// let server = McplsServer::new(
-///     Arc::new(Translator::new()),
+///     Translator::builder().build(),
 ///     Arc::new(Mutex::new(NotificationCache::new())),
 ///     WorkspaceRoots::default(),
 ///     registry.clone(),

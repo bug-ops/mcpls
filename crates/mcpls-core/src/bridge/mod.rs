@@ -67,10 +67,11 @@ pub use translator::{
     RestartServerResult, RestartTarget, ResultContext, RouteSupport, SelectionRangesResult,
     ServerIds, ServerIdsError, ServerRestartEntry, SourceOutcome, SourceSkipReason, Symbol,
     SymbolFidelity, SymbolKindFilter, SymbolName, SymbolQuery, SymbolTarget, TabSize, TextEdit,
-    TextField, Translator, TypeHierarchyResult, UnavailableReason, WorkspaceChange, WorkspaceQuery,
+    TextField, Translator, TranslatorBuilder, TypeHierarchyResult, UnavailableReason,
+    WorkspaceChange, WorkspaceQuery,
 };
 pub(crate) use translator::{
-    CallHierarchyPrepareResult, ChangeFlush, CodeActionsResult, DiagnosticsRole,
+    CallHierarchyPrepareResult, ChangeFlush, CodeActionsResult, DiagnosticsRole, FileWatchWiring,
     IncomingCallsResult, InlayHintsResult, Interest, MAX_COMPANION_FILES, MAX_SWEPT_FILES_PER_TICK,
     NotificationReceivers, NotificationWiring, OutgoingCallsResult, SWEEP_INTERVAL,
     ServerLogsResult, ServerMessagesResult, SignatureHelpResult, SweepContext, SweepMemo,

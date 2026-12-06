@@ -971,17 +971,18 @@ mod tests {
         let file = dir.path().join("lib.rs");
         std::fs::write(&file, "fn main() {}").unwrap();
         let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(crate::test_lsp::test_extensions())
             .with_router(ToolRouter::catch_all([(
                 ServerId::from_static("rust"),
                 LanguageId::from_static("rust"),
-            )]));
-        translator.set_workspace_roots(roots.clone());
+            )]))
+            .with_workspace_roots(roots.clone())
+            .build();
         let (client, fake_lsp) = crate::test_lsp::fake_lsp_client();
         translator.register_client(ServerId::from_static("rust"), client);
         let server = McplsServer::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             roots,
             SubscriptionRegistry::new(),

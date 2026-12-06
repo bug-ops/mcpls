@@ -1590,7 +1590,7 @@ mod settled_tests {
     }
 
     struct Fixture {
-        translator: Translator,
+        translator: Arc<Translator>,
         requests: Arc<AtomicUsize>,
         path: String,
         _dir: TempDir,
@@ -1610,8 +1610,9 @@ mod settled_tests {
         let path = dir.path().join("a.rs");
         fs::write(&path, "fn a() {}").unwrap();
         Fixture {
-            translator: translator
-                .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(4).unwrap()),
+            translator: translator.reconfigured(|builder| {
+                builder.with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(4).unwrap())
+            }),
             requests: serve(server, on_open, steps),
             path: path.to_string_lossy().into_owned(),
             _dir: dir,
@@ -1799,7 +1800,7 @@ mod settled_tests {
         let mut fixture = fixture(vec![left_open(STUCK, 1)]);
         fixture.translator = fixture
             .translator
-            .with_notification_cache(Arc::new(Mutex::new(cache)));
+            .reconfigured(|builder| builder.with_notification_cache(Arc::new(Mutex::new(cache))));
         let started = Instant::now();
 
         assert_eq!(fixture.references().await.unwrap(), 1);
@@ -1996,10 +1997,13 @@ mod settled_tests {
 
     fn cold_fixture(timeout_seconds: u64) -> Fixture {
         let mut fixture = fixture(vec![quiet(1)]);
-        fixture.translator = fixture
-            .translator
-            .with_cold_window(COLD_WINDOW)
-            .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(timeout_seconds).unwrap());
+        fixture.translator = fixture.translator.reconfigured(|builder| {
+            builder
+                .with_cold_window(COLD_WINDOW)
+                .with_indexing_ready_timeout(
+                    IndexingReadyTimeoutSecs::new(timeout_seconds).unwrap(),
+                )
+        });
         fixture
     }
 
@@ -2047,7 +2051,9 @@ mod settled_tests {
     #[tokio::test(start_paused = true)]
     async fn a_deadline_inside_the_cold_window_fails_rename_and_flags_references() {
         let mut fixture = cold_fixture(4);
-        fixture.translator = fixture.translator.with_cold_window(Duration::from_mins(1));
+        fixture.translator = fixture
+            .translator
+            .reconfigured(|builder| builder.with_cold_window(Duration::from_mins(1)));
 
         assert_matches!(
             fixture.rename().await.unwrap_err(),
@@ -2066,7 +2072,7 @@ mod settled_tests {
         let mut fixture = cold_fixture(30);
         fixture.translator = fixture
             .translator
-            .with_notification_cache(Arc::new(Mutex::new(cache)));
+            .reconfigured(|builder| builder.with_notification_cache(Arc::new(Mutex::new(cache))));
         let asked = tokio::time::Instant::now();
 
         assert_eq!(fixture.rename().await.unwrap(), 1);
@@ -2087,7 +2093,7 @@ mod settled_tests {
         }]);
         fixture.translator = fixture
             .translator
-            .with_notification_cache(Arc::clone(&cache));
+            .reconfigured(|builder| builder.with_notification_cache(Arc::clone(&cache)));
 
         for call in 0..5 {
             // The pump applies the pair while the request is in flight.
@@ -2190,6 +2196,9 @@ mod settled_tests {
     /// #1016: the translator a server runs with holds requests back by default.
     #[test]
     fn the_cold_window_is_on_by_default() {
-        assert_eq!(Translator::new().cold_window, Duration::from_secs(2));
+        assert_eq!(
+            Translator::builder().build().cold_window,
+            Duration::from_secs(2)
+        );
     }
 }

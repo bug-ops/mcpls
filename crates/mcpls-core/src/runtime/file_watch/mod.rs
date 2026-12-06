@@ -41,7 +41,7 @@ use self::source::{
 use self::sweep::{
     Audience, MAX_SWEPT_ENTRIES, SweepCause, SweepCoverage, SweepOutcome, SweepPlan, sweep,
 };
-use crate::bridge::{ChangeFlush, Translator, try_path_to_uri};
+use crate::bridge::{ChangeFlush, FileWatchWiring, Translator, try_path_to_uri};
 use crate::config::ServerId;
 use crate::error::{BackgroundTask, ErrorChain, Result};
 use crate::lsp::watched_files::{FileChangeKind, WatchRegistry, WatchSignal};
@@ -1567,20 +1567,61 @@ fn spawn_engine(
     FileWatchHandle { stop, task }
 }
 
-/// Starts reporting file changes, until `cancel` fires or the handle is
-/// stopped. `None` when file watching is off: in an untrusted workspace or
-/// when no configured server can be offered it.
-pub fn spawn_file_watch(
-    translator: &Arc<Translator>,
-    cancel: &CancellationToken,
-) -> Option<FileWatchHandle> {
-    let signal = translator.watch_signal()?.clone();
+/// File watching before the translator it serves exists: the signal the
+/// connections raise and the flush a request waits for, both of which the
+/// translator is built with, and the queue [`spawn_file_watch`] starts the
+/// watcher on.
+#[derive(Debug)]
+pub struct PreparedWatch {
+    signal: WatchSignal,
+    requests: mpsc::Receiver<FlushRequest>,
+    active: Arc<AtomicBool>,
+    wiring: FileWatchWiring,
+}
+
+impl PreparedWatch {
+    /// The signal every connection raises when it wants file changes.
+    pub(crate) const fn signal(&self) -> &WatchSignal {
+        &self.signal
+    }
+
+    /// What the translator is built with to turn file watching on.
+    pub(crate) fn wiring(&self) -> FileWatchWiring {
+        self.wiring.clone()
+    }
+}
+
+/// Creates the parts of file watching a translator is built with.
+pub fn prepare_file_watch() -> PreparedWatch {
+    let signal = WatchSignal::default();
     let (requests, received) = mpsc::channel(FLUSH_QUEUE);
     let active = Arc::<AtomicBool>::default();
-    translator.install_change_flush(Arc::new(FileWatchFlush {
+    let flush = Arc::new(FileWatchFlush {
         requests,
         active: Arc::clone(&active),
-    }));
+    });
+    PreparedWatch {
+        wiring: FileWatchWiring::new(signal.clone(), flush),
+        signal,
+        requests: received,
+        active,
+    }
+}
+
+/// Starts reporting file changes, until `cancel` fires or the handle is
+/// stopped. `watch` comes from [`prepare_file_watch`], and `translator` must
+/// have been built with its [`PreparedWatch::wiring`].
+pub fn spawn_file_watch(
+    translator: &Arc<Translator>,
+    watch: PreparedWatch,
+    cancel: &CancellationToken,
+) -> FileWatchHandle {
+    let PreparedWatch {
+        signal,
+        requests: received,
+        active,
+        wiring: _,
+    } = watch;
     let setup = Setup {
         fleet: Arc::new(TranslatorFleet(Arc::clone(translator))),
         signal,
@@ -1596,7 +1637,7 @@ pub fn spawn_file_watch(
         max_watched_dirs: MAX_WATCHED_DIRS,
         active,
     };
-    Some(spawn_engine(setup, received, cancel.child_token()))
+    spawn_engine(setup, received, cancel.child_token())
 }
 
 /// Stops the watcher and waits until its event threads, sweeps and deliveries
@@ -1610,5 +1651,7 @@ pub async fn stop_file_watch(handle: FileWatchHandle) {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;
 #[cfg(test)]
 mod tests;

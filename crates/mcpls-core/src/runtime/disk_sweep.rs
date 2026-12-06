@@ -477,7 +477,7 @@ mod tests {
             let server_id = ServerId::from_static("rust");
             let cache = Arc::new(Mutex::new(NotificationCache::new()));
             let subs = SubscriptionRegistry::new();
-            let mut translator = Translator::new()
+            let translator = Translator::builder()
                 .with_resource_limits(limits)
                 .with_extensions(test_extensions())
                 .with_router(ToolRouter::catch_all([(
@@ -486,20 +486,21 @@ mod tests {
                 )]))
                 .with_notification_cache(Arc::clone(&cache));
             let roots = WorkspaceRoots::from_paths(&[root]).unwrap();
-            translator.set_workspace_roots(roots.clone());
+            let cancel = CancellationToken::new();
+            let translator = translator
+                .with_workspace_roots(roots.clone())
+                .with_notification_wiring(Arc::new(PumpWiring::new(
+                    PumpShared {
+                        roles: DiagnosticsRoles::default(),
+                        notification_cache: Arc::clone(&cache),
+                        subs: subs.clone(),
+                        workspace_roots: roots,
+                    },
+                    cancel.clone(),
+                )))
+                .build();
             let (client, server) = fake_lsp_client();
             translator.register_client(server_id, client);
-            let cancel = CancellationToken::new();
-            translator.install_wiring(Arc::new(PumpWiring::new(
-                PumpShared {
-                    roles: DiagnosticsRoles::default(),
-                    notification_cache: Arc::clone(&cache),
-                    subs: subs.clone(),
-                    workspace_roots: roots,
-                },
-                cancel.clone(),
-            )));
-            let translator = Arc::new(translator);
             cache
                 .lock()
                 .await
@@ -704,7 +705,7 @@ mod tests {
         let (wedged_id, healthy_id) = (ServerId::from_static("rust"), ServerId::from_static("ts"));
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
         let subs = SubscriptionRegistry::new();
-        let mut translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([
                 (wedged_id.clone(), LanguageId::from_static("rust")),
@@ -714,22 +715,23 @@ mod tests {
                 ),
             ]));
         let roots = WorkspaceRoots::from_paths(&[root]).unwrap();
-        translator.set_workspace_roots(roots.clone());
+        let cancel = CancellationToken::new();
+        let translator = translator
+            .with_workspace_roots(roots.clone())
+            .with_notification_wiring(Arc::new(PumpWiring::new(
+                PumpShared {
+                    roles: DiagnosticsRoles::default(),
+                    notification_cache: Arc::clone(&cache),
+                    subs: subs.clone(),
+                    workspace_roots: roots,
+                },
+                cancel.clone(),
+            )))
+            .build();
         let (wedged_client, wedged_server) = fake_lsp_client();
         let (healthy_client, healthy_server) = fake_lsp_client();
         translator.register_client(wedged_id.clone(), wedged_client);
         translator.register_client(healthy_id, healthy_client);
-        let cancel = CancellationToken::new();
-        translator.install_wiring(Arc::new(PumpWiring::new(
-            PumpShared {
-                roles: DiagnosticsRoles::default(),
-                notification_cache: Arc::clone(&cache),
-                subs: subs.clone(),
-                workspace_roots: roots,
-            },
-            cancel.clone(),
-        )));
-        let translator = Arc::new(translator);
         cache
             .lock()
             .await
@@ -801,16 +803,17 @@ mod tests {
 
     fn sweep_over_two_servers() -> (DiskSweep, ServerId, ServerId) {
         let (rust, ts) = (ServerId::from_static("rust"), ServerId::from_static("ts"));
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([
                 (rust.clone(), LanguageId::from_static("rust")),
                 (ts.clone(), LanguageId::from_static("typescriptreact")),
-            ]));
+            ]))
+            .build();
         translator.register_client(rust.clone(), fake_lsp_client().0);
         translator.register_client(ts.clone(), fake_lsp_client().0);
         let sweep = DiskSweep::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             SubscriptionRegistry::new(),
             CancellationToken::new(),
@@ -1042,13 +1045,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_companions_are_the_most_recent_files_of_a_served_server() {
         let (rust, ts) = (ServerId::from_static("rust"), ServerId::from_static("ts"));
-        let translator = Translator::new()
+        let translator = Translator::builder()
             .with_resource_limits(unlimited_documents())
             .with_extensions(test_extensions())
             .with_router(ToolRouter::catch_all([
                 (rust.clone(), LanguageId::from_static("rust")),
                 (ts.clone(), LanguageId::from_static("typescriptreact")),
-            ]));
+            ]))
+            .build();
         translator.register_client(rust.clone(), fake_lsp_client().0);
         translator.register_client(ts, fake_lsp_client().0);
         let tracker = Arc::clone(translator.document_tracker());
@@ -1062,7 +1066,7 @@ mod tests {
             tokio::time::advance(Duration::from_millis(1)).await;
         }
         let sweep = DiskSweep::new(
-            Arc::new(translator),
+            translator,
             Arc::new(Mutex::new(NotificationCache::new())),
             SubscriptionRegistry::new(),
             CancellationToken::new(),
@@ -1192,7 +1196,7 @@ mod tests {
             let server_id = ServerId::from_static("rust");
             let cache = Arc::new(Mutex::new(NotificationCache::new()));
             let subs = SubscriptionRegistry::new();
-            let mut translator = Translator::new()
+            let translator = Translator::builder()
                 .with_extensions(test_extensions())
                 .with_router(ToolRouter::catch_all([(
                     server_id.clone(),
@@ -1200,21 +1204,22 @@ mod tests {
                 )]))
                 .with_notification_cache(Arc::clone(&cache));
             let roots = WorkspaceRoots::from_paths(std::slice::from_ref(&root)).unwrap();
-            translator.set_workspace_roots(roots.clone());
+            let stop = CancellationToken::new();
+            let translator = translator
+                .with_workspace_roots(roots.clone())
+                .with_notification_wiring(Arc::new(PumpWiring::new(
+                    PumpShared {
+                        roles: DiagnosticsRoles::default(),
+                        notification_cache: Arc::clone(&cache),
+                        subs: subs.clone(),
+                        workspace_roots: roots,
+                    },
+                    stop.clone(),
+                )))
+                .build();
             let (client, server) = fake_lsp_client();
             let request_timeout = client.request_timeout();
             translator.register_client(server_id, client);
-            let stop = CancellationToken::new();
-            translator.install_wiring(Arc::new(PumpWiring::new(
-                PumpShared {
-                    roles: DiagnosticsRoles::default(),
-                    notification_cache: Arc::clone(&cache),
-                    subs: subs.clone(),
-                    workspace_roots: roots,
-                },
-                stop.clone(),
-            )));
-            let translator = Arc::new(translator);
             cache
                 .lock()
                 .await

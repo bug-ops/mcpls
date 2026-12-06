@@ -3,6 +3,7 @@
 //! waits for so a server hears of a change before it is asked about it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -30,28 +31,26 @@ pub trait ChangeFlush: Send + Sync + std::fmt::Debug {
     fn flush<'a>(&'a self, targets: &'a [ConnectionId], deadline: Instant) -> BoxFuture<'a, ()>;
 }
 
+/// What turns file watching on for a translator: the signal the connections
+/// raise and the flush a request waits for.
+#[derive(Debug, Clone)]
+pub struct FileWatchWiring {
+    pub(super) signal: WatchSignal,
+    pub(super) flush: Arc<dyn ChangeFlush>,
+}
+
+impl FileWatchWiring {
+    /// Wires `signal` and `flush`.
+    pub fn new(signal: WatchSignal, flush: Arc<dyn ChangeFlush>) -> Self {
+        Self { signal, flush }
+    }
+}
+
 impl Translator {
-    /// Turns file watching on, returning the signal the connections raise.
-    pub(crate) fn enable_file_watching(&self) -> WatchSignal {
-        self.watch_signal.get_or_init(WatchSignal::default).clone()
-    }
-
-    /// The watch signal, when file watching is on.
-    pub(crate) fn watch_signal(&self) -> Option<&WatchSignal> {
-        self.watch_signal.get()
-    }
-
     /// Tells the watcher the set of running servers changed.
     pub(super) fn raise_watch_signal(&self) {
-        if let Some(signal) = self.watch_signal.get() {
+        if let Some(signal) = &self.watch_signal {
             signal.raise();
-        }
-    }
-
-    /// Installs how a request flushes pending changes; the first wins.
-    pub(crate) fn install_change_flush(&self, flush: std::sync::Arc<dyn ChangeFlush>) {
-        if self.change_flush.set(flush).is_err() {
-            debug!("change flush already installed");
         }
     }
 
@@ -65,7 +64,7 @@ impl Translator {
         {
             return;
         }
-        if let Some(flush) = self.change_flush.get() {
+        if let Some(flush) = &self.change_flush {
             let deadline = Instant::now();
             let deadline = deadline.checked_add(FLUSH_BUDGET).unwrap_or(deadline);
             flush.flush(&[client.connection_id()], deadline).await;
@@ -132,7 +131,7 @@ impl Translator {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Mutex as StdMutex;
 
     use serde_json::json;
 
@@ -157,9 +156,13 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_connection_with_watchers_waits_for_the_flush() {
-        let translator = Translator::new();
         let flush = Arc::new(RecordingFlush::default());
-        translator.install_change_flush(Arc::<RecordingFlush>::clone(&flush));
+        let translator = Translator::builder()
+            .with_file_watching(FileWatchWiring::new(
+                WatchSignal::default(),
+                Arc::<RecordingFlush>::clone(&flush),
+            ))
+            .build();
         let unoffered = LspClient::new(LspServerConfig::rust_analyzer());
         let registry = Arc::new(WatchRegistry::new(
             WorkspaceRoots::default(),

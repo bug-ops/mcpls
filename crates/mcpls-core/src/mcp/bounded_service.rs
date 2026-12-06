@@ -97,7 +97,7 @@ mod tests {
 
     fn server() -> McplsServer {
         McplsServer::new(
-            Arc::new(Translator::new()),
+            Translator::builder().build(),
             Arc::new(Mutex::new(NotificationCache::new())),
             WorkspaceRoots::default(),
             SubscriptionRegistry::new(),

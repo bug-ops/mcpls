@@ -87,15 +87,6 @@ impl Drop for TransitionGuard {
 }
 
 impl Translator {
-    /// Lets the translator spawn tasks that outlive the request that needs
-    /// them. Call once, on the shared translator, before any server can
-    /// start on demand.
-    pub(crate) fn install_self(self: &Arc<Self>) {
-        if self.myself.set(Arc::downgrade(self)).is_err() {
-            debug!("translator already installed");
-        }
-    }
-
     /// Registers `config` as a server that starts on demand.
     pub(crate) async fn register_dormant(&self, config: ServerInitConfig) {
         let id = config.server_config().id();
@@ -188,10 +179,14 @@ impl Translator {
             return Err(initializing());
         }
         // Before the slot changes: without wiring the server could not push.
-        let (Some(wiring), Some(myself)) = (
-            self.wiring.get().cloned(),
-            self.myself.get().and_then(std::sync::Weak::upgrade),
-        ) else {
+        let Some(wiring) = self.wiring.clone() else {
+            return Err(self.failed_to_start(
+                id,
+                StartupFailure::OnDemandStartFailed(OnDemandFailure::NotWired),
+            ));
+        };
+        // Only empty while the translator is being dropped.
+        let Some(myself) = self.myself.upgrade() else {
             return Err(initializing());
         };
         if backoff == BackoffPolicy::Honor
@@ -281,7 +276,7 @@ impl Translator {
         if self.is_shutting_down() {
             return Vec::new();
         }
-        let Some(myself) = self.myself.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(myself) = self.myself.upgrade() else {
             return Vec::new();
         };
         let candidates = lock_std(&self.servers).begin_stops(is_past_idle_bound);
@@ -449,12 +444,13 @@ mod tests {
     }
 
     fn translator(wired: bool) -> Arc<Translator> {
-        let translator = Arc::new(Translator::new());
-        translator.install_self();
+        let builder = Translator::builder();
         if wired {
-            translator.install_wiring(Arc::new(NoopWiring::default()));
+            builder.with_notification_wiring(Arc::new(NoopWiring::default()))
+        } else {
+            builder
         }
-        translator
+        .build()
     }
 
     async fn dormant(translator: &Translator) -> ServerId {
@@ -478,7 +474,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_wiring_a_call_is_initializing_and_the_server_stays_dormant() {
+    async fn without_wiring_a_call_fails_as_not_wired_and_the_server_stays_dormant() {
         let translator = translator(false);
         let id = dormant(&translator).await;
 
@@ -487,7 +483,14 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_matches!(error, Error::ServerInitializing { .. });
+        assert_matches!(
+            error,
+            Error::ServerFailedToStart(failure)
+                if matches!(
+                    failure.reason,
+                    StartupFailure::OnDemandStartFailed(OnDemandFailure::NotWired)
+                )
+        );
         assert_eq!(idle_state(&translator, &id), Some(IdleState::Dormant));
     }
 
@@ -595,10 +598,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_lease_or_a_respawn_in_flight_prevents_an_idle_stop() {
-        let translator = translator(false);
         let wiring = NoopWiring::default();
         let announced = Arc::clone(&wiring.announced);
-        translator.install_wiring(Arc::new(wiring));
+        let translator = Translator::builder()
+            .with_notification_wiring(Arc::new(wiring))
+            .build();
         let id = idle_server(&translator);
         assert_eq!(translator.stop_idle_servers().await.len(), 0);
         tokio::time::advance(Duration::from_secs(61)).await;
@@ -737,14 +741,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_dormant_route_reads_as_not_started_and_never_as_failed() {
-        let translator = Arc::new(
-            Translator::new()
-                .with_extensions(HashMap::from([(
-                    FileExtension::from_static("rs"),
-                    LanguageId::from_static("rust"),
-                )]))
-                .with_router(ToolRouter::from_configs([&unstartable()]).unwrap()),
-        );
+        let translator = Translator::builder()
+            .with_extensions(HashMap::from([(
+                FileExtension::from_static("rs"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_router(ToolRouter::from_configs([&unstartable()]).unwrap())
+            .build();
         dormant(&translator).await;
 
         let route = translator.diagnostics_route_for_path(std::path::Path::new("/ws/main.rs"));

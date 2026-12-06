@@ -165,12 +165,12 @@ fn fixture(caps: lsp_types::ServerCapabilities, limits: Option<ResourceLimits>) 
     let (translator, server) =
         translator_with_capabilities(&dir, &ServerId::from_static("rust"), caps);
     let translator = match limits {
-        Some(limits) => translator.with_resource_limits(limits),
+        Some(limits) => translator.reconfigured(|builder| builder.with_resource_limits(limits)),
         None => translator,
     };
     Fixture {
         dir,
-        translator: Arc::new(translator),
+        translator,
         server,
     }
 }

@@ -350,7 +350,7 @@ impl EncodingCtx {
     ///
     /// Also always `true` when no workspace roots are configured at all
     /// (empty `workspace_roots`, e.g. a library embedder that never called
-    /// `Translator::set_workspace_roots`): without a configured root,
+    /// `TranslatorBuilder::with_workspace_roots`): without a configured root,
     /// nothing can be vouched for as inside the workspace, so every location
     /// is honestly reported as not provably contained.
     pub(super) fn is_out_of_workspace(&self, uri: &lsp_types::Uri) -> bool {

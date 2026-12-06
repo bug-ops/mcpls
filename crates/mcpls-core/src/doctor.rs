@@ -182,7 +182,7 @@ pub enum CoverageStatus {
 /// ```
 pub async fn doctor(config: ServerConfig) -> Result<DoctorReport, Error> {
     let assembly = assemble(&config).await?;
-    let translator = assembly.translator;
+    let translator = assembly.translator.build();
     let executables = resolve_executables(&assembly.admitted).await?;
 
     let mut starts =

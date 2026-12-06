@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn test_bridge_context_creation() {
-        let translator = Arc::new(Translator::new());
+        let translator = Translator::builder().build();
         let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
         let workspace_roots = WorkspaceRoots::default();
         let subscription_registry = SubscriptionRegistry::new();

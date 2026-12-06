@@ -3932,7 +3932,7 @@ settings = { "tool.apiToken" = "SETTINGSSECRET123" }
             },
         ];
         let router = ToolRouter::from_configs(&configs).unwrap();
-        let translator = Translator::new().with_router(router);
+        let translator = Translator::builder().with_router(router).build();
         translator.set_expected_servers(
             [ServerId::from_static("pyright-diag"), pylsp_id.clone()]
                 .into_iter()

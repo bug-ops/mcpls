@@ -60,8 +60,8 @@ fn init_tracing() {
 /// 1. Spawns rust-analyzer process
 /// 2. Initializes the LSP server
 /// 3. Creates and configures a Translator
-/// 4. Returns the translator wrapped in `Arc<Mutex>`
-async fn setup_rust_analyzer() -> Arc<Mutex<Translator>> {
+/// 4. Returns the shared translator
+async fn setup_rust_analyzer() -> Arc<Translator> {
     translator_for(spawn_rust_analyzer().await.server)
 }
 
@@ -72,7 +72,7 @@ async fn setup_rust_analyzer() -> Arc<Mutex<Translator>> {
 /// The forwarder is spawned immediately after `LspServer::spawn` returns,
 /// before any other await, so no signal sent after initialization is missed.
 async fn setup_rust_analyzer_with_lifecycle_cache()
--> (Arc<Mutex<Translator>>, Arc<Mutex<NotificationCache>>) {
+-> (Arc<Translator>, Arc<Mutex<NotificationCache>>) {
     let SpawnedServer { server, lanes } = spawn_rust_analyzer().await;
     let mut lifecycle_rx = lanes.lifecycle;
     let cache = Arc::new(Mutex::new(NotificationCache::new()));
@@ -87,27 +87,29 @@ async fn setup_rust_analyzer_with_lifecycle_cache()
     (translator_for(server), cache)
 }
 
-fn translator_for(server: LspServer) -> Arc<Mutex<Translator>> {
+fn translator_for(server: LspServer) -> Arc<Translator> {
     let workspace_path = rust_workspace_path();
     let extension_map = std::collections::HashMap::from([(
         FileExtension::from_static("rs"),
         LanguageId::from_static("rust"),
     )]);
-    let mut translator = Translator::new()
+    let translator = Translator::builder()
         .with_extensions(extension_map)
         .with_router(ToolRouter::catch_all([(
             ServerId::from_static("rust"),
             LanguageId::from_static("rust"),
-        )]));
-    translator.set_workspace_roots(
-        WorkspaceRoots::from_configured(&[
-            mcpls_core::config::ConfiguredRoot::new(workspace_path).unwrap()
-        ])
-        .unwrap(),
-    );
+        )]))
+        .with_workspace_roots(
+            WorkspaceRoots::from_configured(&[mcpls_core::config::ConfiguredRoot::new(
+                workspace_path,
+            )
+            .unwrap()])
+            .unwrap(),
+        )
+        .build();
     translator.register_server_complete(server);
 
-    Arc::new(Mutex::new(translator))
+    translator
 }
 
 async fn spawn_rust_analyzer() -> SpawnedServer {
@@ -209,7 +211,7 @@ fn std_lib_readiness_timeout() -> Duration {
 /// request, so a single call here can absorb a large chunk of `timeout` -- callers with
 /// a short timeout budget should account for that overrun.
 async fn wait_for_hover_ready(
-    translator: &Arc<Mutex<Translator>>,
+    translator: &Arc<Translator>,
     file: &Path,
     label: &str,
     position: (u32, u32),
@@ -231,8 +233,6 @@ async fn wait_for_hover_ready(
 
     loop {
         let hover_result = translator
-            .lock()
-            .await
             .handle_hover(
                 client_path(file_path.clone()),
                 Position::from_client(line, col).unwrap(),
@@ -278,7 +278,7 @@ async fn wait_for_hover_ready(
 ///
 /// This mirrors the approach in `ra_e2e.rs` and is more reliable than waiting for
 /// `publishDiagnostics`, which can arrive before type-checking is complete.
-async fn wait_for_indexing_ready(translator: &Arc<Mutex<Translator>>, workspace: &Path) {
+async fn wait_for_indexing_ready(translator: &Arc<Translator>, workspace: &Path) {
     let lib_rs = workspace.join("src/lib.rs");
     let anchor = find_anchor(&lib_rs, "pub fn add(", "add");
     wait_for_hover_ready(
@@ -299,10 +299,7 @@ async fn wait_for_indexing_ready(translator: &Arc<Mutex<Translator>>, workspace:
 ///
 /// Returns the resolved `(line, col)` anchor so callers can reuse it for their own
 /// hover assertion instead of re-reading the fixture file to re-derive it.
-async fn wait_for_std_lib_ready(
-    translator: &Arc<Mutex<Translator>>,
-    workspace: &Path,
-) -> (u32, u32) {
+async fn wait_for_std_lib_ready(translator: &Arc<Translator>, workspace: &Path) -> (u32, u32) {
     let lib_rs = workspace.join("src/lib.rs");
     let anchor = find_anchor(&lib_rs, "pub name: String,", "String");
     wait_for_hover_ready(
@@ -336,7 +333,7 @@ async fn test_hover_on_std_vec() {
     // Hover over "String" in the `User` struct's `name` field.
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_hover(
+        translator.handle_hover(
             client_path(file_path.to_string_lossy().into_owned()),
             Position::from_client(string_line, string_col).unwrap(),
         ),
@@ -377,7 +374,7 @@ async fn test_hover_on_u64_type() {
     // The line is: `pub id: u64,`
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_hover(
+        translator.handle_hover(
             client_path(file_path.to_string_lossy().into_owned()),
             Position::from_client(19, 13).unwrap(),
         ),
@@ -414,7 +411,7 @@ async fn test_definition_user_struct() {
     // The line is: `pub owner: User,`
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_definition(
+        translator.handle_definition(
             client_path(types_file.to_string_lossy().into_owned()),
             Position::from_client(9, 16).unwrap(),
             mcpls_core::bridge::LocationContext::None,
@@ -462,7 +459,7 @@ async fn test_definition_across_files() {
     // The line is: `use crate::types::Repository;`
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_definition(
+        translator.handle_definition(
             client_path(functions_file.to_string_lossy().into_owned()),
             Position::from_client(3, 24).unwrap(),
             mcpls_core::bridge::LocationContext::None,
@@ -500,7 +497,7 @@ async fn test_references_create_repo_function() {
     // The line is: `pub fn create_repo(name: &str) -> Repository {`
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_references(
+        translator.handle_references(
             client_path(functions_file.to_string_lossy().into_owned()),
             Position::from_client(7, 12).unwrap(),
             true, // Include declaration
@@ -541,7 +538,7 @@ async fn test_references_user_struct() {
     // The line is: `pub struct User {`
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_references(
+        translator.handle_references(
             client_path(lib_file.to_string_lossy().into_owned()),
             Position::from_client(18, 15).unwrap(),
             true,
@@ -609,7 +606,7 @@ async fn test_diagnostics_with_error() {
         attempts += 1;
         let result = timeout(
             Duration::from_secs(10),
-            translator.lock().await.handle_diagnostics(
+            translator.handle_diagnostics(
                 client_path(lib_file.clone()),
                 mcpls_core::bridge::ResultContext::None,
                 &notification_cache,
@@ -665,7 +662,7 @@ async fn test_diagnostics_no_errors() {
     let notification_cache = Mutex::new(NotificationCache::new());
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_diagnostics(
+        translator.handle_diagnostics(
             client_path(types_file.to_string_lossy().into_owned()),
             mcpls_core::bridge::ResultContext::None,
             &notification_cache,
@@ -708,10 +705,7 @@ async fn test_document_symbols() {
     // Get document symbols from lib.rs
     let result = timeout(
         Duration::from_secs(10),
-        translator
-            .lock()
-            .await
-            .handle_document_symbols(client_path(lib_file.to_string_lossy().into_owned())),
+        translator.handle_document_symbols(client_path(lib_file.to_string_lossy().into_owned())),
     )
     .await;
 
@@ -762,10 +756,7 @@ async fn test_document_symbols_types_file() {
     // Get document symbols from types.rs
     let result = timeout(
         Duration::from_secs(10),
-        translator
-            .lock()
-            .await
-            .handle_document_symbols(client_path(types_file.to_string_lossy().into_owned())),
+        translator.handle_document_symbols(client_path(types_file.to_string_lossy().into_owned())),
     )
     .await;
 
@@ -806,7 +797,7 @@ async fn test_completions_basic() {
     // Position after "repo." on line 23 (repo.get_owner().name)
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_completions(
+        translator.handle_completions(
             client_path(functions_file.to_string_lossy().into_owned()),
             Position::from_client(23, 11).unwrap(),
             None,
@@ -845,7 +836,7 @@ async fn test_format_document() {
     // Request document formatting
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_format_document(
+        translator.handle_format_document(
             client_path(lib_file.to_string_lossy().into_owned()),
             IndentationRequest::default(),
         ),
@@ -879,8 +870,6 @@ async fn test_invalid_file_path() {
 
     // Try to get hover on non-existent file
     let result = translator
-        .lock()
-        .await
         .handle_hover(
             client_path("/nonexistent/file.rs"),
             Position::from_client(1, 1).unwrap(),
@@ -905,7 +894,7 @@ async fn test_out_of_bounds_position() {
     // Try to get hover at an extremely large line number
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_hover(
+        translator.handle_hover(
             client_path(lib_file.to_string_lossy().into_owned()),
             Position::from_client(99999, 1).unwrap(), // Way beyond file bounds
         ),
@@ -935,11 +924,7 @@ async fn test_workspace_symbol_search_basic() {
     // Search for "User" struct
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_workspace_symbol(
-            WorkspaceQuery::new("User").unwrap(),
-            None,
-            100,
-        ),
+        translator.handle_workspace_symbol(WorkspaceQuery::new("User").unwrap(), None, 100),
     )
     .await;
 
@@ -978,7 +963,7 @@ async fn test_workspace_symbol_search_with_kind_filter() {
     // Search for symbols and filter by Struct kind
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_workspace_symbol(
+        translator.handle_workspace_symbol(
             WorkspaceQuery::new("").unwrap(), // Empty query to get all symbols
             Some(symbol_kind_filter("Struct")),
             100,
@@ -1015,10 +1000,7 @@ async fn test_workspace_symbol_search_max_results() {
     // Search with very low limit
     let result = timeout(
         Duration::from_secs(10),
-        translator
-            .lock()
-            .await
-            .handle_workspace_symbol(WorkspaceQuery::new("").unwrap(), None, 5),
+        translator.handle_workspace_symbol(WorkspaceQuery::new("").unwrap(), None, 5),
     )
     .await;
 
@@ -1046,7 +1028,7 @@ async fn test_workspace_symbol_search_function() {
     // Search for function symbols
     let result = timeout(
         Duration::from_secs(10),
-        translator.lock().await.handle_workspace_symbol(
+        translator.handle_workspace_symbol(
             WorkspaceQuery::new("create").unwrap(),
             Some(symbol_kind_filter("Function")),
             100,

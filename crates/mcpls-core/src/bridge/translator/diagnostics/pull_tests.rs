@@ -90,21 +90,21 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new(redactions: crate::redaction::Redactions) -> (Self, FakeServer) {
         let dir = TempDir::new().unwrap();
-        let mut translator = Translator::new()
-            .with_extensions(crate::test_lsp::test_extensions())
-            .with_router(ToolRouter::catch_all([(
-                ServerId::from_static("rust"),
-                LanguageId::from_static("rust"),
-            )]));
-        translator
-            .set_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap());
-        let (client, server, _lanes) = fake_lsp_client_with_redactions(redactions);
-        translator.register_client(ServerId::from_static("rust"), client);
         let wiring = Arc::new(RecordingWiring {
             subscribed: std::sync::atomic::AtomicBool::new(true),
             ..RecordingWiring::default()
         });
-        translator.install_wiring(wiring.clone());
+        let translator = Translator::builder()
+            .with_extensions(crate::test_lsp::test_extensions())
+            .with_router(ToolRouter::catch_all([(
+                ServerId::from_static("rust"),
+                LanguageId::from_static("rust"),
+            )]))
+            .with_workspace_roots(WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap())
+            .with_notification_wiring(wiring.clone())
+            .build();
+        let (client, server, _lanes) = fake_lsp_client_with_redactions(redactions);
+        translator.register_client(ServerId::from_static("rust"), client);
 
         let path = dir.path().join("lib.rs");
         fs::write(&path, "fn main() {}").unwrap();
@@ -112,7 +112,7 @@ impl Fixture {
         let uri = path_to_uri(&path).unwrap();
         let fixture = Self {
             _dir: dir,
-            translator: Arc::new(translator),
+            translator,
             cache: Arc::new(Mutex::new(NotificationCache::new())),
             wiring,
             path,
@@ -485,7 +485,6 @@ async fn test_advertising_server_refusing_a_pull_is_an_error() {
     let (translator, mut server) = translator_with_capabilities(&dir, &id, caps);
     let path = dir.path().join("lib.rs");
     fs::write(&path, "fn main() {}").unwrap();
-    let translator = Arc::new(translator);
     let cache = Arc::new(Mutex::new(NotificationCache::new()));
     let pull = {
         let (translator, cache) = (Arc::clone(&translator), Arc::clone(&cache));

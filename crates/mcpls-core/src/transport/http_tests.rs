@@ -26,7 +26,7 @@ async fn test_run_http_binds() {
     use crate::config::McpConfig;
     use crate::mcp::{McplsServer, SubscriptionRegistry};
 
-    let translator = Arc::new(Translator::new());
+    let translator = Translator::builder().build();
     let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
     let workspace_roots = WorkspaceRoots::default();
     let subs = SubscriptionRegistry::new();
@@ -115,7 +115,7 @@ async fn test_run_http_bind_error() {
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = occupied.local_addr().unwrap();
 
-    let translator = Arc::new(Translator::new());
+    let translator = Translator::builder().build();
     let notification_cache = Arc::new(Mutex::new(NotificationCache::new()));
     let workspace_roots = WorkspaceRoots::default();
     let subs = SubscriptionRegistry::new();
@@ -1910,7 +1910,7 @@ async fn test_http_listen_replays_cached_diagnostics() {
         vec![],
     );
     let server = crate::mcp::McplsServer::new(
-        std::sync::Arc::new(crate::bridge::Translator::new()),
+        crate::bridge::Translator::builder().build(),
         cache,
         WorkspaceRoots::from_paths(&[root]).unwrap(),
         crate::mcp::SubscriptionRegistry::new(),
@@ -2105,7 +2105,7 @@ async fn test_http_listen_lease_with_real_client_replays_cache_and_evictions() {
     assert_eq!(expected.len(), CACHED + 1);
 
     let server = crate::mcp::McplsServer::new(
-        std::sync::Arc::new(crate::bridge::Translator::new()),
+        crate::bridge::Translator::builder().build(),
         std::sync::Arc::new(tokio::sync::Mutex::new(cache)),
         WorkspaceRoots::from_paths(&[root]).unwrap(),
         crate::mcp::SubscriptionRegistry::new(),
@@ -2303,25 +2303,25 @@ async fn test_http_pull_notifies_only_subscribers_of_the_pulled_file() {
     let (addr, server_task) = spawn_http_server(server, |cfg| cfg).await;
     let cache = Arc::new(Mutex::new(NotificationCache::new()));
 
-    let mut translator = Translator::new()
+    let translator = Translator::builder()
         .with_extensions(crate::test_lsp::test_extensions())
         .with_router(ToolRouter::catch_all([(
             ServerId::from_static("rust"),
             LanguageId::from_static("rust"),
-        )]));
-    translator.set_workspace_roots(roots.clone());
+        )]))
+        .with_workspace_roots(roots.clone())
+        .with_notification_wiring(Arc::new(PumpWiring::new(
+            PumpShared {
+                roles: crate::runtime::pump::DiagnosticsRoles::default(),
+                notification_cache: Arc::clone(&cache),
+                subs: registry.clone(),
+                workspace_roots: roots.clone(),
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )))
+        .build();
     let (client, mut fake) = fake_lsp_client();
     translator.register_client(ServerId::from_static("rust"), client);
-    translator.install_wiring(Arc::new(PumpWiring::new(
-        PumpShared {
-            roles: crate::runtime::pump::DiagnosticsRoles::default(),
-            notification_cache: Arc::clone(&cache),
-            subs: registry.clone(),
-            workspace_roots: roots.clone(),
-        },
-        tokio_util::sync::CancellationToken::new(),
-    )));
-    let translator = Arc::new(translator);
 
     let (session_a, mut stream_a) = establish_session(addr).await;
     let (session_b, mut stream_b) = establish_session(addr).await;
@@ -2409,7 +2409,7 @@ async fn test_pull_only_file_is_replayed_once_on_subscribe_and_listen() {
         vec![lsp_types::Diagnostic::default()],
     );
     let server = crate::mcp::McplsServer::new(
-        std::sync::Arc::new(crate::bridge::Translator::new()),
+        crate::bridge::Translator::builder().build(),
         cache,
         WorkspaceRoots::from_paths(&[root]).unwrap(),
         crate::mcp::SubscriptionRegistry::new(),

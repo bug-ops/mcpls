@@ -2534,6 +2534,7 @@ mod refusal_spawn_tests {
         ServerCommand, ServerId, ServerStartConcurrency, ToolRouter, WorkspaceTrust,
     };
     use crate::mcp::SubscriptionRegistry;
+    use crate::runtime::pump::PumpShared;
     use crate::runtime::startup::spawn_lsp_servers_background;
     use crate::test_lsp::{answer_initialize_script, sh_script_init_config};
 
@@ -2608,16 +2609,26 @@ mod refusal_spawn_tests {
                 .chain(&refused),
         )
         .unwrap();
-        let translator = Arc::new(Translator::new().with_router(router));
-        translator.record_refusals(&refusals);
         let cancel = CancellationToken::new();
+        let pump_shared = PumpShared {
+            roles: crate::runtime::pump::DiagnosticsRoles::default(),
+            notification_cache: Arc::new(Mutex::new(NotificationCache::new())),
+            subs: SubscriptionRegistry::new(),
+            workspace_roots: case.roots.clone(),
+        };
+        let translator = Translator::builder()
+            .with_router(router)
+            .with_refusals(&refusals)
+            .with_notification_wiring(Arc::new(crate::runtime::pump::PumpWiring::new(
+                pump_shared.clone(),
+                cancel.clone(),
+            )))
+            .build();
         let task = spawn_lsp_servers_background(
             admitted,
             translator,
-            Arc::new(Mutex::new(NotificationCache::new())),
-            SubscriptionRegistry::new(),
+            pump_shared,
             cancel.clone(),
-            case.roots.clone(),
             ServerStartConcurrency::DEFAULT,
         );
         Running {
