@@ -3,6 +3,23 @@
 
 use super::dto::TabSize;
 
+/// How a formatting request indents: with spaces or with tabs.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::bridge::IndentStyle;
+///
+/// assert_ne!(IndentStyle::Spaces, IndentStyle::Tabs);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndentStyle {
+    /// Indent with spaces.
+    Spaces,
+    /// Indent with tabs.
+    Tabs,
+}
+
 /// The indentation options a caller gave to a formatting request; an omitted
 /// field is inferred from the file, else it is 4 spaces.
 ///

@@ -60,6 +60,8 @@ mod panic_acceptance_tests;
 mod test_lsp;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod util_acceptance_tests;
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;

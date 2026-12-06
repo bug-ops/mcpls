@@ -1015,6 +1015,9 @@ pub struct Completion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub insert_text: Option<String>,
+    /// 1-based range `insert_text` replaces; omitted when the item has no text edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_range: Option<Range>,
     /// Set when accepting the item also applies other edits (an import).
     #[serde(default, skip_serializing_if = "is_false")]
     pub additional_edits: bool,
@@ -2137,6 +2140,7 @@ impl ServerText for Completion {
             documentation,
             insert_text,
             additional_edits: _,
+            replace_range: _,
         } = self;
         redactions.note_payload(label);
         for prose in [detail, documentation, insert_text].into_iter().flatten() {
@@ -2719,6 +2723,7 @@ mod tests {
             detail: Some(format!("fn {SECRET}()")),
             documentation: Some(format!("docs {SECRET}")),
             insert_text: None,
+            replace_range: None,
             additional_edits: false,
         };
 

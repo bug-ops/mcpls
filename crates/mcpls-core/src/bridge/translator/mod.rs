@@ -35,6 +35,8 @@ mod availability;
 mod call_hierarchy;
 #[cfg(test)]
 mod characterization;
+#[cfg(test)]
+mod completion_replace_range_tests;
 mod diagnostics;
 mod dto;
 mod edits;
@@ -92,7 +94,7 @@ pub use enclosing::{
     EnrichmentSummary, LocationContext, NotComputedReason, ResultContext, SymbolFidelity,
     UnavailableReason,
 };
-pub use indentation::IndentationRequest;
+pub use indentation::{IndentStyle, IndentationRequest};
 pub use kind_filter::{
     CodeActionKindFilter, InvalidKindFilter, KindFilter, KindFilterField, KindFilterInput,
     RejectedKindFilter, Rejection, SymbolKindFilter,

@@ -467,6 +467,7 @@ impl Translator {
                     kind: item.kind.map(lsp_kind_to_u32),
                     detail: item.detail.and_then(|detail| docs.admit_text(detail)),
                     insert_text: insert_text.and_then(|text| docs.admit_whole(text)),
+                    replace_range: None,
                     documentation: docs.admit(item.documentation),
                 }
             })
