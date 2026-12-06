@@ -16,7 +16,7 @@ use crate::config::ServerId;
 use crate::error::ErrorChain;
 use crate::lsp::watched_files::WatchSignal;
 use crate::lsp::{ConnectionId, LspClient};
-use crate::util::lock_std;
+use crate::util::{deadline_after, lock_std};
 
 /// Longest a request waits for the pending file changes to be sent.
 const FLUSH_BUDGET: Duration = Duration::from_millis(250);
@@ -65,8 +65,7 @@ impl Translator {
             return;
         }
         if let Some(flush) = &self.change_flush {
-            let deadline = Instant::now();
-            let deadline = deadline.checked_add(FLUSH_BUDGET).unwrap_or(deadline);
+            let deadline = deadline_after(Instant::now(), FLUSH_BUDGET);
             flush.flush(&[client.connection_id()], deadline).await;
         }
     }

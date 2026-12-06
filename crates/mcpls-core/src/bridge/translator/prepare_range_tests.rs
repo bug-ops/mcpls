@@ -15,7 +15,7 @@ use super::dto::{
     FormatDocumentResult, Position2D, PrepareRenameOutcome, PrepareRenameResult, TabSize,
 };
 use super::testing::*;
-use crate::bridge::{IndentationRequest, IndexingPolicy, WorkspaceRoots};
+use crate::bridge::{IndentStyle, IndentationRequest, IndexingPolicy, WorkspaceRoots};
 use crate::config::{
     FileExtension, LanguageId, LspServerConfig, ServerCommand, ServerId, TimeoutSecs, ToolKind,
     ToolRouter, ToolSet,
@@ -731,7 +731,7 @@ async fn format_range_with(
                     bounded(pos(2, 1), pos(3, 6)),
                     IndentationRequest {
                         tab_size: Some(TabSize::try_from(2).unwrap()),
-                        insert_spaces: Some(false),
+                        style: Some(IndentStyle::Tabs),
                     },
                 )
                 .await

@@ -5,6 +5,7 @@
 //! leaves its slot running or dormant on every exit path, so a panic or an
 //! aborted task can never strand it.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,43 +28,20 @@ use crate::error::{
     Error, ErrorChain, OnDemandFailure, Result, ServerSpawnFailure, StartupFailure,
 };
 use crate::lsp::{ExitGrace, ServerInitConfig};
-use crate::util::{catch_panic, lock_std};
+use crate::util::{catch_panic, deadline_after, lock_std};
 
 /// Longest shutdown waits for starts and stops in flight before aborting them.
 const TRANSITION_GRACE: Duration = crate::lsp::SHUTDOWN_TIMEOUT;
 
-/// Holds a slot in transition until the transition decides its state.
-struct TransitionGuard {
+/// What a transition leaves behind unless it is finished.
+struct Transition {
     translator: Arc<Translator>,
     id: ServerId,
     kind: TransitionKind,
     sender: watch::Sender<TransitionState>,
-    settled: bool,
 }
 
-impl TransitionGuard {
-    const fn new(
-        translator: Arc<Translator>,
-        id: ServerId,
-        kind: TransitionKind,
-        sender: watch::Sender<TransitionState>,
-    ) -> Self {
-        Self {
-            translator,
-            id,
-            kind,
-            sender,
-            settled: false,
-        }
-    }
-
-    /// Ends the transition with `state`, whose slot is already settled.
-    fn finish(mut self, state: TransitionState) {
-        self.settled = true;
-        // No waiter is not an error.
-        self.sender.send_replace(state);
-    }
-
+impl Transition {
     fn restore(&self) {
         let cause = match self.kind {
             TransitionKind::Starting => DormantCause::NotStarted,
@@ -71,18 +49,47 @@ impl TransitionGuard {
         };
         lock_std(&self.translator.servers).restore_dormant(&self.id, cause);
     }
-}
 
-impl Drop for TransitionGuard {
-    fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        // Waiters see the sender close and report the start as failed.
+    /// Runs when the guard drops unfinished; waiters see the sender close and
+    /// report the start as failed.
+    fn abandon(self) {
         self.restore();
         if self.kind == TransitionKind::Starting {
             self.translator.record_respawn_failure(&self.id);
         }
+    }
+}
+
+/// Holds a slot in transition until the transition decides its state.
+struct TransitionGuard(DropGuard<Transition, fn(Transition)>);
+
+impl TransitionGuard {
+    fn new(
+        translator: Arc<Translator>,
+        id: ServerId,
+        kind: TransitionKind,
+        sender: watch::Sender<TransitionState>,
+    ) -> Self {
+        Self(DropGuard::new(
+            Transition {
+                translator,
+                id,
+                kind,
+                sender,
+            },
+            Transition::abandon,
+        ))
+    }
+
+    /// Ends the transition with `state`, whose slot is already settled.
+    fn finish(self, state: TransitionState) {
+        let transition = DropGuard::dismiss(self.0);
+        // No waiter is not an error.
+        transition.sender.send_replace(state);
+    }
+
+    fn restore(&self) {
+        self.0.restore();
     }
 }
 
@@ -102,8 +109,7 @@ impl Translator {
 
     /// When a request that starts a server gives up waiting for it.
     pub(super) fn on_demand_deadline(&self) -> Instant {
-        let now = Instant::now();
-        now.checked_add(self.indexing_ready_timeout).unwrap_or(now)
+        deadline_after(Instant::now(), self.indexing_ready_timeout)
     }
 
     /// Starts the dormant server `id`, or waits for the start or stop in
@@ -557,7 +563,7 @@ mod tests {
         )
         .finish(TransitionState::Started);
 
-        assert!(matches!(*done.borrow(), TransitionState::Started));
+        assert_matches!(*done.borrow(), TransitionState::Started);
         assert_eq!(idle_state(&translator, &id), Some(IdleState::Starting));
         assert!(translator.respawn_backoff_remaining(&id).is_none());
     }

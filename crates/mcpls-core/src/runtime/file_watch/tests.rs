@@ -1730,6 +1730,9 @@ fn roots_inside_roots_are_watched_once() {
 
 mod acceptance;
 mod acceptance_pending;
+#[cfg(target_os = "linux")]
+#[path = "linux_tests.rs"]
+mod linux_tests;
 mod state_machine;
 
 #[cfg(unix)]

@@ -44,6 +44,34 @@ const LINE_INDEX_BUILD_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// An indexed line, shared by every conversion on it.
 type CachedLine = Arc<LineIndex<String>>;
 
+/// A memoized line: its path and 0-based line number.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct LineKey {
+    path: PathBuf,
+    line: u32,
+}
+
+/// What the memo knows about a line.
+#[derive(Debug, Clone)]
+pub(super) enum Memo {
+    Indexed(CachedLine),
+    /// Resolved to no such line.
+    Unavailable,
+}
+
+impl Memo {
+    fn of(line: Option<CachedLine>) -> Self {
+        line.map_or(Self::Unavailable, Self::Indexed)
+    }
+
+    fn into_line(self) -> Option<CachedLine> {
+        match self {
+            Self::Indexed(line) => Some(line),
+            Self::Unavailable => None,
+        }
+    }
+}
+
 /// Absolute ceiling of the per-response disk-read budget (256 MiB),
 /// whatever `max_file_size` is configured to.
 const LINE_READ_BUDGET_CEILING: u64 = 256 * 1024 * 1024;
@@ -81,15 +109,14 @@ const fn line_read_budget(limits: ResourceLimits) -> u64 {
 /// and charged against (see [`line_read_budget`]).
 #[derive(Debug)]
 pub(super) struct LineCacheState {
-    /// Memoized lines keyed by `(path, 0-based line)`, `None` meaning
-    /// "resolved to no such line". Populated for both the tracker-hit and
-    /// disk-read paths (see [`read_line_text`]).
-    pub(super) entries: HashMap<(PathBuf, u32), Option<CachedLine>>,
+    /// Memoized lines, including those resolved to no such line. Populated for
+    /// both the tracker-hit and disk-read paths (see [`read_line_text`]).
+    pub(super) entries: HashMap<LineKey, Memo>,
     /// Remaining bytes of tracked line text `entries` may still hold.
     memo_remaining: usize,
     /// The last tracked line that did not fit the memo, so positions clustered
     /// on it index it once.
-    overflow: Option<((PathBuf, u32), CachedLine)>,
+    overflow: Option<(LineKey, CachedLine)>,
     /// Remaining bytes of tracked lines that may be indexed outside the memo.
     build_remaining: usize,
     /// Remaining disk-read byte allowance for this response; see
@@ -134,28 +161,24 @@ impl LineCacheState {
 
 impl LineCacheState {
     /// The memoized outcome for `key`, if there is one.
-    #[expect(
-        clippy::option_option,
-        reason = "the outer level is a miss, the inner one a line known to be unavailable"
-    )]
-    fn cached(&self, key: &(PathBuf, u32)) -> Option<Option<CachedLine>> {
+    fn cached(&self, key: &LineKey) -> Option<Memo> {
         if let Some(cached) = self.entries.get(key) {
             return Some(cached.clone());
         }
         self.overflow
             .as_ref()
             .filter(|(held, _)| held == key)
-            .map(|(_, line)| Some(Arc::clone(line)))
+            .map(|(_, line)| Memo::Indexed(Arc::clone(line)))
     }
 
     /// Indexes the tracked line `text`, within the memo or else the build
     /// budget. A line neither can take is memoized as unavailable, so it is
     /// not copied out of the tracker again.
-    fn index_tracked(&mut self, key: (PathBuf, u32), text: String) -> Option<CachedLine> {
+    fn index_tracked(&mut self, key: LineKey, text: String) -> Option<CachedLine> {
         if let Some(remaining) = self.memo_remaining.checked_sub(text.len()) {
             self.memo_remaining = remaining;
             let line = Arc::new(LineIndex::new(text));
-            self.entries.insert(key, Some(Arc::clone(&line)));
+            self.entries.insert(key, Memo::Indexed(Arc::clone(&line)));
             return Some(line);
         }
         if let Some(remaining) = self.build_remaining.checked_sub(text.len()) {
@@ -164,7 +187,7 @@ impl LineCacheState {
             self.overflow = Some((key, Arc::clone(&line)));
             return Some(line);
         }
-        self.entries.insert(key, None);
+        self.entries.insert(key, Memo::Unavailable);
         None
     }
 }
@@ -241,11 +264,14 @@ async fn read_line_text(
     ctx: &EncodingCtx,
 ) -> Option<CachedLine> {
     let path = uri_to_path(uri)?;
-    let key = (path.clone(), line.get());
+    let key = LineKey {
+        path: path.clone(),
+        line: line.get(),
+    };
 
     let memoized = lock_std(&ctx.line_cache).cached(&key);
     if let Some(cached) = memoized {
-        return cached;
+        return cached.into_line();
     }
 
     if let Some(text) = ctx.tracker.line_text(&path, line) {
@@ -255,7 +281,7 @@ async fn read_line_text(
     let indexed = text.map(|text| Arc::new(LineIndex::new(text)));
     lock_std(&ctx.line_cache)
         .entries
-        .insert(key, indexed.clone());
+        .insert(key, Memo::of(indexed.clone()));
     indexed
 }
 

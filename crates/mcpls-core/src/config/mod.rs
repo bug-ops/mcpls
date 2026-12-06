@@ -245,11 +245,13 @@ impl LocationFormat {
 /// # Examples
 ///
 /// ```
+/// use std::assert_matches;
+///
 /// use mcpls_core::config::{ServerConfig, ToolSelection};
 ///
 /// let config: ServerConfig =
 ///     toml::from_str("[mcp]\ntools = { enabled = [\"get_hover\"] }").unwrap();
-/// assert!(matches!(config.mcp.tools, Some(ToolSelection::Enabled(_))));
+/// assert_matches!(config.mcp.tools, Some(ToolSelection::Enabled(_)));
 /// assert!(toml::from_str::<ServerConfig>("[mcp]\ntools = { enabled = [] }").is_err());
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

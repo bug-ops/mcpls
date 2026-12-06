@@ -32,29 +32,29 @@ pub enum IndentStyle {
 ///     tab_size: Some(TabSize::try_from(2)?),
 ///     ..IndentationRequest::default()
 /// };
-/// assert_eq!(request.insert_spaces, None);
+/// assert_eq!(request.style, None);
 /// # Ok::<(), mcpls_core::bridge::InvalidTabSize>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndentationRequest {
     /// Tab size the caller asked for.
     pub tab_size: Option<TabSize>,
-    /// Whether the caller asked for spaces rather than tabs.
-    pub insert_spaces: Option<bool>,
+    /// Whether the caller asked for spaces or for tabs.
+    pub style: Option<IndentStyle>,
 }
 
 /// The indentation options sent to the language server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Indentation {
     pub(super) tab_size: TabSize,
-    pub(super) insert_spaces: bool,
+    pub(super) style: IndentStyle,
 }
 
 impl Default for Indentation {
     fn default() -> Self {
         Self {
             tab_size: TabSize::default(),
-            insert_spaces: true,
+            style: IndentStyle::Spaces,
         }
     }
 }
@@ -105,7 +105,7 @@ pub(super) fn infer_indentation(text: &str) -> Option<Indentation> {
 
     if tab_lines > space_lines {
         return Some(Indentation {
-            insert_spaces: false,
+            style: IndentStyle::Tabs,
             ..Indentation::default()
         });
     }
@@ -113,21 +113,21 @@ pub(super) fn infer_indentation(text: &str) -> Option<Indentation> {
     let tab_size = TabSize::try_from(width).ok()?;
     (count > 0).then_some(Indentation {
         tab_size,
-        insert_spaces: true,
+        style: IndentStyle::Spaces,
     })
 }
 
 impl IndentationRequest {
     /// Whether a field is left for inference.
     pub(super) const fn is_partial(self) -> bool {
-        self.tab_size.is_none() || self.insert_spaces.is_none()
+        self.tab_size.is_none() || self.style.is_none()
     }
 
     /// Fills each omitted field from `fallback`.
     pub(super) fn resolve(self, fallback: Indentation) -> Indentation {
         Indentation {
             tab_size: self.tab_size.unwrap_or(fallback.tab_size),
-            insert_spaces: self.insert_spaces.unwrap_or(fallback.insert_spaces),
+            style: self.style.unwrap_or(fallback.style),
         }
     }
 }
@@ -136,7 +136,7 @@ impl From<Indentation> for lsp_types::FormattingOptions {
     fn from(indentation: Indentation) -> Self {
         Self {
             tab_size: indentation.tab_size.get(),
-            insert_spaces: indentation.insert_spaces,
+            insert_spaces: indentation.style == IndentStyle::Spaces,
             ..Self::default()
         }
     }
@@ -146,33 +146,42 @@ impl From<Indentation> for lsp_types::FormattingOptions {
 mod tests {
     use super::*;
 
-    fn inferred(text: &str) -> Option<(u32, bool)> {
-        infer_indentation(text).map(|found| (found.tab_size.get(), found.insert_spaces))
+    fn inferred(text: &str) -> Option<(u32, IndentStyle)> {
+        infer_indentation(text).map(|found| (found.tab_size.get(), found.style))
     }
 
     #[test]
     fn two_space_and_four_space_files_are_recognised() {
-        assert_eq!(inferred("a {\n  b {\n    c\n  }\n}\n"), Some((2, true)));
-        assert_eq!(inferred("a:\n    b:\n        c\n"), Some((4, true)));
+        assert_eq!(
+            inferred("a {\n  b {\n    c\n  }\n}\n"),
+            Some((2, IndentStyle::Spaces))
+        );
+        assert_eq!(
+            inferred("a:\n    b:\n        c\n"),
+            Some((4, IndentStyle::Spaces))
+        );
     }
 
     #[test]
     fn mostly_tab_indented_files_use_tabs() {
-        assert_eq!(inferred("a {\n\tb\n\t\tc\n  d\n}\n"), Some((4, false)));
+        assert_eq!(
+            inferred("a {\n\tb\n\t\tc\n  d\n}\n"),
+            Some((4, IndentStyle::Tabs))
+        );
     }
 
     #[test]
     fn the_most_common_step_wins_in_mixed_files() {
         let text = "a\n    b\nc\n  d\ne\n  f\n";
 
-        assert_eq!(inferred(text), Some((2, true)));
+        assert_eq!(inferred(text), Some((2, IndentStyle::Spaces)));
     }
 
     #[test]
     fn comment_continuation_lines_do_not_set_the_width() {
         let text = "/**\n * a\n * b\n */\nfn f() {\n    g();\n}\n";
 
-        assert_eq!(inferred(text), Some((4, true)));
+        assert_eq!(inferred(text), Some((4, IndentStyle::Spaces)));
     }
 
     #[test]
@@ -193,12 +202,12 @@ mod tests {
     fn an_explicit_field_wins_and_a_missing_one_takes_the_fallback() {
         let request = IndentationRequest {
             tab_size: None,
-            insert_spaces: Some(false),
+            style: Some(IndentStyle::Tabs),
         };
 
         let resolved = request.resolve(Indentation::default());
 
         assert_eq!(resolved.tab_size, TabSize::default());
-        assert!(!resolved.insert_spaces);
+        assert_eq!(resolved.style, IndentStyle::Tabs);
     }
 }

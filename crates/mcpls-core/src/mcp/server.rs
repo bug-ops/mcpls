@@ -56,13 +56,13 @@ use crate::bridge::{
     ClientPath, CodeActionsResult, CompletionsResult, DiagnosticInfo, DiagnosticsAvailability,
     DiagnosticsOrigin, DiagnosticsResult, DocumentDiagnosticsResult, DocumentHighlightsResult,
     DocumentOpenState, DocumentSymbolsResult, DocumentVersion, FoldingRangesResult,
-    FormatDocumentResult, HierarchyItem, HoverResult, IncomingCallsResult, IndentationRequest,
-    Indexed, InlayHintsResult, KindFilter, KindFilterField, KindFilterInput, LocationsResult,
-    NotificationCache, OutgoingCallsResult, Position, PositionEncoding, PositionRange,
-    PrepareRenameResult, ReferencesResult, RenameResult, RestartServerResult, RouteSignals,
-    SelectionRangesResult, ServerLogsResult, ServerMessagesResult, SignatureHelpResult,
-    SymbolTarget, Translator, TypeHierarchyResult, WorkspaceQuery, WorkspaceRoots,
-    WorkspaceSymbolResult,
+    FormatDocumentResult, HierarchyItem, HoverResult, IncomingCallsResult, IndentStyle,
+    IndentationRequest, Indexed, InlayHintsResult, KindFilter, KindFilterField, KindFilterInput,
+    LocationsResult, NotificationCache, OutgoingCallsResult, Position, PositionEncoding,
+    PositionRange, PrepareRenameResult, ReferencesResult, RenameResult, RestartServerResult,
+    RouteSignals, SelectionRangesResult, ServerLogsResult, ServerMessagesResult,
+    SignatureHelpResult, SymbolTarget, TabSize, Translator, TypeHierarchyResult, WorkspaceQuery,
+    WorkspaceRoots, WorkspaceSymbolResult, disclosing,
 };
 use crate::config::{LocationFormat, McpConfig, ProjectConfigStatus, ServerId};
 use crate::error::BackgroundTask;
@@ -390,6 +390,24 @@ fn parse_range(range: &RangeParams) -> Result<PositionRange, McpError> {
 /// Parses a client-supplied ordered range of at most `MAX_RANGE_LINES` lines.
 fn parse_bounded_range(range: &RangeParams) -> Result<BoundedRange, McpError> {
     BoundedRange::try_from(parse_range(range)?).map_err(client_input_error)
+}
+
+/// The formatting indentation a client asked for; the wire states the style as
+/// `insert_spaces`.
+fn indentation_request(
+    tab_size: Option<TabSize>,
+    insert_spaces: Option<bool>,
+) -> IndentationRequest {
+    IndentationRequest {
+        tab_size,
+        style: insert_spaces.map(|spaces| {
+            if spaces {
+                IndentStyle::Spaces
+            } else {
+                IndentStyle::Tabs
+            }
+        }),
+    }
 }
 
 /// Builds an error with `data` as its payload; a failed serialization is
@@ -923,28 +941,21 @@ impl McplsServer {
         });
 
         // Sampled before and after the pull: indexing may finish, or a respawn may mark push-degraded, mid-pull.
-        let before = {
-            let cache = self.context.notification_cache.lock().await;
-            RouteSignals::sample(&cache, route_id.as_ref())
-        };
-
         // Merging push-model (flycheck/clippy) diagnostics into the pull
         // result, including the pull-error-but-cache-has-data fallback, is
         // handled inside handle_diagnostics itself -- see its doc comment.
-        let result = async {
-            let path = validated?;
-            self.context
-                .translator
-                .handle_validated_diagnostics(&path, context, &self.context.notification_cache)
-                .await
-        }
+        let (result, signals) = disclosing::<RouteSignals, _>(
+            Some(self.context.notification_cache.as_ref()),
+            route_id.as_ref(),
+            async {
+                let path = validated?;
+                self.context
+                    .translator
+                    .handle_validated_diagnostics(&path, context, &self.context.notification_cache)
+                    .await
+            },
+        )
         .await;
-
-        let after = {
-            let cache = self.context.notification_cache.lock().await;
-            RouteSignals::sample(&cache, route_id.as_ref())
-        };
-        let signals = before.union(after);
 
         self.structured_result(result.map(|answer| DiagnosticsResponse {
             result: answer.result,
@@ -1035,13 +1046,7 @@ impl McplsServer {
         self.structured_result(
             self.context
                 .translator
-                .handle_format_document(
-                    file_path,
-                    IndentationRequest {
-                        tab_size,
-                        insert_spaces,
-                    },
-                )
+                .handle_format_document(file_path, indentation_request(tab_size, insert_spaces))
                 .await,
         )
     }
@@ -1311,10 +1316,7 @@ impl McplsServer {
                 .handle_format_range(
                     file_path,
                     parse_bounded_range(&range)?,
-                    IndentationRequest {
-                        tab_size,
-                        insert_spaces,
-                    },
+                    indentation_request(tab_size, insert_spaces),
                 )
                 .await,
         )

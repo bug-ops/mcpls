@@ -23,7 +23,7 @@ use super::routing::{
     Capability, FanOutMembers, FileLocalCapability, IndexingGate, MemberPresence, PreparedDocument,
     WorkspaceRouteLookup, is_untrusted_refusal, lookup_workspace_route, workspace_fan_out_members,
 };
-use crate::bridge::{ClientPath, Indexed};
+use crate::bridge::{ClientPath, Indexed, IndexingSignal, disclosing};
 use crate::config::{ServerId, ToolKind};
 use crate::error::{Error, Result, ServerSpawnFailure};
 use crate::util::lock_std;
@@ -473,12 +473,16 @@ impl Translator {
             return Err(MemberFailure::CapabilityNotAdvertised(error));
         }
         self.flush_changes(&client).await;
-        let before = self.sample_indexing(id).await;
-        let response = budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, params)
-            .await
-            .map_err(MemberFailure::from_request_error)?;
-        let after = self.sample_indexing(id).await;
-        Ok(Indexed::new(response, before.union(after)))
+        let (response, indexing) = disclosing::<IndexingSignal, _>(
+            self.notification_cache.as_deref(),
+            Some(id),
+            budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, params),
+        )
+        .await;
+        Ok(Indexed::new(
+            response.map_err(MemberFailure::from_request_error)?,
+            indexing,
+        ))
     }
 
     /// The server a workspace symbol search goes to.

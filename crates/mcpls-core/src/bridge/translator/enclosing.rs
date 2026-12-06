@@ -335,6 +335,10 @@ impl NamePathBudget {
     }
 }
 
+/// No step of a [`StepBudget`] is left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BudgetExhausted;
+
 /// The sibling symbols one call may still examine.
 #[derive(Debug)]
 pub(super) struct StepBudget(usize);
@@ -344,14 +348,14 @@ impl StepBudget {
         Self(MAX_RESOLVE_STEPS)
     }
 
-    /// Takes one step, or `None` when none are left.
-    const fn step(&mut self) -> Option<()> {
+    /// Takes one step, or reports that none are left.
+    const fn step(&mut self) -> Result<(), BudgetExhausted> {
         match self.0.checked_sub(1) {
             Some(left) => {
                 self.0 = left;
-                Some(())
+                Ok(())
             }
-            None => None,
+            None => Err(BudgetExhausted),
         }
     }
 }
@@ -388,18 +392,14 @@ fn index_level<'t>(mut symbols: Vec<(&'t Symbol, Option<&'t str>)>) -> Vec<Index
         .collect()
 }
 
-/// The innermost sibling of `level` admitting `item` under `rule`; `None`
-/// when the step budget ran out.
-#[expect(
-    clippy::option_option,
-    reason = "the outer level is budget exhaustion, the inner one a miss"
-)]
+/// The innermost sibling of `level` admitting `item` under `rule`, or `None`
+/// when no sibling does.
 fn innermost_sibling<'s, 't>(
     level: &'s [IndexedSymbol<'t>],
     item: &Range,
     rule: Containment,
     budget: &mut StepBudget,
-) -> Option<Option<&'s IndexedSymbol<'t>>> {
+) -> Result<Option<&'s IndexedSymbol<'t>>, BudgetExhausted> {
     let needed_end = match rule {
         Containment::Whole => item.end,
         Containment::Start => item.start,
@@ -411,10 +411,10 @@ fn innermost_sibling<'s, 't>(
         }
         budget.step()?;
         if rule.admits(&entry.symbol.range, item) {
-            return Some(Some(entry));
+            return Ok(Some(entry));
         }
     }
-    Some(None)
+    Ok(None)
 }
 
 /// A file's symbol tree, indexed once so each item costs a few binary
@@ -459,7 +459,7 @@ impl<'t> SymbolIndex<'t> {
         for rule in CONTAINMENT_RULES {
             let mut path = Vec::new();
             let mut level = self.top.as_slice();
-            while let Some(entry) = innermost_sibling(level, item, rule, budget)? {
+            while let Some(entry) = innermost_sibling(level, item, rule, budget).ok()? {
                 path.push(entry);
                 level = &entry.children;
             }

@@ -4,6 +4,7 @@
 //! process backs off exponentially instead of eating a fresh
 //! `timeout_seconds` on every tool call that arrives while it is down.
 
+use std::mem::DropGuard;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -481,33 +482,24 @@ impl Translator {
 /// One respawn attempt in the backoff bookkeeping: unless disarmed before the
 /// commit, dropping it counts the attempt as a failure, so a call cancelled
 /// mid-respawn and retried backs off instead of paying a full spawn each time.
-struct AttemptGuard<'a> {
+struct AttemptGuard<'a>(DropGuard<Attempt<'a>, fn(Attempt<'a>)>);
+
+/// What an unfinished attempt records.
+struct Attempt<'a> {
     translator: &'a Translator,
     id: &'a ServerId,
-    armed: bool,
 }
 
 impl<'a> AttemptGuard<'a> {
-    const fn begin(translator: &'a Translator, id: &'a ServerId) -> Self {
-        Self {
-            translator,
-            id,
-            armed: true,
-        }
+    fn begin(translator: &'a Translator, id: &'a ServerId) -> Self {
+        Self(DropGuard::new(Attempt { translator, id }, |attempt| {
+            attempt.translator.record_respawn_failure(attempt.id);
+        }))
     }
 
     /// Ends the attempt without counting a failure; hands back the server id.
-    fn disarm(mut self) -> &'a ServerId {
-        self.armed = false;
-        self.id
-    }
-}
-
-impl Drop for AttemptGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.translator.record_respawn_failure(self.id);
-        }
+    fn disarm(self) -> &'a ServerId {
+        DropGuard::dismiss(self.0).id
     }
 }
 

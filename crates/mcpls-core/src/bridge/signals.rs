@@ -3,12 +3,41 @@
 //! One definition shared by every tool that reports them, so two tools can
 //! never name the same signal differently or sample it differently.
 
+use std::future::Future;
+
 use schemars::JsonSchema;
 use serde::Serialize;
+use tokio::sync::Mutex;
 
 use super::{IndexingState, NotificationCache};
 use crate::config::ServerId;
 use crate::redaction::{Redactions, ServerText};
+
+/// A signal sampled from the notification cache and combined across a read.
+pub trait Sample: Copy + Default {
+    /// Samples the signal of `route_id`'s server.
+    fn sample(cache: &NotificationCache, route_id: Option<&ServerId>) -> Self;
+
+    /// Combines two samples taken at different times.
+    fn union(self, later: Self) -> Self;
+}
+
+/// Runs `read`, sampling the signal of `route_id`'s server before and after
+/// it, so a read that overlapped indexing (or a respawn) is flagged even when
+/// the condition ends mid-read. Without a cache nothing is sampled.
+pub async fn disclosing<S: Sample, T>(
+    cache: Option<&Mutex<NotificationCache>>,
+    route_id: Option<&ServerId>,
+    read: impl Future<Output = T>,
+) -> (T, S) {
+    let Some(cache) = cache else {
+        return (read.await, S::default());
+    };
+    let before = S::sample(&*cache.lock().await, route_id);
+    let result = read.await;
+    let after = S::sample(&*cache.lock().await, route_id);
+    (result, before.union(after))
+}
 
 /// Whether the routed server was still indexing its workspace.
 ///
@@ -44,6 +73,16 @@ impl IndexingSignal {
         Self {
             indexing_in_progress: self.indexing_in_progress || later.indexing_in_progress,
         }
+    }
+}
+
+impl Sample for IndexingSignal {
+    fn sample(cache: &NotificationCache, route_id: Option<&ServerId>) -> Self {
+        Self::sample(cache, route_id)
+    }
+
+    fn union(self, later: Self) -> Self {
+        self.union(later)
     }
 }
 
@@ -111,6 +150,16 @@ impl RouteSignals {
                 || later.push_notifications_degraded,
             indexing: self.indexing.union(later.indexing),
         }
+    }
+}
+
+impl Sample for RouteSignals {
+    fn sample(cache: &NotificationCache, route_id: Option<&ServerId>) -> Self {
+        Self::sample(cache, route_id)
+    }
+
+    fn union(self, later: Self) -> Self {
+        self.union(later)
     }
 }
 

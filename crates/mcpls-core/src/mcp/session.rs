@@ -35,7 +35,7 @@ use crate::bridge::resources::{
     ShareFile, SubscriptionError, parse_uri,
 };
 use crate::error::BackgroundTask;
-use crate::util::{RestartDelays, lock_std, supervise};
+use crate::util::{RestartDelays, deadline_after, lock_std, supervise};
 
 /// Whether `meta` carries rmcp's discover-lifecycle keys -- the same test
 /// `tower.rs::is_legacy_request` uses to route a request through its
@@ -164,7 +164,7 @@ impl ListenPacer {
     /// Waits until one more notification fits the bucket, then charges it.
     async fn admit(&mut self) {
         let base = self.next_free.max(Instant::now());
-        let next_free = base.checked_add(LISTEN_REFILL_INTERVAL).unwrap_or(base);
+        let next_free = deadline_after(base, LISTEN_REFILL_INTERVAL);
         if let Some(ready_at) = next_free.checked_sub(LISTEN_BURST_SPAN) {
             tokio::time::sleep_until(ready_at).await;
         }
