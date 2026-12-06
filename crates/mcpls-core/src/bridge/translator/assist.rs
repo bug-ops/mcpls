@@ -303,11 +303,29 @@ async fn resolve_completions(
 
 /// The range the text edit of `item` replaces; for an insert-replace edit, its
 /// `insert` range. `None` when the text does not come from a text edit.
-fn text_edit_range(item: &lsp_types::CompletionItem) -> Option<lsp_types::Range> {
-    match item.text_edit.as_ref()? {
-        lsp_types::CompletionItemTextEdit::TextEdit(edit) => Some(edit.range),
-        lsp_types::CompletionItemTextEdit::InsertReplaceEdit(edit) => Some(edit.insert),
+fn text_edit_range(item: &lsp_types::CompletionItem) -> Option<(lsp_types::Range, EditText)> {
+    if item.insert_text_format == Some(lsp_types::InsertTextFormat::Snippet) {
+        return None;
     }
+    let (range, new_text) = match item.text_edit.as_ref()? {
+        lsp_types::CompletionItemTextEdit::TextEdit(edit) => (edit.range, &edit.new_text),
+        lsp_types::CompletionItemTextEdit::InsertReplaceEdit(edit) => (edit.insert, &edit.new_text),
+    };
+    let text = if *new_text == item.label {
+        EditText::Label
+    } else {
+        EditText::Other
+    };
+    Some((range, text))
+}
+
+/// What a text edit inserts, which decides where a client reads it from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditText {
+    /// The label, so `insert_text` is omitted.
+    Label,
+    /// Something else, which the client needs as `insert_text`.
+    Other,
 }
 
 /// Takes the text the server would insert for `item`: `textEdit.newText`,
@@ -471,8 +489,10 @@ impl Translator {
         for mut item in items {
             let edit_range = text_edit_range(&item);
             let insert_text = insert_text_of(&mut item).and_then(|text| docs.admit_whole(text));
-            let replace_range = match (&insert_text, edit_range) {
-                (Some(_), Some(range)) => Some(ctx.normalize_range(uri, range).await),
+            let replace_range = match edit_range {
+                Some((range, text)) if text == EditText::Label || insert_text.is_some() => {
+                    Some(ctx.normalize_range(uri, range).await)
+                }
                 _ => None,
             };
             completions.push(Completion {
@@ -1716,6 +1736,39 @@ mod completion_detail_tests {
 
         assert!(wire.get("unresolved_items").is_none());
         assert!(wire["items"][0]["detail"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_replace_range_is_reported_when_the_edit_inserts_the_label() {
+        let range = serde_json::json!({
+            "start": {"line": 0, "character": 4},
+            "end": {"line": 0, "character": 9},
+        });
+        let items = serde_json::json!([
+            {"label": "getElementById", "textEdit": {"range": range, "newText": "getElementById"}},
+            {
+                "label": "getElements",
+                "insertTextFormat": 2,
+                "textEdit": {"range": range, "newText": "getElements"},
+            },
+        ]);
+        let wire = complete(false, items, 0, |_| None).await;
+        let item = |label: &str| {
+            wire["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["label"] == label)
+                .unwrap()
+                .clone()
+        };
+
+        assert!(item("getElementById").get("insert_text").is_none());
+        assert_eq!(
+            item("getElementById")["replace_range"]["start"]["character"],
+            5
+        );
+        assert!(item("getElements").get("replace_range").is_none());
     }
 
     #[tokio::test]

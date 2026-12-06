@@ -84,7 +84,7 @@ impl Fingerprint {
     /// No change time is available here, so nothing is ever skipped.
     #[cfg(not(unix))]
     #[must_use]
-    pub fn of(_metadata: &Metadata) -> Option<Self> {
+    pub const fn of(_metadata: &Metadata) -> Option<Self> {
         None
     }
 }

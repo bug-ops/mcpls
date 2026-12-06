@@ -137,9 +137,10 @@ Returns completion candidates at a position. Add `trigger` (for example `.`, `:`
 { "file_path": "/work/app/src/billing.rs", "line": 57, "character": 18, "trigger": "." }
 ```
 
-Each item has a `label`, a numeric `kind` (2 method, 3 function, 5 field, 6 variable, 7 class, 9 module), a `detail`, optional `documentation`, `insert_text` and `additional_edits`. Completion requests are capped at 10 seconds whatever `request_timeout_seconds` says.
+Each item has a `label`, a numeric `kind` (2 method, 3 function, 5 field, 6 variable, 7 class, 9 module), a `detail`, optional `documentation`, `insert_text`, `replace_range` and `additional_edits`. Completion requests are capped at 10 seconds whatever `request_timeout_seconds` says.
 
 - `insert_text` is the text the server would insert, from `textEdit.newText` or `insertText`. It is left out when it equals the label, is a snippet, contains a secret or exceeds 512 bytes. It is never cut.
+- `replace_range` is the 1-based range that `insert_text`, or the `label` when `insert_text` is left out, replaces. Replace that range instead of inserting at the cursor, otherwise a typed `.` or prefix can appear twice. It comes from the server's `textEdit` (the `insert` range of an insert-replace edit) and is left out without one, for a snippet, or when the text to insert is withheld.
 - `additional_edits` is `true` when the server attaches further edits to the item, such as an added `#include` or import. They are not returned, so apply the completion in an editor-aware tool. The key is left out when `false`.
 - For the first five items without documentation, mcpls asks a server that advertises `completionProvider.resolveProvider` for `detail`, `documentation` and additional edits, all within 2 seconds. The result's `unresolved_items` lists the 0-based indexes of items that could have been resolved but were not, because they came after the fifth or the request failed or timed out. For those items a missing `detail`, `documentation` or `additional_edits` means unknown, not none. The list is left out when empty.
 
@@ -147,7 +148,7 @@ At most 100 items are returned, for every server. When a server returns more, mc
 
 ### Documentation limits
 
-`get_completions` and `get_signature_help` keep at most 512 bytes of each documentation text, and `get_completions` the same for each `detail`; both share 16 KiB per call. A cut text ends with `... (truncated)`. Once the call's budget is spent, later items have no documentation, `detail` or `insert_text`. In both cases the result has `truncated: true`.
+`get_completions` and `get_signature_help` keep at most 512 bytes of each documentation text, and `get_completions` the same for each `detail`; both share 16 KiB per call. A cut text ends with `... (truncated)`. Once the call's budget is spent, later items have no documentation, `detail` or `insert_text` (nor the `replace_range` that goes with it). In both cases the result has `truncated: true`.
 
 ## get_inlay_hints
 

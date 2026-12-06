@@ -1,6 +1,7 @@
 //! Acceptance tests of the #1078 batch that compile against the current
 //! engine API and fail for a behavioural reason.
 
+#[cfg(unix)]
 use std::assert_matches;
 
 use super::*;

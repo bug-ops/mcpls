@@ -3,6 +3,7 @@
 //! (#1078). The lead adds `mod acceptance_pending;` to `tests.rs` once the
 //! stubs exist.
 
+#[cfg(unix)]
 use std::assert_matches;
 
 use super::*;

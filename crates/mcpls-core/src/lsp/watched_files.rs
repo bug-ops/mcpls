@@ -54,8 +54,8 @@ const ITEM_COST: usize = 64;
 /// Longest base URI a queued relative pattern keeps; no real path is longer.
 const MAX_QUEUED_BASE_BYTES: usize = 16 * 1024;
 
-/// Most glob and base URI bytes one queued request keeps, so a trimmed request
-/// always fits an empty queue.
+/// Most glob and base URI bytes one queued request keeps. Ids and items cost
+/// extra, so a request of very many registrations can still be refused.
 const MAX_TRIMMED_TEXT: usize = MAX_QUEUED_COST / 2;
 
 /// Longest accepted glob, in bytes.
@@ -654,10 +654,17 @@ fn trimmed(mut registrations: Vec<(String, Vec<FileSystemWatcher>)>) -> Change {
     let mut budget = MAX_PARSED_WATCHERS;
     let mut text_room = MAX_TRIMMED_TEXT;
     for (id, watchers) in &mut registrations {
-        shorten_id(id);
+        // `RegistrationPlan::new` refuses the id and spends nothing on it.
+        if id.len() > MAX_REGISTRATION_ID_BYTES {
+            shorten_id(id);
+            *watchers = Vec::new();
+            coverage = RegistrationCoverage::Truncated;
+            continue;
+        }
         let received = watchers.len();
-        watchers.truncate(budget);
-        budget = budget.saturating_sub(watchers.len());
+        // One past the limit, so the plan still sees the registration as cut.
+        watchers.truncate(budget.min(MAX_WATCHERS.saturating_add(1)));
+        budget = budget.saturating_sub(watchers.len().min(MAX_WATCHERS));
         let mut bytes_room = MAX_TOTAL_GLOB_BYTES;
         watchers.retain(|watcher| {
             let (glob, base) = watcher_text_bytes(watcher);
@@ -1093,9 +1100,10 @@ impl WatchRegistry {
         Ok(())
     }
 
-    /// Like the synchronous `register` tests use, but compiles on the blocking pool in request
-    /// order, and answers request `id` through `commands` only after a
-    /// snapshot holding its effect is installed.
+    /// Records a `client/registerCapability` request without compiling on the
+    /// caller: globs compile on the blocking pool in request order, and request
+    /// `id` is answered through `commands` only after a snapshot holding its
+    /// effect is installed.
     ///
     /// # Errors
     ///
@@ -1146,6 +1154,7 @@ impl WatchRegistry {
         let start_worker = {
             let mut queue = lock_std(&self.shared.queue);
             if queue.owed >= MAX_OWED_REPLIES || queue.cost.saturating_add(cost) > MAX_QUEUED_COST {
+                debug!("registration request refused: the queue is full");
                 return Err(JsonRpcError::new(
                     ErrorCodes::InternalError,
                     "too many registration requests are pending",
@@ -2181,6 +2190,17 @@ mod tests {
         }
     }
 
+    /// One request registering each `(id, count, glob)` in turn.
+    fn entries(entries: &[(&str, usize, &str)]) -> Value {
+        let registrations: Vec<Value> = entries
+            .iter()
+            .map(|&(id, count, glob)| {
+                registration(id, &vec![json!(glob); count])["registrations"][0].clone()
+            })
+            .collect();
+        json!({ "registrations": registrations })
+    }
+
     #[tokio::test]
     async fn the_deferred_path_reads_truncated_like_the_synchronous_one() {
         let long = "a".repeat(MAX_GLOB_BYTES + 1);
@@ -2189,6 +2209,18 @@ mod tests {
             registration(&"i".repeat(MAX_REGISTRATION_ID_BYTES + 9), &[json!("**/*")]),
             registration("a", &vec![json!("**/*.go"); MAX_PARSED_WATCHERS + 1]),
             registration("a", &[json!("**/*.go")]),
+            entries(&[
+                ("a", MAX_PARSED_WATCHERS * 2, "**/*.x"),
+                ("a", 3, "**/*.go"),
+            ]),
+            entries(&[
+                (
+                    &"i".repeat(MAX_REGISTRATION_ID_BYTES + 1),
+                    MAX_PARSED_WATCHERS,
+                    "**/*.x",
+                ),
+                ("b", 3, "**/*.go"),
+            ]),
         ];
         for params in cases {
             let immediate = registry();

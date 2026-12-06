@@ -1017,7 +1017,7 @@ pub struct Completion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub insert_text: Option<String>,
-    /// 1-based range `insert_text` replaces; omitted when the item has no text edit.
+    /// 1-based range `insert_text` (else `label`) replaces; omitted without a usable text edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_range: Option<Range>,
     /// Set when accepting the item also applies other edits (an import).

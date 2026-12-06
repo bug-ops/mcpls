@@ -1211,7 +1211,7 @@
                   "type": "null"
                 }
               ],
-              "description": "1-based range `insert_text` replaces; omitted when the item has no text edit."
+              "description": "1-based range `insert_text` (else `label`) replaces; omitted without a usable text edit."
             }
           },
           "required": [

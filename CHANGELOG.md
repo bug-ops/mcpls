@@ -10,7 +10,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #1075).
-
 - `get_completions` items carry an optional `replace_range`, so a dot completion from typescript-language-server no longer inserts a second dot (#1091, #PRNUM).
 - Linux file-watch scenarios (event kinds, deep chains, unreadable subtrees, stop and re-register during a sweep) run in the unit tests (#1094, #PRNUM).
 

@@ -521,7 +521,7 @@ struct PendingWindow {
 
 /// The directories of one root that sweeps cannot read.
 enum RootGaps {
-    /// Each with the start of the first sweep that could not read it.
+    /// Each with the time from which its changes are unaccounted for.
     Recorded(BTreeMap<PathBuf, SystemTime>),
     /// More than [`MAX_GAP_DIRS`]: every unreadable sweep holds the root back.
     Overflowed,
@@ -539,16 +539,16 @@ struct Partial {
 struct Noted {
     /// Every gap was already known, so the sweep missed nothing new.
     only_known: bool,
-    /// Directories readable again, with when each was first unreadable.
+    /// Directories readable again, with the time each is unaccounted from.
     reopened: Vec<(PathBuf, SystemTime)>,
     /// A directory not known before is unreadable.
     grew: bool,
 }
 
 impl Partial {
-    /// Records the `gaps` of a walk of all of `below`, in `root`, that started
-    /// at `began`.
-    fn note(&mut self, root: &Path, below: &Path, gaps: &Gaps, began: SystemTime) -> Noted {
+    /// Records the `gaps` of a walk of all of `below`, in `root`; each has told
+    /// nothing certain since `unaccounted`, or since an earlier time recorded.
+    fn note(&mut self, root: &Path, below: &Path, gaps: &Gaps, unaccounted: SystemTime) -> Noted {
         let entry = self
             .unreadable
             .entry(root.to_path_buf())
@@ -573,10 +573,11 @@ impl Partial {
             });
         }
         for dir in &gaps.dirs {
-            if !known.contains_key(dir) {
+            let first = known.entry(dir.clone()).or_insert_with(|| {
                 noted.grew = true;
-                known.insert(dir.clone(), began);
-            }
+                unaccounted
+            });
+            *first = unaccounted.min(*first);
         }
         if known.len() > MAX_GAP_DIRS {
             *entry = RootGaps::Overflowed;
@@ -1589,12 +1590,23 @@ impl Engine {
         let Some(root) = self.root_of(plan.root()).cloned() else {
             return coverage;
         };
+        // Changes made before a directory turned unreadable may be missed too, so
+        // its debt starts where this sweep looked back to; a `Cut` looks back to
+        // the epoch and takes the root's partial watermark instead.
+        let unaccounted = if plan.cause() == SweepCause::Cut {
+            self.plans
+                .iter()
+                .find(|(_, queued)| queued.cause() == SweepCause::Partial && queued.root() == root)
+                .map_or(began, |(_, queued)| queued.since())
+        } else {
+            plan.since()
+        };
         let Some(partial) = self.watching.partial_mut() else {
             return coverage;
         };
-        let noted = partial.note(&root, plan.root(), gaps, began);
+        let noted = partial.note(&root, plan.root(), gaps, unaccounted);
         if noted.grew {
-            self.mark_partial_since_unless_partial(&root, plan.since());
+            self.mark_partial_since_unless_partial(&root, unaccounted);
         }
         for (dir, first) in noted.reopened {
             let plan = SweepPlan::rescan(dir, earlier_by(first, MARK_SLACK));

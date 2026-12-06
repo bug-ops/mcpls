@@ -41,7 +41,7 @@ use crate::util::deadline_after;
 /// test suite's own (test-only) indexing-readiness helper.
 ///
 /// This is only the built-in default (used by [`Translator::builder`]) --
-/// overridable per `Translator` via [`TranslatorBuilder::with_indexing_ready_timeout`],
+/// overridable per `Translator` via [`TranslatorBuilder::with_indexing_ready_timeout`](super::TranslatorBuilder::with_indexing_ready_timeout),
 /// wired from `workspace.indexing_ready_timeout_seconds` in `mcpls.toml`
 /// (#424). The compile-time invariants below are checked against this
 /// default; the same invariants are re-checked against a configured override
@@ -529,7 +529,7 @@ impl Translator {
     /// Returns [`Error::WorkspaceIndexing`] if the server is still
     /// [`IndexingState::Loading`] after the translator's configured
     /// indexing-ready timeout (default [`INDEXING_READY_TIMEOUT`],
-    /// overridable via [`Self::with_indexing_ready_timeout`]) elapses.
+    /// overridable via [`TranslatorBuilder::with_indexing_ready_timeout`](super::TranslatorBuilder::with_indexing_ready_timeout)) elapses.
     pub(super) async fn wait_for_indexing_ready(&self, server_id: &ServerId) -> Result<()> {
         self.wait_for_indexing_ready_with(
             server_id,
