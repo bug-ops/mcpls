@@ -15,6 +15,7 @@ mod transport;
 pub(crate) mod tsserver_pin;
 pub(crate) mod types;
 pub(crate) mod vetting;
+pub(crate) mod watch_baseline;
 pub(crate) mod watched_files;
 #[cfg(test)]
 mod watched_files_deferred_tests;
@@ -52,3 +53,6 @@ pub use types::{
     JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LostPublish, LspNotification, RequestId,
     UndecodableReason, UriTooLong,
 };
+
+#[cfg(all(test, unix))]
+mod watch_baseline_acceptance_tests;

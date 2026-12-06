@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use ignore::WalkBuilder;
 
 use super::source::{EventFlag, EventHint, is_package_dir, is_skipped};
+use crate::lsp::watch_baseline::Fingerprint;
 use crate::lsp::watched_files::FileChangeKind;
 
 /// Most paths pending at once; past it the roots are rescanned instead.
@@ -312,6 +313,8 @@ pub enum Found {
         path: PathBuf,
         modified: SystemTime,
         created: Option<SystemTime>,
+        /// `None` where the platform or the clock cannot tell a rewrite.
+        fingerprint: Option<Fingerprint>,
     },
 }
 
@@ -413,6 +416,7 @@ pub fn walk(
             Found::File {
                 modified: modified_or_epoch(&metadata),
                 created: metadata.created().ok(),
+                fingerprint: Fingerprint::of(&metadata),
                 path: entry.into_path(),
             }
         } else {

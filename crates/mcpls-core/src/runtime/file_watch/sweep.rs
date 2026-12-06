@@ -12,6 +12,7 @@ use tracing::debug;
 
 use super::aggregate::{ChangeKind, Found, Observed, Reading, observe, walk};
 use crate::lsp::ConnectionId;
+use crate::lsp::watch_baseline::Fingerprint;
 
 /// Most entries one sweep visits.
 pub const MAX_SWEPT_ENTRIES: usize = 100_000;
@@ -415,6 +416,7 @@ pub struct Present {
     pub path: PathBuf,
     pub modified: SystemTime,
     pub created: Option<SystemTime>,
+    pub fingerprint: Option<Fingerprint>,
 }
 
 impl Present {
@@ -477,7 +479,7 @@ fn sweep_at_most(
             outcome.coverage = SweepCoverage::Truncated;
             return ControlFlow::Break(());
         }
-        let (path, modified, created) = match found {
+        let (path, modified, created, fingerprint) = match found {
             Found::Dir(path) => {
                 outcome.directories.push(path);
                 return ControlFlow::Continue(());
@@ -486,7 +488,8 @@ fn sweep_at_most(
                 path,
                 modified,
                 created,
-            } => (path, modified, created),
+                fingerprint,
+            } => (path, modified, created, fingerprint),
         };
         if modified < since
             || already.is_some_and(|already| already.get(&path) == Some(&modified))
@@ -499,6 +502,7 @@ fn sweep_at_most(
             path,
             modified,
             created,
+            fingerprint,
         });
         ControlFlow::Continue(())
     });

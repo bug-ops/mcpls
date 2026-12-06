@@ -13,13 +13,14 @@
 //! of a file never reported goes untold when events were lost.
 
 mod aggregate;
+mod baseline;
 mod source;
 mod sweep;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
@@ -44,10 +45,11 @@ use self::sweep::{
 use crate::bridge::{ChangeFlush, FileWatchWiring, Translator, try_path_to_uri};
 use crate::config::ServerId;
 use crate::error::{BackgroundTask, ErrorChain, Result};
+use crate::lsp::watch_baseline::BaselineSetup;
 use crate::lsp::watched_files::{FileChangeKind, WatchRegistry, WatchSignal};
 use crate::lsp::{ConnectionId, LspClient};
 use crate::util::{
-    PanicMessage, RestartDelays, deadline_after, earlier_by, on_blocking_pool, supervise,
+    PanicMessage, RestartDelays, deadline_after, earlier_by, lock_std, on_blocking_pool, supervise,
 };
 
 /// Quiet time after the last event before pending changes are sent.
@@ -397,11 +399,33 @@ struct Setup {
     signal: WatchSignal,
     source: SourceFactory,
     roots: Vec<PathBuf>,
-    /// Whether the source watches directory by directory.
-    per_directory: bool,
-    /// Most directories watched one by one.
-    max_watched_dirs: usize,
+    mode: WatchMode,
     active: Arc<AtomicBool>,
+}
+
+/// How the source watches the roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchMode {
+    /// One recursive watch per root.
+    Recursive,
+    /// One watch per directory, as inotify needs.
+    PerDirectory {
+        /// Most directories watched one by one.
+        max_watched_dirs: usize,
+    },
+}
+
+impl WatchMode {
+    /// The mode the platform's native source needs.
+    const fn of_platform() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::PerDirectory {
+                max_watched_dirs: MAX_WATCHED_DIRS,
+            }
+        } else {
+            Self::Recursive
+        }
+    }
 }
 
 /// What the enumeration of the roots sends, per directory watch.
@@ -409,6 +433,234 @@ enum Enumerated {
     Directories(Vec<PathBuf>),
     /// Every directory of the root was sent.
     Finished(PathBuf),
+}
+
+/// The walk that lists the directories of the roots to watch them one by one.
+struct Enumeration {
+    batches: mpsc::Receiver<Enumerated>,
+    /// Ends the walk; one per walk, so a walk stuck in a system call cannot
+    /// read a later one's.
+    stop: Arc<AtomicBool>,
+    walk: Option<JoinHandle<Result<()>>>,
+    /// The roots that reported `Finished`.
+    finished: BTreeSet<PathBuf>,
+}
+
+impl Enumeration {
+    fn start(roots: Vec<PathBuf>) -> Self {
+        let (batches, received) = mpsc::channel(4);
+        let stop = Arc::<AtomicBool>::default();
+        let walking = Arc::clone(&stop);
+        let walk = tokio::spawn(on_blocking_pool(BackgroundTask::FileWatch, move || {
+            for root in roots {
+                enumerate(&root, &batches, &walking);
+            }
+        }));
+        Self {
+            batches: received,
+            stop,
+            walk: Some(walk),
+            finished: BTreeSet::new(),
+        }
+    }
+
+    /// Stops the walk and waits for it up to [`ENUMERATION_JOIN`]; a walk stuck
+    /// in a system call is left to end at its next entry. Returns the roots it
+    /// finished.
+    async fn finish(mut self) -> BTreeSet<PathBuf> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.batches.close();
+        if let Some(mut walk) = self.walk.take() {
+            match timeout(ENUMERATION_JOIN, &mut walk).await {
+                Err(_) => debug!("a directory walk did not stop in time"),
+                Ok(Err(failed)) => {
+                    if let Some(panic) = PanicMessage::from_join_error(failed) {
+                        error!(%panic, "a directory walk panicked");
+                    }
+                }
+                Ok(Ok(Err(error))) => {
+                    debug!(error = %ErrorChain(&error), "a directory walk was cancelled");
+                }
+                Ok(Ok(Ok(()))) => {}
+            }
+        }
+        std::mem::take(&mut self.finished)
+    }
+}
+
+impl Drop for Enumeration {
+    fn drop(&mut self) {
+        // Also on a panic: no walk may outlive its engine.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The state of a source that watches directory by directory.
+struct PerDirectory {
+    watched: BTreeSet<PathBuf>,
+    max_watched_dirs: usize,
+    /// When the watching began: a directory without a watch yet has told of no
+    /// change since.
+    started: SystemTime,
+    enumeration: Option<Enumeration>,
+}
+
+enum ModeState {
+    Recursive,
+    PerDirectory(PerDirectory),
+}
+
+/// How long the pending changes have been collecting.
+#[derive(Debug, Clone, Copy)]
+struct PendingWindow {
+    first: Instant,
+    last: Instant,
+}
+
+/// A running source and what depends on it.
+struct ActiveWatch {
+    /// Shared with the blocking pool while a watch change runs.
+    source: Arc<StdMutex<Box<dyn EventSource>>>,
+    mode: ModeState,
+    /// The roots only a slow sweep covers whole.
+    partial: BTreeSet<PathBuf>,
+    pending: Pending,
+    window: Option<PendingWindow>,
+}
+
+impl ActiveWatch {
+    fn new(source: Box<dyn EventSource>, mode: ModeState) -> Self {
+        Self {
+            source: Arc::new(StdMutex::new(source)),
+            mode,
+            partial: BTreeSet::new(),
+            pending: Pending::default(),
+            window: None,
+        }
+    }
+
+    fn touch(&mut self, now: Instant) {
+        let first = self.window.map_or(now, |window| window.first);
+        self.window = Some(PendingWindow { first, last: now });
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.window = None;
+    }
+
+    /// Ends the directory walk and drops the source, which joins its thread.
+    async fn stop(self) {
+        let Self { source, mode, .. } = self;
+        if let ModeState::PerDirectory(PerDirectory {
+            enumeration: Some(enumeration),
+            ..
+        }) = mode
+        {
+            enumeration.finish().await;
+        }
+        if let Err(error) = on_blocking_pool(BackgroundTask::FileWatch, move || drop(source)).await
+        {
+            debug!(error = %ErrorChain(&error), "could not stop the file watcher");
+        }
+    }
+}
+
+/// Whether the engine watches, and what that holds.
+enum Watching {
+    Stopped,
+    /// The source could not start; only sweeps find changes.
+    SourceFailed {
+        partial: BTreeSet<PathBuf>,
+    },
+    Active(ActiveWatch),
+}
+
+impl std::fmt::Debug for Watching {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stopped => "Stopped",
+            Self::SourceFailed { .. } => "SourceFailed",
+            Self::Active(_) => "Active",
+        })
+    }
+}
+
+impl Watching {
+    const fn active_mut(&mut self) -> Option<&mut ActiveWatch> {
+        match self {
+            Self::Active(active) => Some(active),
+            _ => None,
+        }
+    }
+
+    const fn partial(&self) -> Option<&BTreeSet<PathBuf>> {
+        match self {
+            Self::Stopped => None,
+            Self::SourceFailed { partial } => Some(partial),
+            Self::Active(active) => Some(&active.partial),
+        }
+    }
+
+    const fn partial_mut(&mut self) -> Option<&mut BTreeSet<PathBuf>> {
+        match self {
+            Self::Stopped => None,
+            Self::SourceFailed { partial } => Some(partial),
+            Self::Active(active) => Some(&mut active.partial),
+        }
+    }
+
+    const fn per_directory(&self) -> Option<&PerDirectory> {
+        match self {
+            Self::Active(ActiveWatch {
+                mode: ModeState::PerDirectory(directories),
+                ..
+            }) => Some(directories),
+            _ => None,
+        }
+    }
+
+    const fn per_directory_mut(&mut self) -> Option<&mut PerDirectory> {
+        match self {
+            Self::Active(ActiveWatch {
+                mode: ModeState::PerDirectory(directories),
+                ..
+            }) => Some(directories),
+            _ => None,
+        }
+    }
+
+    fn source(&self) -> Option<Arc<StdMutex<Box<dyn EventSource>>>> {
+        match self {
+            Self::Active(active) => Some(Arc::clone(&active.source)),
+            _ => None,
+        }
+    }
+
+    const fn window(&self) -> Option<PendingWindow> {
+        match self {
+            Self::Active(active) => active.window,
+            _ => None,
+        }
+    }
+
+    /// What was collected so far; nothing unless the source runs.
+    fn take_pending(&mut self) -> Vec<(PathBuf, aggregate::PathEvents)> {
+        self.active_mut().map_or_else(Vec::new, |active| {
+            active.window = None;
+            active.pending.take()
+        })
+    }
+
+    /// The directory walk's batches, once one runs.
+    fn batches(&mut self) -> Option<&mut mpsc::Receiver<Enumerated>> {
+        let enumeration = self.per_directory_mut()?.enumeration.as_mut()?;
+        Some(&mut enumeration.batches)
+    }
+
+    fn take_enumeration(&mut self) -> Option<Enumeration> {
+        self.per_directory_mut()?.enumeration.take()
+    }
 }
 
 struct SweepDone {
@@ -422,25 +674,9 @@ struct Engine {
     setup: Setup,
     sink: EventSink,
     queue: EventQueue,
-    source: Option<Box<dyn EventSource>>,
-    watched: BTreeSet<PathBuf>,
-    /// The source could not be started; only sweeps find changes.
-    watcher_failed: bool,
+    watching: Watching,
     /// A truncated [`SweepCause::Cut`] sweep was already reported.
     warned_cut: bool,
-    partial: BTreeSet<PathBuf>,
-    enumeration: Option<mpsc::Receiver<Enumerated>>,
-    /// The walk behind `enumeration`, joined when watching stops.
-    enumerator: Option<JoinHandle<Result<()>>>,
-    /// Ends the walk of `enumerator`; replaced at each start so a walk stuck in
-    /// a system call cannot read a later one's.
-    enumeration_stop: Arc<AtomicBool>,
-    /// The roots whose enumeration reported `Finished`.
-    enumerated: BTreeSet<PathBuf>,
-    enumeration_started: SystemTime,
-    pending: Pending,
-    first_pending: Option<Instant>,
-    last_event: Option<Instant>,
     known: KnownPaths,
     couriers: HashMap<ConnectionId, Courier>,
     deliveries: JoinSet<()>,
@@ -476,7 +712,7 @@ async fn finished<T>(
     }
 }
 
-async fn next_batch<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+async fn next_batch<T>(receiver: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
     match receiver {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -657,19 +893,8 @@ impl Engine {
             setup,
             sink,
             queue,
-            source: None,
-            watched: BTreeSet::new(),
-            watcher_failed: false,
+            watching: Watching::Stopped,
             warned_cut: false,
-            partial: BTreeSet::new(),
-            enumeration: None,
-            enumerator: None,
-            enumeration_stop: Arc::default(),
-            enumerated: BTreeSet::new(),
-            enumeration_started: SystemTime::now(),
-            pending: Pending::default(),
-            first_pending: None,
-            last_event: None,
             known: KnownPaths::default(),
             couriers: HashMap::new(),
             deliveries: JoinSet::new(),
@@ -705,7 +930,7 @@ impl Engine {
                     self.finish_sweep(done).await;
                 }
                 () = until(sweep_at), if idle => self.start_sweep(),
-                batch = next_batch(&mut self.enumeration) => self.watch_batch(batch).await,
+                batch = next_batch(self.watching.batches()) => self.watch_batch(batch).await,
                 Some(loss) = self.lost.recv() => self.record_loss(&loss),
                 Some(joined) = self.deliveries.join_next(), if !self.deliveries.is_empty() => {
                     if let Err(failed) = joined
@@ -723,19 +948,16 @@ impl Engine {
     }
 
     fn ingest(&mut self, event: RawEvent) {
-        if self.source.is_none() {
+        let Watching::Active(active) = &mut self.watching else {
             return;
-        }
+        };
         match event {
             RawEvent::Path(path, hint) => {
-                if self.pending.add(path, hint).is_err() {
-                    self.pending.clear();
+                if active.pending.add(path, hint).is_err() {
+                    active.clear_pending();
                     self.plan_rescan(None);
-                }
-                if !self.pending.is_empty() {
-                    let now = Instant::now();
-                    self.first_pending.get_or_insert(now);
-                    self.last_event = Some(now);
+                } else if !active.pending.is_empty() {
+                    active.touch(Instant::now());
                 }
             }
             RawEvent::Rescan(path) => self.plan_rescan(path.as_deref()),
@@ -743,8 +965,9 @@ impl Engine {
     }
 
     fn flush_due(&self) -> Option<Instant> {
-        let quiet = self.last_event?.checked_add(QUIET)?;
-        let oldest = self.first_pending?.checked_add(MAX_AGE)?;
+        let window = self.watching.window()?;
+        let quiet = window.last.checked_add(QUIET)?;
+        let oldest = window.first.checked_add(MAX_AGE)?;
         Some(quiet.min(oldest))
     }
 
@@ -758,9 +981,7 @@ impl Engine {
             self.ingest(event);
         }
         let started = SystemTime::now();
-        let batch = self.pending.take();
-        self.first_pending = None;
-        self.last_event = None;
+        let batch = self.watching.take_pending();
         if !batch.is_empty() {
             let paths: Vec<PathBuf> = batch.iter().map(|(path, _)| path.clone()).collect();
             let observed = on_blocking_pool(BackgroundTask::FileWatch, move || {
@@ -823,7 +1044,7 @@ impl Engine {
         };
         self.watch_until_listed(&mut scanned).await;
         // A recursive watch already covers what a cut listing left out.
-        if self.setup.per_directory {
+        if self.watching.per_directory().is_some() {
             for dir in &scanned.truncated_dirs {
                 if let Some(root) = self.root_of(dir).cloned() {
                     self.mark_partial(&root);
@@ -864,12 +1085,14 @@ impl Engine {
         let mut tried: HashSet<PathBuf> = HashSet::new();
         let mut latest = scanned.directories.clone();
         for round in 0..=MAX_WATCH_ROUNDS {
+            let Some(directories) = self.watching.per_directory() else {
+                return;
+            };
             let fresh: Vec<PathBuf> = latest
                 .iter()
                 .filter(|dir| {
-                    self.setup.per_directory
-                        && is_watchable(dir)
-                        && !self.watched.contains(*dir)
+                    is_watchable(dir)
+                        && !directories.watched.contains(*dir)
                         && !tried.contains(*dir)
                 })
                 .cloned()
@@ -910,7 +1133,7 @@ impl Engine {
 
     /// Watches the appeared directories and all below them.
     async fn watch_appeared(&mut self, appeared: &[(PathBuf, PathBuf)]) {
-        if !self.setup.per_directory {
+        if self.watching.per_directory().is_none() {
             return;
         }
         let listed = appeared.to_vec();
@@ -1221,10 +1444,15 @@ impl Engine {
         for (recipient, since) in plan.recipients() {
             let connection = recipient.only();
             self.settle_delivery(&plan, outcome.coverage, connection, since);
-            let present = outcome
-                .present
-                .iter()
-                .filter(|found| found.modified >= since);
+            let baseline = self
+                .registry_of(connection)
+                .and_then(|registry| registry.baseline());
+            let present = outcome.present.iter().filter(|found| {
+                found.modified >= since
+                    && !baseline.as_ref().is_some_and(|baseline| {
+                        baseline.unchanged(&found.path, found.fingerprint.as_ref())
+                    })
+            });
             let mut changes: Vec<Change> = present
                 .map(|found| Change {
                     path: found.path.clone(),
@@ -1243,7 +1471,15 @@ impl Engine {
             };
             self.report(changes, connection, redo).await;
         }
-        if plan.cause() == SweepCause::Partial && self.partial.contains(plan.root()) {
+        if plan.cause() == SweepCause::Registered {
+            self.drop_finished_baselines(&plan);
+        }
+        if plan.cause() == SweepCause::Partial
+            && self
+                .watching
+                .partial()
+                .is_some_and(|partial| partial.contains(plan.root()))
+        {
             // From where this walk began: what changed behind it is still news;
             // a walk that missed a subtree looks back as far as the one before.
             let since = match outcome.coverage {
@@ -1264,6 +1500,33 @@ impl Engine {
                 && *entry == RootCoverage::First
             {
                 *entry = RootCoverage::Covered { owed: None };
+            }
+        }
+    }
+
+    /// The registry of `connection`, when one is named and running.
+    fn registry_of(&self, connection: Option<ConnectionId>) -> Option<Arc<WatchRegistry>> {
+        let connection = connection?;
+        self.setup
+            .fleet
+            .targets()
+            .into_iter()
+            .find(|target| target.id == connection)
+            .map(|target| target.registry)
+    }
+
+    /// Forgets the baseline of each connection `plan` served whose first sweeps
+    /// of every root have finished.
+    fn drop_finished_baselines(&self, plan: &SweepPlan) {
+        for (connection, _) in plan.served() {
+            let covered = self.setup.roots.iter().all(|root| {
+                matches!(
+                    self.coverage.get(&(connection, root.clone())),
+                    Some(RootCoverage::Covered { .. })
+                )
+            });
+            if covered && let Some(registry) = self.registry_of(Some(connection)) {
+                registry.drop_baseline();
             }
         }
     }
@@ -1297,7 +1560,11 @@ impl Engine {
     }
 
     fn mark_partial(&mut self, root: &Path) {
-        if !self.partial.contains(root) {
+        if self
+            .watching
+            .partial()
+            .is_some_and(|partial| !partial.contains(root))
+        {
             self.mark_partial_since(root, self.mark());
         }
     }
@@ -1305,7 +1572,10 @@ impl Engine {
     /// Marks `root` partial, its partial sweep looking back to `since`; a root
     /// that already is gets the earlier of the two.
     fn mark_partial_since(&mut self, root: &Path, since: SystemTime) {
-        if self.partial.insert(root.to_path_buf()) {
+        let Some(partial) = self.watching.partial_mut() else {
+            return;
+        };
+        if partial.insert(root.to_path_buf()) {
             warn!(
                 "a workspace root is only partially watched; some changes are found by a slow sweep"
             );
@@ -1316,27 +1586,32 @@ impl Engine {
     /// Runs `work` on the source on the blocking pool; `Ok(None)` when there
     /// is no source.
     async fn with_source<T: Send + 'static>(
-        &mut self,
+        &self,
         work: impl FnOnce(&mut dyn EventSource) -> T + Send + 'static,
     ) -> Result<Option<T>> {
-        let Some(mut source) = self.source.take() else {
+        let Some(source) = self.watching.source() else {
             return Ok(None);
         };
-        let (source, out) = on_blocking_pool(BackgroundTask::FileWatch, move || {
-            let out = work(source.as_mut());
-            (source, out)
+        let out = on_blocking_pool(BackgroundTask::FileWatch, move || {
+            work(lock_std(&source).as_mut())
         })
         .await?;
-        self.source = Some(source);
         Ok(Some(out))
     }
 
     /// Applies watch changes on the blocking pool.
-    async fn update_source(&mut self, ops: Vec<WatchOp>) -> std::result::Result<(), WatchError> {
+    async fn update_source(&self, ops: Vec<WatchOp>) -> std::result::Result<(), WatchError> {
         match self.with_source(move |source| source.update(ops)).await {
             Ok(Some(result)) => result,
             Ok(None) => Ok(()),
             Err(_) => Err(WatchError::Failed),
+        }
+    }
+
+    /// Notes directories the source now watches.
+    fn record_watched(&mut self, directories: impl IntoIterator<Item = PathBuf>) {
+        if let Some(per_directory) = self.watching.per_directory_mut() {
+            per_directory.watched.extend(directories);
         }
     }
 
@@ -1346,7 +1621,13 @@ impl Engine {
                 self.watch_directories(directories).await;
             }
             Some(Enumerated::Finished(root)) => {
-                self.enumerated.insert(root.clone());
+                if let Some(enumeration) = self
+                    .watching
+                    .per_directory_mut()
+                    .and_then(|directories| directories.enumeration.as_mut())
+                {
+                    enumeration.finished.insert(root.clone());
+                }
                 self.plan_catch_up(&root);
             }
             None => self.end_enumeration().await,
@@ -1356,9 +1637,12 @@ impl Engine {
     /// The channel closed: roots whose walk did not report `Finished` were not
     /// entirely watched, so they are partial and swept once.
     async fn end_enumeration(&mut self) {
-        self.stop_enumeration().await;
+        let Some(enumeration) = self.watching.take_enumeration() else {
+            return;
+        };
+        let finished = enumeration.finish().await;
         for root in self.setup.roots.clone() {
-            if self.enumerated.contains(&root) {
+            if finished.contains(&root) {
                 continue;
             }
             debug!("a directory walk ended before its root was watched whole");
@@ -1367,34 +1651,14 @@ impl Engine {
         }
     }
 
-    /// Stops the directory walk and waits for it up to [`ENUMERATION_JOIN`]; a
-    /// walk stuck in a system call is left to end at its next entry.
-    async fn stop_enumeration(&mut self) {
-        self.enumeration_stop.store(true, Ordering::Relaxed);
-        self.enumeration = None;
-        let Some(mut walk) = self.enumerator.take() else {
-            return;
-        };
-        match timeout(ENUMERATION_JOIN, &mut walk).await {
-            Err(_) => debug!("a directory walk did not stop in time"),
-            Ok(Err(failed)) => {
-                if let Some(panic) = PanicMessage::from_join_error(failed) {
-                    error!(%panic, "a directory walk panicked");
-                }
-            }
-            Ok(Ok(Err(error))) => {
-                debug!(error = %ErrorChain(&error), "a directory walk was cancelled");
-            }
-            Ok(Ok(Ok(()))) => {}
-        }
-    }
-
     /// Sweeps `root` for every registered connection: a change in a directory
     /// that had no watch yet raised no event. A connection that was swept
     /// before looks back only to the enumeration, and to what it still owes.
     fn plan_catch_up(&mut self, root: &Path) {
+        let Some(enumerated) = self.watching.per_directory().map(|per_dir| per_dir.started) else {
+            return;
+        };
         let now = Instant::now();
-        let enumerated = self.enumeration_started;
         let covered_from = earlier_by(enumerated, REGISTERED_SLACK);
         for target in self.setup.fleet.targets() {
             if target.registry.is_empty() {
@@ -1415,17 +1679,16 @@ impl Engine {
 
     /// Watches the directories not watched yet, where watches are one by one.
     async fn watch_directories(&mut self, directories: Vec<PathBuf>) {
-        if !self.setup.per_directory || self.source.is_none() {
+        let Some(per_directory) = self.watching.per_directory() else {
             return;
-        }
+        };
         let mut fresh: Vec<PathBuf> = directories
             .into_iter()
-            .filter(|dir| is_watchable(dir) && !self.watched.contains(dir))
+            .filter(|dir| is_watchable(dir) && !per_directory.watched.contains(dir))
             .collect();
-        let room = self
-            .setup
+        let room = per_directory
             .max_watched_dirs
-            .saturating_sub(self.watched.len());
+            .saturating_sub(per_directory.watched.len());
         if fresh.len() > room {
             for dir in fresh.split_off(room) {
                 if let Some(root) = self.root_of(&dir).cloned() {
@@ -1440,11 +1703,11 @@ impl Engine {
                 .collect();
             let limit = match self.update_source(ops).await {
                 Ok(()) => {
-                    self.watched.extend(chunk.iter().cloned());
+                    self.record_watched(chunk.iter().cloned());
                     false
                 }
                 Err(WatchError::Limit) => {
-                    self.watched.extend(chunk.iter().cloned());
+                    self.record_watched(chunk.iter().cloned());
                     true
                 }
                 Err(WatchError::Failed) => self.watch_singly(chunk).await,
@@ -1456,8 +1719,8 @@ impl Engine {
                     }
                 }
                 // Abandoning the enumeration leaves every root short of watches.
-                if self.enumeration.is_some() {
-                    self.stop_enumeration().await;
+                if let Some(enumeration) = self.watching.take_enumeration() {
+                    enumeration.finish().await;
                     for root in self.setup.roots.clone() {
                         self.mark_partial(&root);
                         self.plan_catch_up(&root);
@@ -1499,7 +1762,7 @@ impl Engine {
         };
         for (dir, watched, vanished) in outcomes {
             if watched {
-                self.watched.insert(dir);
+                self.record_watched([dir]);
             } else if !vanished && let Some(root) = self.root_of(&dir).cloned() {
                 debug!("a directory could not be watched; its root is swept instead");
                 self.mark_partial(&root);
@@ -1509,10 +1772,14 @@ impl Engine {
     }
 
     async fn unwatch(&mut self, deleted: &[PathBuf]) {
+        let Some(per_directory) = self.watching.per_directory_mut() else {
+            return;
+        };
         let gone: Vec<PathBuf> = deleted
             .iter()
             .flat_map(|path| {
-                self.watched
+                per_directory
+                    .watched
                     .range(path.clone()..)
                     .take_while(move |dir| dir.starts_with(path))
                     .cloned()
@@ -1522,7 +1789,7 @@ impl Engine {
             return;
         }
         for dir in &gone {
-            self.watched.remove(dir);
+            per_directory.watched.remove(dir);
         }
         let ops = gone.into_iter().map(WatchOp::Unwatch).collect();
         if self.update_source(ops).await.is_err() {
@@ -1547,7 +1814,7 @@ impl Engine {
             self.stop_watching().await;
             return;
         }
-        if self.source.is_none() && !self.watcher_failed {
+        if matches!(self.watching, Watching::Stopped) {
             self.start_watching().await;
         }
         for target in wanting {
@@ -1593,38 +1860,34 @@ impl Engine {
 
     async fn start_watching(&mut self) {
         self.sink.set_roots(self.setup.roots.clone());
-        self.source = (self.setup.source)(self.sink.clone());
+        let source = (self.setup.source)(self.sink.clone());
         self.last_flush = SystemTime::now();
         self.stop_sweeps = Arc::default();
-        if self.source.is_none() {
+        let roots = self.setup.roots.clone();
+        let Some(source) = source else {
             warn!("could not start the file watcher; changes are only found by a slow sweep");
-            self.watcher_failed = true;
-            for root in self.setup.roots.clone() {
-                if self.partial.insert(root.clone()) {
-                    self.plan_partial(root, self.mark());
-                }
+            self.watching = Watching::SourceFailed {
+                partial: roots.iter().cloned().collect(),
+            };
+            for root in roots {
+                self.plan_partial(root, self.mark());
             }
             return;
-        }
-        self.enumeration_started = self.last_flush;
+        };
         self.setup.active.store(true, Ordering::Release);
-        if self.setup.per_directory {
-            let (batches, received) = mpsc::channel(4);
-            let roots = self.setup.roots.clone();
-            self.enumeration_stop = Arc::default();
-            self.enumerated.clear();
-            let stop = Arc::clone(&self.enumeration_stop);
-            self.enumerator = Some(tokio::spawn(on_blocking_pool(
-                BackgroundTask::FileWatch,
-                move || {
-                    for root in roots {
-                        enumerate(&root, &batches, &stop);
-                    }
-                },
-            )));
-            self.enumeration = Some(received);
-        } else {
-            for root in self.setup.roots.clone() {
+        let mode = match self.setup.mode {
+            WatchMode::Recursive => ModeState::Recursive,
+            WatchMode::PerDirectory { max_watched_dirs } => ModeState::PerDirectory(PerDirectory {
+                watched: BTreeSet::new(),
+                max_watched_dirs,
+                started: self.last_flush,
+                enumeration: Some(Enumeration::start(roots.clone())),
+            }),
+        };
+        let recursive = matches!(mode, ModeState::Recursive);
+        self.watching = Watching::Active(ActiveWatch::new(source, mode));
+        if recursive {
+            for root in roots {
                 let ops = vec![WatchOp::Recursive(root.clone())];
                 if self.update_source(ops).await.is_err() {
                     self.mark_partial(&root);
@@ -1636,13 +1899,10 @@ impl Engine {
     async fn stop_watching(&mut self) {
         self.setup.active.store(false, Ordering::Release);
         self.stop_sweeps.store(true, Ordering::Relaxed);
-        self.stop_enumeration().await;
-        self.pending.clear();
-        self.first_pending = None;
-        self.last_event = None;
-        self.watched.clear();
-        self.partial.clear();
-        self.watcher_failed = false;
+        let stopped = std::mem::replace(&mut self.watching, Watching::Stopped);
+        if let Watching::Active(active) = stopped {
+            active.stop().await;
+        }
         // A registration or lapse sweep that did not finish runs again when
         // the connection comes back, or is owed to its next sweep.
         let mut owed = std::mem::take(&mut self.running_owed);
@@ -1652,14 +1912,6 @@ impl Engine {
         }
         for (connection, root, since) in owed {
             self.owe(connection, root, since);
-        }
-        if let Some(source) = self.source.take() {
-            // Dropping a source joins its thread.
-            if let Err(error) =
-                on_blocking_pool(BackgroundTask::FileWatch, move || drop(source)).await
-            {
-                debug!(error = %ErrorChain(&error), "could not stop the file watcher");
-            }
         }
     }
 
@@ -1732,7 +1984,6 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Also on a panic: no walk may outlive the engine.
         self.stop_sweeps.store(true, Ordering::Relaxed);
-        self.enumeration_stop.store(true, Ordering::Relaxed);
         self.setup.active.store(false, Ordering::Release);
     }
 }
@@ -1794,6 +2045,12 @@ impl PreparedWatch {
     }
 }
 
+/// What a server's spawns need to record the files before the server starts,
+/// for the first sweeps of its connections.
+pub fn baseline_setup() -> BaselineSetup {
+    BaselineSetup::new(baseline::probe)
+}
+
 /// Creates the parts of file watching a translator is built with.
 pub fn prepare_file_watch() -> PreparedWatch {
     let signal = WatchSignal::default();
@@ -1836,8 +2093,7 @@ pub fn spawn_file_watch(
             }
         }),
         roots: outermost(translator.canonical_roots()),
-        per_directory: cfg!(target_os = "linux"),
-        max_watched_dirs: MAX_WATCHED_DIRS,
+        mode: WatchMode::of_platform(),
         active,
     };
     spawn_engine(setup, received, cancel.child_token())

@@ -26,8 +26,7 @@ async fn unreadable_registration_sweep_keeps_connection_first_and_root_partial()
     let dir = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
-    engine.setup.per_directory = false;
-    engine.source = None;
+    engine.stop_in(WatchMode::Recursive);
     let (connection, _received) = registered(&fleet, &root, Takes::All);
     engine.reconcile().await;
     let plan = engine.plans.pop().expect("the first sweep").1;
@@ -41,7 +40,7 @@ async fn unreadable_registration_sweep_keeps_connection_first_and_root_partial()
         engine.coverage[&(connection, root.clone())],
         RootCoverage::First
     );
-    assert!(engine.partial.contains(&root), "root not partial");
+    assert!(engine.partial_roots().contains(&root), "root not partial");
 }
 
 /// #1088 consumer (b): the next partial sweep after an unreadable one looks

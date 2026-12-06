@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -27,6 +28,7 @@ use tracing::{debug, warn};
 use super::client::ClientCommand;
 use super::lifecycle::SpawnTrust;
 use super::types::{JsonRpcError, JsonRpcReply, RequestId};
+use super::watch_baseline::{BASELINE_TTL, RegisteredFlag, WatchBaseline};
 use crate::bridge::{WorkspaceRoots, lexically_normalize, uri_to_path};
 use crate::config::{ClientFileWatching, CommandStem};
 use crate::error::BackgroundTask;
@@ -461,6 +463,11 @@ struct RegistryState {
     closed: bool,
     /// Since when changes were missed because no watcher was left.
     lapsed: Option<SystemTime>,
+    /// Whether a watcher was ever recorded; shared with the spawn history.
+    registered: RegisteredFlag,
+    /// The files as they were before the server started, until its first
+    /// sweeps are done.
+    baseline: Option<Arc<WatchBaseline>>,
 }
 
 impl RegistryState {
@@ -669,7 +676,7 @@ struct Shared {
 }
 
 /// What became of a change.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Applied {
     Done,
     /// The connection ended first.
@@ -837,6 +844,9 @@ impl Shared {
             state.coverage = RegistrationCoverage::Truncated;
         }
         state.note_lapse(had_watchers);
+        if !state.registrations.is_empty() {
+            state.registered.store(true, Ordering::Release);
+        }
         state.publish();
         let newly_truncated = before != state.coverage;
         drop(state);
@@ -1059,6 +1069,43 @@ impl WatchRegistry {
     /// it watches again.
     pub fn take_lapse(&self) -> Option<SystemTime> {
         lock_std(&self.shared.state).lapsed.take()
+    }
+
+    /// This registry reporting its first registration through `flag`.
+    #[must_use]
+    pub fn with_registered_flag(self, flag: RegisteredFlag) -> Self {
+        lock_std(&self.shared.state).registered = flag;
+        self
+    }
+
+    /// This registry holding `baseline` until [`Self::drop_baseline`] or its
+    /// time to live.
+    #[must_use]
+    pub fn with_baseline(self, baseline: WatchBaseline) -> Self {
+        lock_std(&self.shared.state).baseline = Some(Arc::new(baseline));
+        self
+    }
+
+    /// The baseline, while the first sweeps may still use it.
+    pub fn baseline(&self) -> Option<Arc<WatchBaseline>> {
+        lock_std(&self.shared.state).baseline.clone()
+    }
+
+    /// Forgets the baseline: later sweeps send what they find as usual.
+    pub fn drop_baseline(&self) {
+        lock_std(&self.shared.state).baseline = None;
+    }
+
+    /// Drops the baseline after [`BASELINE_TTL`] unless the registry is gone
+    /// by then; needs a runtime.
+    pub fn expire_baseline(self: &Arc<Self>) {
+        let registry = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(BASELINE_TTL).await;
+            if let Some(registry) = registry.upgrade() {
+                registry.drop_baseline();
+            }
+        });
     }
 
     /// When the connection started.

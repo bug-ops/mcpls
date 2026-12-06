@@ -43,6 +43,7 @@ use crate::lsp::stderr::{EofWait, StderrCapture};
 use crate::lsp::transport::LspTransport;
 use crate::lsp::types::LspNotification;
 use crate::lsp::vetting::UntrustedVetting;
+use crate::lsp::watch_baseline::{BASELINE_SETTLE, BaselineSetup, WatchBaseline};
 use crate::lsp::watched_files::{FileWatching, WatchRegistry, WatchSignal};
 use crate::lsp::{
     CONTENT_MODIFIED_RETRY_METHODS, ManagedEnvVar, NotificationInbox, NotificationSink, ParentEnv,
@@ -346,6 +347,9 @@ pub struct ServerInitConfig {
     /// Wakes the file watcher when this server's registrations change; unset
     /// while no watcher listens.
     watch_signal: Option<WatchSignal>,
+    /// What a spawn needs to record the files before the server starts; unset
+    /// while no watcher listens.
+    baseline: Option<BaselineSetup>,
 }
 
 impl ServerInitConfig {
@@ -398,6 +402,7 @@ impl ServerInitConfig {
             auto_pin: None,
             trust: SpawnTrust::Trusted,
             watch_signal: None,
+            baseline: None,
         }
     }
 
@@ -409,12 +414,62 @@ impl ServerInitConfig {
         self
     }
 
+    /// This config recording the files before each spawn, for the first sweeps
+    /// of its connections.
+    #[must_use]
+    pub(crate) fn with_baseline(mut self, setup: BaselineSetup) -> Self {
+        self.baseline = Some(setup);
+        self
+    }
+
     /// The registry of a new connection, when it is offered file watching and
-    /// a watcher listens for it.
-    fn watch_registry(&self) -> Option<Arc<WatchRegistry>> {
+    /// a watcher listens for it, holding `baseline`: the files as they were
+    /// before the server started.
+    fn watch_registry_from(&self, baseline: Option<WatchBaseline>) -> Option<Arc<WatchRegistry>> {
         let signal = self.watch_signal.clone()?;
-        (self.file_watching() == FileWatching::Enabled)
-            .then(|| Arc::new(WatchRegistry::new(self.workspace_roots().clone(), signal)))
+        if self.file_watching() != FileWatching::Enabled {
+            return None;
+        }
+        let has_baseline = baseline.is_some();
+        let mut registry = WatchRegistry::new(self.workspace_roots().clone(), signal);
+        if let Some(baseline) = baseline {
+            registry = registry.with_baseline(baseline);
+        }
+        if let Some(setup) = &self.baseline {
+            registry = registry.with_registered_flag(setup.history().record());
+        }
+        let registry = Arc::new(registry);
+        if has_baseline {
+            registry.expire_baseline();
+        }
+        Some(registry)
+    }
+
+    /// The files as they are before a server starts, when its first sweeps may
+    /// need them: on Unix, with a watcher listening, and unless the previous
+    /// connection of this server never registered one.
+    async fn record_baseline(&self) -> Option<WatchBaseline> {
+        let setup = self.baseline.as_ref()?;
+        if !cfg!(unix)
+            || self.watch_signal.is_none()
+            || self.file_watching() != FileWatching::Enabled
+            || !setup.history().wants_baseline()
+        {
+            return None;
+        }
+        let probe = setup.probe();
+        let roots = self.workspace_roots().clone();
+        let recorded = on_blocking_pool(BackgroundTask::FileWatch, move || probe(&roots)).await;
+        let baseline = match recorded {
+            Ok(Some(baseline)) if !baseline.is_empty() => baseline,
+            Ok(_) => return None,
+            Err(error) => {
+                debug!(error = %ErrorChain(&error), "could not record the files before the spawn");
+                return None;
+            }
+        };
+        tokio::time::sleep(BASELINE_SETTLE).await;
+        Some(baseline)
     }
 
     /// Whether a connection of this server is offered
@@ -780,6 +835,7 @@ impl LspServer {
             "Effective LSP server env: allowlisted keys present, configured overrides applied"
         );
 
+        let baseline = config.record_baseline().await;
         let mut child = ServerProcess::spawn(command)
             .map_err(|e| spawn_error(config.server_config.command.server_command().clone(), e))?;
 
@@ -805,7 +861,7 @@ impl LspServer {
             notification_sink,
             lifecycle_tx,
             Arc::clone(&redactions),
-            config.watch_registry(),
+            config.watch_registry_from(baseline),
         );
         #[cfg(unix)]
         let process_id = initialize_process_id(child.binding());
@@ -1924,14 +1980,108 @@ mod tests {
             Arc::default(),
         );
 
-        assert!(config.watch_registry().is_none());
+        assert!(config.watch_registry_from(None).is_none());
         let wired = config.with_watch_signal(WatchSignal::default());
         let supported = cfg!(any(
             target_os = "linux",
             target_os = "macos",
             target_os = "windows"
         ));
-        assert_eq!(wired.watch_registry().is_some(), supported);
+        assert_eq!(wired.watch_registry_from(None).is_some(), supported);
+    }
+
+    mod baseline_recording {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::*;
+        use crate::config::ClientFileWatching;
+        use crate::lsp::watch_baseline::BaselineProbe;
+
+        fn watched_config(probe: BaselineProbe) -> ServerInitConfig {
+            ServerInitConfig::new(
+                LspServerConfig::pyright(),
+                WorkspaceRoots::default(),
+                PositionEncodings::DEFAULT,
+                Arc::default(),
+            )
+            .with_watch_signal(WatchSignal::default())
+            .with_baseline(BaselineSetup::new(probe))
+        }
+
+        macro_rules! counting_probe {
+            ($calls:ident) => {
+                static $calls: AtomicUsize = AtomicUsize::new(0);
+
+                fn probe(_: &WorkspaceRoots) -> Option<WatchBaseline> {
+                    $calls.fetch_add(1, Ordering::SeqCst);
+                    Some(WatchBaseline::default())
+                }
+            };
+        }
+
+        #[tokio::test]
+        async fn test_first_start_walks() {
+            counting_probe!(CALLS);
+            let config = watched_config(probe);
+
+            assert!(config.record_baseline().await.is_none());
+            assert_eq!(CALLS.load(Ordering::SeqCst), usize::from(cfg!(unix)));
+        }
+
+        #[tokio::test]
+        async fn test_nothing_is_walked_without_a_watch_signal() {
+            counting_probe!(CALLS);
+            let mut config = watched_config(probe);
+            config.watch_signal = None;
+
+            assert!(config.record_baseline().await.is_none());
+            assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn test_nothing_is_walked_when_file_watching_is_off() {
+            counting_probe!(CALLS);
+            let mut config = watched_config(probe);
+            config.server_config.client_file_watching = Some(ClientFileWatching::Disabled);
+
+            assert!(config.record_baseline().await.is_none());
+            assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn test_respawn_after_a_registering_connection_walks() {
+            counting_probe!(CALLS);
+            let config = watched_config(probe);
+            let history = config.baseline.as_ref().unwrap().history().clone();
+            history.record().store(true, Ordering::SeqCst);
+
+            config.record_baseline().await;
+            assert_eq!(CALLS.load(Ordering::SeqCst), usize::from(cfg!(unix)));
+        }
+
+        #[tokio::test]
+        async fn test_respawn_after_a_never_registered_dropped_connection_does_not_walk() {
+            counting_probe!(CALLS);
+            let config = watched_config(probe);
+            let registry = config.watch_registry_from(None);
+            drop(registry);
+
+            config.record_baseline().await;
+            assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn test_an_empty_baseline_is_not_kept() {
+            counting_probe!(CALLS);
+            let config = watched_config(probe);
+
+            assert!(config.record_baseline().await.is_none());
+            assert!(
+                config
+                    .watch_registry_from(None)
+                    .is_none_or(|registry| registry.baseline().is_none())
+            );
+        }
     }
 
     #[test]

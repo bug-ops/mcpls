@@ -7,8 +7,7 @@ use super::*;
 
 fn quiet_engine(root: &Path) -> (Engine, Arc<FakeFleet>) {
     let (mut engine, fleet) = driven_engine(root);
-    engine.setup.per_directory = false;
-    engine.source = None;
+    engine.stop_in(WatchMode::Recursive);
     (engine, fleet)
 }
 
@@ -122,13 +121,13 @@ async fn enumeration_that_ends_early_marks_roots_partial_and_plans_catch_up() {
     let (_connection, _received) = registered(&fleet, &root, Takes::All);
     let (batches, receiver) = mpsc::channel::<Enumerated>(1);
     drop(batches);
-    engine.enumeration = Some(receiver);
+    engine.install_enumeration(receiver);
 
-    let batch = next_batch(&mut engine.enumeration).await;
+    let batch = next_batch(engine.watching.batches()).await;
     engine.watch_batch(batch).await;
 
-    assert!(engine.enumeration.is_none());
-    assert!(engine.partial.contains(&root), "root not partial");
+    assert!(!engine.is_enumerating());
+    assert!(engine.partial_roots().contains(&root), "root not partial");
     assert!(
         planned(&engine).contains(&(SweepCause::Registered, root.as_path())),
         "{:?}",
@@ -169,7 +168,7 @@ async fn directory_the_source_could_not_watch_is_partial_and_retried() {
     std::fs::create_dir(&sub).unwrap();
     let (mut engine, _fleet) = driven_engine(&root);
     let asked = Arc::<StdMutex<Vec<PathBuf>>>::default();
-    engine.source = Some(Box::new(RefusingSource {
+    engine.install_source(Box::new(RefusingSource {
         refused: sub.clone(),
         asked: Arc::clone(&asked),
     }));
@@ -177,12 +176,12 @@ async fn directory_the_source_could_not_watch_is_partial_and_retried() {
     engine
         .watch_directories(vec![root.clone(), sub.clone()])
         .await;
-    assert!(engine.partial.contains(&root), "root not partial");
+    assert!(engine.partial_roots().contains(&root), "root not partial");
     assert!(
-        !engine.watched.contains(&sub),
+        !engine.watched_dirs().contains(&sub),
         "refused directory counted as watched"
     );
-    assert!(engine.watched.contains(&root));
+    assert!(engine.watched_dirs().contains(&root));
 
     lock_std(&asked).clear();
     engine
@@ -222,7 +221,7 @@ async fn file_created_between_scan_and_watch_of_new_directory_is_reported() {
     let root = dunce::canonicalize(dir.path()).unwrap();
     std::fs::create_dir(root.join("a")).unwrap();
     let (mut engine, _fleet) = driven_engine(&root);
-    engine.source = Some(Box::new(RacingSource { root: root.clone() }));
+    engine.install_source(Box::new(RacingSource { root: root.clone() }));
 
     let changes = engine.scan_appeared(vec![root.join("a")]).await;
 
