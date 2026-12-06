@@ -36,9 +36,11 @@ New: compilation is off the message loop, the reply is deferred until the instal
 
 Bounded stop of the enumeration (#1078); 64 KiB of glob text per connection stated; suspected deletions survive a stop (#1073, #1074).
 
-## REMOVED
+### Known-bounds row #1073
 
-Row #1073 of the known-bounds table.
+Old: a delivery that fails while watching stops is not redone; its span is not owed.
+
+New: a delivery that fails only after watching has stopped is not retried until the next loss.
 
 ## Deviations
 

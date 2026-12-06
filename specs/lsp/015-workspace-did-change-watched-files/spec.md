@@ -267,6 +267,7 @@ THEN memory held for pending events never exceeds the bound
 - A sweep whose only gaps are already remembered directories counts as `Complete`: it settles a `Lost` delivery, advances the partial watermark and makes the root `Covered`, so a permanently unreadable directory does not freeze the root.
 - A sweep with a gap that is new or names no place is not `Complete`: it settles no loss, a `Partial` sweep keeps its starting point, and a `Registered` sweep leaves the connection `First` and the root partial.
 - At most 1,024 directories are remembered per root; past that, every sweep with an unreadable directory counts as not `Complete` for that root.
+- The record of unreadable directories ends when watching stops (tracked in #1098).
 
 ## 4. Non-Functional Requirements
 
@@ -338,6 +339,7 @@ THEN memory held for pending events never exceeds the bound
 | Issue | Bound |
 |-------|-------|
 | Limits of FR-031 to FR-034 | A registration during a running walk costs a second walk; lapse deletions beyond 10,000 paths per connection are not reported; a directory over `MAX_SCANNED_DIRS` or `MAX_SWEPT_ENTRIES` leaves its root partially watched; a `Cut` plan records at most 10,000 reported paths (#1053 to #1056) |
+| #1073 | A delivery that fails only after watching has stopped is not retried until the next loss |
 | #1057 | A write right after watching starts can reach the server after the next request |
 
 ## 7. Success Criteria
