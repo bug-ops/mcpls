@@ -534,7 +534,6 @@ pub(super) enum BackoffPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::translator::skip_time;
     use crate::config::ServerId;
     #[cfg(unix)]
     use crate::test_lsp::client_path;
@@ -714,6 +713,7 @@ mod tests {
         use tokio::time::Duration;
 
         use super::*;
+        use crate::bridge::translator::skip_time;
         use crate::bridge::translator::testing::{
             pid_is_running, stub_server_config, write_crash_after_init_script,
             write_responder_script,

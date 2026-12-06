@@ -844,7 +844,7 @@ impl std::fmt::Display for RouteLoss<'_> {
 /// Moves tokio time forward by `by` in a test that also runs real child
 /// processes, which a paused runtime would starve by auto-advancing past
 /// their timeouts: time is paused only for the jump.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn skip_time(by: std::time::Duration) {
     tokio::time::pause();
     tokio::time::advance(by).await;
