@@ -1512,7 +1512,7 @@ mod completion_detail_tests {
 
         let kept = docs.admit_text(format!("{lead}{secret}{lead}")).unwrap();
 
-        assert!(!kept.contains("s3cr"), "{kept}");
+        assert!(!kept.contains("s3cr"), "the secret was not masked");
         assert!(docs.truncated);
         assert!(MAX_DOC_BYTES_PER_CALL - docs.remaining <= MAX_DOC_ITEM_BYTES);
     }
