@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #PR).
+
+### Changed
+
+- **Breaking:** `Translator::is_diagnostics_route` is removed; use `Translator::diagnostics_role` (#965, #PR).
+- **Breaking:** the public `Completion` gains `insert_text` and `additional_edits`, and `CompletionsResult` gains `unresolved_items` (#1006, #989, #PR).
+- Completion `detail` is redacted and bounded like documentation and shares the per-call budget (#1022, #PR).
+- Tool descriptions, error hints, the skill and the default instructions name only exposed tools, under the configured prefix (#1036, #PR).
+- Servers that register together share one walk of a root, and each hears of changes since its own registration (#1053, #PR).
+- A very large appearing directory is reported once, and all its subdirectories are watched before listing (#1054, #PR).
+- The `ServerStatus` schema description no longer suggests `restart_server` for an unavailable route (#PR).
+
+### Fixed
+
+- A `[workspace]` table without `language_extensions` keeps the 30 built-in mappings (#1067, #PR).
+- Push diagnostics published under a percent-encoded or differently cased spelling of a file are returned through its canonical path (#1072, #PR).
+- An atomic save of a never-reported file is delivered as changed to watchers without the create kind (#1058, #PR).
+- A server that registers again hears of deletions made while it had no watchers and another server watched (#1056, #PR).
+- On Linux, a server that registers again no longer receives the whole session's modifications, and a stopped first sweep is run again or owed to the next one (#1055, #PR).
+- `get_references` without the declaration no longer waits for the definition after a references error, and waits for it at most as long as the references took (#1052, #PR).
+- Requests that mcpls sends with a progress token no longer extend the load window or reach the diagnostics pump (#1023, #PR).
+- Resource subscriptions on a share addressed as `localhost` receive `resources/updated` (#1047, #PR).
+- HTTP `skills/get` URI bounding leaves bodies that rmcp rejects unchanged (#1050, #PR).
+- Diagnostics with tags, rule links or related information keep the cheap cache size estimate (#1031, #PR).
+- Internal: respawn and restart use tokio time, hierarchy items share one conversion, and file-watching and lifecycle tests poll to a deadline (#966, #963, #1032, #1068, #1059, #1030, #PR).
+
 ## [0.11.0] - 2026-11-30
 
 ### Security

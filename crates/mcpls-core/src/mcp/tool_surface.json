@@ -1167,6 +1167,10 @@
         "Completion": {
           "description": "A completion item.",
           "properties": {
+            "additional_edits": {
+              "description": "Set when accepting the item also applies other edits (an import).",
+              "type": "boolean"
+            },
             "detail": {
               "description": "Detail information.",
               "type": [
@@ -1180,6 +1184,10 @@
                 "string",
                 "null"
               ]
+            },
+            "insert_text": {
+              "description": "Text to insert; omitted when it equals `label`, or is cut, redacted or a snippet.",
+              "type": "string"
             },
             "kind": {
               "description": "LSP numeric completion-item kind (e.g. 3 for Function).",
@@ -1238,8 +1246,17 @@
           "description": "Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise."
         },
         "truncated": {
-          "description": "Whether items or their documentation were capped.",
+          "description": "Whether items or their text were capped.",
           "type": "boolean"
+        },
+        "unresolved_items": {
+          "description": "0-based `items` indices left unresolved: their absent detail, documentation, edits are unknown.",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1956,7 +1973,7 @@
           ]
         },
         "DiagnosticsOrigin": {
-          "description": "Where a `get_diagnostics` answer came from.",
+          "description": "Where a diagnostics answer came from.",
           "oneOf": [
             {
               "const": "pull",
@@ -8626,7 +8643,7 @@
               "type": "object"
             },
             {
-              "description": "Failed to start or died; this search never restarts it (use `restart_server`).",
+              "description": "Failed to start or died; this search never restarts it.",
               "properties": {
                 "outcome": {
                   "const": "unavailable",

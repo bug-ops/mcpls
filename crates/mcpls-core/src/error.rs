@@ -41,6 +41,7 @@ use crate::config::{
     UnsupportedFilePattern,
 };
 use crate::lsp::JsonRpcError;
+use crate::mcp::ToolNames;
 pub use crate::redaction::RedactedText;
 pub use crate::util::SizeExceeded;
 use crate::util::{MAX_ERROR_MESSAGE_CALLER_BYTES, escape_control, truncate_str};
@@ -782,7 +783,7 @@ pub enum Error {
     /// The server starts on demand and is not running. A cache read never
     /// starts it.
     #[error(
-        "server `{server_id}` starts on demand and is not running; `get_diagnostics` or any tool call on one of its files starts it"
+        "server `{server_id}` starts on demand and is not running; a tool call on one of its files that needs the server starts it"
     )]
     ServerNotStarted {
         /// Routing identity of the server.
@@ -1161,6 +1162,20 @@ pub enum Error {
 }
 
 impl Error {
+    /// The message an MCP client reads: the [`ErrorChain`] text, pointing
+    /// only at tools `names` exposes, spelled as `tools/list` spells them.
+    ///
+    /// Only an error that names another tool differs from its `Display`; a
+    /// message that can reach the client outside this path (a
+    /// `get_tool_support` route, a `workspace_symbol_search` outcome) names no
+    /// tool at all.
+    pub(crate) fn tool_message(&self, names: ToolNames<'_>) -> String {
+        match self {
+            Self::SymbolResolution(data) => data.message(names),
+            _ => ErrorChain(self).to_string(),
+        }
+    }
+
     /// Classify this error for JSON-RPC error-code mapping.
     ///
     /// Matched exhaustively with no wildcard arm: a newly added [`Error`]
@@ -1521,6 +1536,23 @@ mod tests {
     use crate::config::{FileExtension, FileName};
     use crate::redaction::Redactions;
     use crate::util::{MAX_ECHOED_PATH_BYTES, TRUNCATION_MARKER};
+
+    #[test]
+    fn test_server_not_started_names_no_tool() {
+        let text = Error::ServerNotStarted {
+            server_id: ServerId::from_static("rust"),
+        }
+        .to_string();
+
+        for tool in crate::mcp::McpTool::ALL {
+            assert!(
+                !text
+                    .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .any(|word| word == tool.name()),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn test_all_servers_failed_to_init_error() {

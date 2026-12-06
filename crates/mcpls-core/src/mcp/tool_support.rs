@@ -238,6 +238,11 @@ impl McpTool {
         self.spec().name
     }
 
+    /// The tool named `name` (unprefixed).
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
     /// The capability this tool's call is gated on, or `None` when it is
     /// ungated or answered locally. A tool sharing another tool's route can
     /// need a different capability (`prepare_rename` on the `Rename` route),
@@ -264,21 +269,143 @@ impl Serialize for McpTool {
 impl<'de> Deserialize<'de> for McpTool {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        Self::ALL
-            .into_iter()
-            .find(|tool| tool.name() == name)
-            .ok_or_else(|| {
-                serde::de::Error::custom(format_args!(
-                    "unknown tool `{}` (use an unprefixed tool name)",
-                    escape_bounded(&name, MAX_ECHOED_NAME_BYTES)
-                ))
-            })
+        Self::from_name(&name).ok_or_else(|| {
+            serde::de::Error::custom(format_args!(
+                "unknown tool `{}` (use an unprefixed tool name)",
+                escape_bounded(&name, MAX_ECHOED_NAME_BYTES)
+            ))
+        })
     }
 }
 
 /// The client-visible name of `name` under an optional configured prefix.
 pub(super) fn prefixed_tool_name(prefix: Option<&ToolPrefix>, name: &str) -> String {
     prefix.map_or_else(|| name.to_string(), |prefix| format!("{prefix}_{name}"))
+}
+
+/// How the tools of one server are named and which of them a client can call.
+///
+/// Crate-internal: [`crate::mcp`] re-exports it as `pub(crate)`.
+///
+/// Every text that points the client at another tool (descriptions, error
+/// hints, the skill, the instructions) spells it through this type, so a
+/// prefix or a tool selection never leaves a name the client cannot see.
+/// [`Self::default`] is the unprefixed server that exposes every tool.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolNames<'a> {
+    mcp: Option<&'a McpConfig>,
+}
+
+impl<'a> ToolNames<'a> {
+    /// The naming and selection configured in `mcp`.
+    pub(crate) const fn of(mcp: &'a McpConfig) -> Self {
+        Self { mcp: Some(mcp) }
+    }
+
+    /// Whether `tool` is listed and callable.
+    pub(crate) fn exposes(self, tool: McpTool) -> bool {
+        self.mcp.is_none_or(|mcp| mcp.exposes(tool))
+    }
+
+    /// The name `tools/list` gives `tool`.
+    pub(crate) fn name(self, tool: McpTool) -> String {
+        prefixed_tool_name(
+            self.mcp.and_then(|mcp| mcp.tool_prefix.as_ref()),
+            tool.name(),
+        )
+    }
+
+    /// Fills the placeholders of `template`.
+    ///
+    /// - `{{tool}}` becomes the client-visible name of `tool`.
+    /// - `{{?tool}}A{{/}}` keeps `A` only when `tool` is exposed;
+    ///   `{{?tool}}A{{:}}B{{/}}` keeps `B` otherwise. Blocks may nest.
+    ///
+    /// A tag that names no tool, or a `{{:}}` or `{{/}}` outside a block, is
+    /// kept verbatim.
+    pub(crate) fn render(self, template: &str) -> String {
+        let mut out = String::with_capacity(template.len());
+        let mut blocks: Vec<Branch> = Vec::new();
+        let mut rest = template;
+        while let Some((before, after_open)) = rest.split_once("{{") {
+            let Some((tag, after_tag)) = after_open.split_once("}}") else {
+                break;
+            };
+            let emits = blocks.iter().all(|branch| branch.emits());
+            if emits {
+                out.push_str(before);
+            }
+            match self.apply_tag(tag, &mut blocks) {
+                Tag::Name(name) if emits => out.push_str(&name),
+                Tag::Unknown if emits => {
+                    out.push_str("{{");
+                    out.push_str(tag);
+                    out.push_str("}}");
+                }
+                Tag::Name(_) | Tag::Unknown | Tag::Block => {}
+            }
+            rest = after_tag;
+        }
+        if blocks.iter().all(|branch| branch.emits()) {
+            out.push_str(rest);
+        }
+        out
+    }
+
+    fn apply_tag(self, tag: &str, blocks: &mut Vec<Branch>) -> Tag {
+        match tag {
+            "/" => blocks.pop().map_or(Tag::Unknown, |_| Tag::Block),
+            ":" => blocks.last_mut().map_or(Tag::Unknown, |top| {
+                *top = top.flipped();
+                Tag::Block
+            }),
+            _ => tag.strip_prefix('?').map_or_else(
+                || McpTool::from_name(tag).map_or(Tag::Unknown, |tool| Tag::Name(self.name(tool))),
+                |name| {
+                    McpTool::from_name(name).map_or(Tag::Unknown, |tool| {
+                        blocks.push(if self.exposes(tool) {
+                            Branch::Exposed
+                        } else {
+                            Branch::Hidden
+                        });
+                        Tag::Block
+                    })
+                },
+            ),
+        }
+    }
+}
+
+/// One `{{...}}` tag of a template.
+enum Tag {
+    /// A tool placeholder, with the name to emit.
+    Name(String),
+    /// A block opener, `{{:}}` or closer, already applied.
+    Block,
+    /// Not a tag of this grammar: kept verbatim.
+    Unknown,
+}
+
+/// The side of a `{{?tool}}` block the renderer is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Branch {
+    /// Emitted.
+    Exposed,
+    /// Skipped.
+    Hidden,
+}
+
+impl Branch {
+    const fn emits(self) -> bool {
+        matches!(self, Self::Exposed)
+    }
+
+    const fn flipped(self) -> Self {
+        match self {
+            Self::Exposed => Self::Hidden,
+            Self::Hidden => Self::Exposed,
+        }
+    }
 }
 
 /// How widely a tool is usable across the languages in the report.
@@ -796,6 +923,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_not_started_message_names_no_tool_under_a_prefix() {
+        let config = lazy_config("lazy");
+        let translator = translator_for(&[&config]);
+        make_dormant(&translator, &config).await;
+        let mcp = mcp("tool_prefix = \"p\"");
+
+        let snapshot = translator.tool_support_snapshot();
+        let report = ToolSupportReport::build(&snapshot, &snapshot.languages(), &mcp);
+        let text = serde_json::to_string(&report).unwrap();
+
+        assert!(
+            text.contains("starts on demand and is not running"),
+            "{text}"
+        );
+        for tool in McpTool::ALL {
+            assert!(
+                !text
+                    .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .any(|word| word == tool.name()),
+                "bare `{}` in {text}",
+                tool.name()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_language_whose_only_server_failed_stays_none() {
         let config = lazy_config("broken");
         let translator = translator_for(&[&config]);
@@ -1077,5 +1230,57 @@ mod tests {
             serde_json::to_value(RouteStatus::from(&RouteSupport::Initializing)).unwrap(),
             serde_json::json!({"status": "initializing"})
         );
+    }
+
+    fn mcp(toml: &str) -> McpConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn render_spells_names_under_the_prefix() {
+        let config = mcp("tool_prefix = \"p\"");
+
+        assert_eq!(
+            ToolNames::of(&config).render("use `{{get_hover}}`"),
+            "use `p_get_hover`"
+        );
+        assert_eq!(
+            ToolNames::default().render("use `{{get_hover}}`"),
+            "use `get_hover`"
+        );
+    }
+
+    #[test]
+    fn render_keeps_a_block_only_while_its_tool_is_exposed() {
+        let template = "a{{?restart_server}}, {{restart_server}}{{:}}, none{{/}}.";
+        let hidden = mcp("tools = { disabled = [\"restart_server\"] }");
+
+        assert_eq!(ToolNames::default().render(template), "a, restart_server.");
+        assert_eq!(ToolNames::of(&hidden).render(template), "a, none.");
+    }
+
+    #[test]
+    fn render_handles_nested_blocks() {
+        let template = "{{?get_hover}}{{?get_definition}}both{{:}}hover{{/}}{{:}}{{?get_definition}}definition{{:}}neither{{/}}{{/}}";
+        let cases = [
+            ("tools = { disabled = [] }", "both"),
+            ("tools = { disabled = [\"get_definition\"] }", "hover"),
+            ("tools = { disabled = [\"get_hover\"] }", "definition"),
+            (
+                "tools = { disabled = [\"get_hover\", \"get_definition\"] }",
+                "neither",
+            ),
+        ];
+        for (toml, expected) in cases {
+            let config = mcp(toml);
+            assert_eq!(ToolNames::of(&config).render(template), expected, "{toml}");
+        }
+    }
+
+    #[test]
+    fn render_keeps_unknown_and_stray_tags_verbatim() {
+        let text = "{{nope}} {{:}} {{/}} {{?nope}} {{unclosed";
+
+        assert_eq!(ToolNames::default().render(text), text);
     }
 }

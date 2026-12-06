@@ -53,9 +53,9 @@ position_encodings = ["utf-8", "utf-16"]
 # extensions = ["rs"]
 # language_id = "custom-rust"
 
-# Built-in language extensions. They apply only to a file with no [workspace]
-# table; here, each server's file_patterns supply the mappings. Add
-# [[workspace.language_extensions]] entries for anything else you need.
+# Built-in language extensions. They apply whenever language_extensions is
+# omitted; supplying any entry replaces them all, and each server's
+# file_patterns add their own mappings.
 # - Rust: rs
 # - Python: py, pyw, pyi
 # - JavaScript: js, mjs, cjs

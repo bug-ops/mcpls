@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use super::Translator;
 use super::respawn::{BackoffPolicy, RespawnConfig};
@@ -505,17 +506,6 @@ pub(super) fn reset_server_cache(
     cleared
 }
 
-impl DiagnosticsRole {
-    /// The role of a server that is, or is not, the language's diagnostics route.
-    pub(crate) const fn from_route(is_diagnostics_route: bool) -> Self {
-        if is_diagnostics_route {
-            Self::Authoritative
-        } else {
-            Self::Secondary
-        }
-    }
-}
-
 /// The part of notification handling that lives in `serve_with`'s scope
 /// (shutdown token, subscription registry) and so cannot be built by the
 /// translator itself.
@@ -806,7 +796,7 @@ impl Translator {
     /// The cooldown still to wait before `id` may be restarted again.
     fn restart_cooldown_remaining(&self, id: &ServerId) -> Option<Duration> {
         let last = lock_std(&self.servers).get(id)?.restart.last_attempt?;
-        let elapsed = self.clock.now().saturating_duration_since(last);
+        let elapsed = Instant::now().saturating_duration_since(last);
         RESTART_COOLDOWN.checked_sub(elapsed)
     }
 
@@ -966,7 +956,7 @@ impl Translator {
 
     fn note_restart_attempt(&self, id: &ServerId) {
         if let Some(slot) = lock_std(&self.servers).get_mut(id) {
-            slot.restart.last_attempt = Some(self.clock.now());
+            slot.restart.last_attempt = Some(Instant::now());
         }
     }
 
@@ -987,7 +977,7 @@ impl Translator {
                     &mut cache,
                     id,
                     IndexingReset::Forget,
-                    DiagnosticsRole::from_route(self.is_diagnostics_route(language_id, id)),
+                    self.diagnostics_role(language_id, id),
                     PushDelivery::Degraded,
                 )
             }
@@ -1238,7 +1228,6 @@ mod tests {
         use tokio::sync::Mutex;
         use tokio_util::sync::CancellationToken;
 
-        use crate::bridge::translator::clock::{Clock, FakeClock};
         use crate::bridge::{NotificationCache, WorkspaceRoots};
         use crate::config::{LanguageId, ToolRouter};
         use crate::mcp::SubscriptionRegistry;
@@ -1249,14 +1238,12 @@ mod tests {
         let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
         let id = ServerId::from_static("rust");
         let cache = Arc::new(Mutex::new(NotificationCache::new()));
-        let clock = Arc::new(FakeClock::new());
         let mut translator = Translator::new()
             .with_router(ToolRouter::catch_all([(
                 id.clone(),
                 LanguageId::from_static("rust"),
             )]))
-            .with_notification_cache(Arc::clone(&cache))
-            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+            .with_notification_cache(Arc::clone(&cache));
         translator.set_workspace_roots(roots.clone());
         translator.register_server_complete(crate::lsp::fake_lsp_server_with_config(
             crate::config::LspServerConfig::rust_analyzer(),
@@ -1297,7 +1284,7 @@ mod tests {
         use tokio_util::sync::CancellationToken;
 
         use super::*;
-        use crate::bridge::translator::clock::{Clock, FakeClock};
+        use crate::bridge::translator::skip_time;
         use crate::bridge::translator::testing::{
             stub_server_config, write_crash_after_init_script, write_protocol_server_script,
             write_responder_script, write_slow_exit_server_script,
@@ -1311,7 +1298,6 @@ mod tests {
         struct Fixture {
             translator: Arc<Translator>,
             cache: Arc<Mutex<NotificationCache>>,
-            clock: Arc<FakeClock>,
             id: ServerId,
             dir: TempDir,
         }
@@ -1326,14 +1312,12 @@ mod tests {
         async fn fixture(dir: TempDir, script: &Path, wired: bool) -> Fixture {
             let id = ServerId::from_static("rust");
             let cache = Arc::new(Mutex::new(NotificationCache::new()));
-            let clock = Arc::new(FakeClock::new());
             let mut translator = Translator::new()
                 .with_router(ToolRouter::catch_all([(
                     id.clone(),
                     LanguageId::from_static("rust"),
                 )]))
-                .with_notification_cache(Arc::clone(&cache))
-                .with_clock(clock.clone());
+                .with_notification_cache(Arc::clone(&cache));
             translator.set_workspace_roots(
                 WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
             );
@@ -1362,7 +1346,6 @@ mod tests {
             Fixture {
                 translator: Arc::new(translator),
                 cache,
-                clock,
                 id,
                 dir,
             }
@@ -1464,7 +1447,7 @@ mod tests {
                 .restart_servers(RestartTarget::All)
                 .await
                 .unwrap();
-            fx.clock.advance(RESTART_COOLDOWN + Duration::from_secs(1));
+            skip_time(RESTART_COOLDOWN + Duration::from_secs(1)).await;
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
 
             let result = fx
@@ -1504,7 +1487,7 @@ mod tests {
                 .restart_servers(RestartTarget::All)
                 .await
                 .unwrap();
-            fx.clock.advance(RESTART_COOLDOWN + Duration::from_secs(1));
+            skip_time(RESTART_COOLDOWN + Duration::from_secs(1)).await;
             fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
             let refused = fx
                 .translator
@@ -1820,7 +1803,7 @@ mod tests {
             };
             assert!((1..=5000).contains(retry_in_ms));
 
-            fx.clock.advance(RESTART_COOLDOWN + Duration::from_secs(1));
+            skip_time(RESTART_COOLDOWN + Duration::from_secs(1)).await;
             let third = fx
                 .translator
                 .restart_servers(RestartTarget::All)
@@ -2118,14 +2101,13 @@ mod tests {
         #[tokio::test]
         async fn test_an_unregistered_server_is_never_throttled() {
             let id = ServerId::from_static("rust");
-            let clock = Arc::new(FakeClock::new());
-            let translator = Translator::new().with_clock(clock.clone());
+            let translator = Translator::new();
             translator.set_expected_servers(HashSet::from([id.clone()]));
             lock_std(&translator.servers)
                 .get_mut(&id)
                 .unwrap()
                 .restart
-                .last_attempt = Some(clock.now());
+                .last_attempt = Some(Instant::now());
             let starting = translator
                 .restart_servers(server_ids(&["rust"]))
                 .await
@@ -2246,7 +2228,7 @@ mod tests {
             let restart =
                 tokio::spawn(async move { translator.restart_servers(RestartTarget::All).await });
             fx.wait_until_deregistered().await;
-            fx.clock.advance(Duration::from_secs(30));
+            skip_time(Duration::from_secs(30)).await;
 
             restart.await.unwrap().unwrap();
             let again = fx

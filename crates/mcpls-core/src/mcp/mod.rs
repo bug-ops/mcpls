@@ -23,6 +23,7 @@ pub use session::SubscriptionRegistry;
 #[cfg(test)]
 pub(crate) use session::{SessionHandle, Target};
 pub use tool_support::McpTool;
+pub(crate) use tool_support::ToolNames;
 
 // `mcp::tools`'s param structs (e.g. `PositionParams`, `ReferencesParams`)
 // are intentionally not re-exported here: every tool handler in `server.rs`

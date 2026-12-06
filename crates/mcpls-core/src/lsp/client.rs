@@ -374,6 +374,33 @@ impl ConnectionId {
     }
 }
 
+/// Prefix of the work-done tokens mcpls puts on its own requests.
+const REQUEST_PROGRESS_PREFIX: &str = "mcpls/request/";
+
+impl LspClient {
+    /// A fresh work-done token for one request sent by mcpls.
+    ///
+    /// A server that reports progress for a request reports it under this
+    /// token; the reader drops such frames, since they describe the request
+    /// itself and not a project load.
+    #[must_use]
+    pub(crate) fn request_progress_token() -> lsp_types::ProgressToken {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        lsp_types::ProgressToken::String(format!("{REQUEST_PROGRESS_PREFIX}{n}"))
+    }
+
+    fn is_request_progress(notification: &LspNotification) -> bool {
+        matches!(
+            notification,
+            LspNotification::Progress(lsp_types::ProgressParams {
+                token: lsp_types::ProgressToken::String(token),
+                ..
+            }) if token.starts_with(REQUEST_PROGRESS_PREFIX)
+        )
+    }
+}
+
 impl Clone for LspClient {
     /// Creates a clone that shares the underlying connection.
     ///
@@ -1499,6 +1526,9 @@ impl LspClient {
 
                 // Parse notification into typed variant
                 let mut typed = LspNotification::parse(&notification.method, notification.params);
+                if Self::is_request_progress(&typed) {
+                    return Ok(());
+                }
                 // Before routing, which drops everything on a client without lanes.
                 load.observe(&typed);
                 Self::redact_notification(&mut typed, redactions);

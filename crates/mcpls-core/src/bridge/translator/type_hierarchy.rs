@@ -1,12 +1,8 @@
 //! Type hierarchy prepare/supertypes/subtypes handlers.
 
-use lsp_types::TypeHierarchyItem;
-
 use super::Translator;
 use super::dto::{CheckedHierarchyItem, Position, TypeHierarchyResult};
-use super::encoding_ctx::EncodingCtx;
-use super::hierarchy::hierarchy_item_to_mcp;
-use super::navigation::ItemBudget;
+use super::hierarchy::convert_items;
 use super::positioned::{Positioned, Settled};
 use crate::bridge::{ClientPath, Indexed};
 use crate::error::Result;
@@ -16,24 +12,6 @@ use crate::error::Result;
 enum WalkDirection {
     Supertypes,
     Subtypes,
-}
-
-/// Convert the admitted LSP items into the MCP result, in 1-based coordinates.
-async fn convert_items(
-    response: Option<Vec<TypeHierarchyItem>>,
-    ctx: &EncodingCtx,
-) -> TypeHierarchyResult {
-    let mut budget = ItemBudget::new();
-    let lsp_items = budget.admit(response.unwrap_or_default());
-    let mut items = Vec::with_capacity(lsp_items.len());
-    for item in lsp_items {
-        items.push(hierarchy_item_to_mcp(item, ctx).await);
-    }
-    TypeHierarchyResult {
-        items,
-        truncated: budget.truncated(),
-        positions_degraded: ctx.positions_degraded(),
-    }
 }
 
 impl Translator {
@@ -65,7 +43,10 @@ impl Translator {
             )
             .await?;
 
-        Ok(Indexed::new(convert_items(response, &ctx).await, indexing))
+        Ok(Indexed::new(
+            convert_items(response, &ctx).await.into(),
+            indexing,
+        ))
     }
 
     /// Handle a supertypes request for an item from a previous prepare or walk.
@@ -125,7 +106,7 @@ impl Translator {
         };
 
         Ok(Indexed::new(
-            convert_items(response, &ctx).await,
+            convert_items(response, &ctx).await.into(),
             settlement.into(),
         ))
     }

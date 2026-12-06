@@ -1,12 +1,12 @@
 //! #889: `workspace/didChangeWatchedFiles` for changes made outside mcpls.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{FakeServer, Mcp, Workspace};
+use crate::harness::{FakeServer, Mcp, Workspace, eventually};
 use crate::support::edit_config;
 
 const DID_CHANGE_WATCHED: &str = "workspace/didChangeWatchedFiles";
@@ -14,10 +14,13 @@ const CREATED: u64 = 1;
 const CHANGED: u64 = 2;
 const DELETED: u64 = 3;
 
-/// How long a change may take to be reported before the test fails.
-const REPORTED_WITHIN: Duration = Duration::from_secs(10);
 /// Longer than the aggregation window and the sweep after a first registration.
 const SETTLE: Duration = Duration::from_millis(1500);
+
+/// A wait for what cannot be observed: the first sweep finishing, or an event that must not come.
+fn settle() {
+    std::thread::sleep(SETTLE);
+}
 
 fn registration(params: &Value) -> Value {
     json!({"id": 900, "method": "client/registerCapability", "params": params})
@@ -61,35 +64,26 @@ fn kinds_of(workspace: &Workspace, name: &str) -> Vec<u64> {
 }
 
 fn wait_event(workspace: &Workspace, name: &str, kinds: &[u64]) {
-    let deadline = Instant::now() + REPORTED_WITHIN;
-    while !kinds_of(workspace, name)
-        .iter()
-        .any(|kind| kinds.contains(kind))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "no event {kinds:?} for {name}: {:?}",
-            events(workspace, "fake")
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    eventually(&format!("an event {kinds:?} for {name}"), || {
+        kinds_of(workspace, name)
+            .iter()
+            .any(|kind| kinds.contains(kind))
+            .then_some(())
+    });
 }
 
 /// Blocks until changes are being reported, then lets the first sweep pass.
 fn wait_watching(workspace: &Workspace) {
-    let deadline = Instant::now() + REPORTED_WITHIN;
-    for probe in 0.. {
+    let mut probe = 0;
+    eventually("a probe change to be reported", || {
         workspace.write(&format!("probe{probe}.fk"), "probe\n");
-        std::thread::sleep(Duration::from_millis(250));
-        if events(workspace, "fake")
+        probe += 1;
+        events(workspace, "fake")
             .iter()
             .any(|(uri, _)| uri.contains("/probe"))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "no change was ever reported");
-    }
-    std::thread::sleep(SETTLE);
+            .then_some(())
+    });
+    settle();
 }
 
 fn start(glob: &Value, prepare: impl FnOnce(&Workspace)) -> (Workspace, Mcp, PathBuf) {
@@ -123,9 +117,15 @@ fn test_created_changed_and_deleted_files_are_reported_to_the_registering_server
 
     let path = workspace.write("new.fk", "one\n");
     wait_event(&workspace, "new.fk", swappable(CREATED));
-    std::thread::sleep(SETTLE);
-    std::fs::write(&path, "one two\n").expect("modify");
-    wait_event(&workspace, "new.fk", swappable(CHANGED));
+    let mut revision = 0;
+    eventually("the modification to be reported", || {
+        revision += 1;
+        std::fs::write(&path, format!("one {revision}\n")).expect("modify");
+        kinds_of(&workspace, "new.fk")
+            .iter()
+            .any(|kind| swappable(CHANGED).contains(kind))
+            .then_some(())
+    });
     std::fs::remove_file(&path).expect("delete");
     wait_event(&workspace, "new.fk", &[DELETED]);
 }
@@ -136,7 +136,6 @@ fn test_a_moved_directory_deletes_the_old_files_and_creates_the_new_ones() {
     dir(&workspace.root.join("old"));
     workspace.write("old/x.fk", "x\n");
     wait_event(&workspace, "old/x.fk", &[CREATED, CHANGED]);
-    std::thread::sleep(SETTLE);
 
     std::fs::rename(workspace.root.join("old"), workspace.root.join("moved")).expect("move");
 
@@ -162,7 +161,7 @@ fn test_skipped_directories_symlinks_and_package_contents_are_not_reported() {
         workspace.root.join("link.fk"),
     )
     .expect("symlink");
-    std::thread::sleep(SETTLE);
+    settle();
     workspace.write("last.fk", "x\n");
     wait_event(&workspace, "last.fk", &[CREATED, CHANGED]);
     wait_event(&workspace, "node_modules/pkg", &[CREATED, CHANGED]);
@@ -197,7 +196,7 @@ fn test_only_matching_files_reach_only_the_registering_server() {
 
     workspace.write("other.txt", "x\n");
     workspace.write("other.sl", "x\n");
-    std::thread::sleep(SETTLE);
+    settle();
     workspace.write("last.fk", "x\n");
     wait_event(&workspace, "last.fk", &[CREATED, CHANGED]);
 
@@ -237,27 +236,21 @@ fn test_open_documents_are_synced_before_their_change_is_reported() {
     let open = workspace.write("b.fk", "one\n");
     wait_event(&workspace, "b.fk", &[CREATED, CHANGED]);
     mcp.ok("get_document_symbols", &json!({"file_path": open}));
-    std::thread::sleep(SETTLE);
+    settle();
     let uri = workspace.uri("b.fk");
 
     let before_change = workspace.log("fake").len();
     std::fs::write(&open, "one two\n").expect("modify");
-    let deadline = Instant::now() + REPORTED_WITHIN;
-    let reported = loop {
-        let found = position(&workspace, before_change, |message| {
+    let reported = eventually("the change to be reported", || {
+        position(&workspace, before_change, |message| {
             reports(message, &uri, CHANGED)
-        });
-        if found.is_some() {
-            break found;
-        }
-        assert!(Instant::now() < deadline, "the change was never reported");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+        })
+    });
     let synced = position(&workspace, before_change, |message| {
         about(message, "textDocument/didChange", &uri)
     });
     assert!(
-        synced.is_some() && synced < reported,
+        synced.is_some_and(|synced| synced < reported),
         "{synced:?} {reported:?}"
     );
 
@@ -307,18 +300,12 @@ fn test_an_undecodable_watch_registration_is_refused() {
     ]}}))]);
     let _mcp = workspace.start();
 
-    let deadline = Instant::now() + REPORTED_WITHIN;
-    let reply = loop {
-        if let Some(reply) = workspace
+    let reply = eventually("the reply to the registration", || {
+        workspace
             .log("fake")
             .into_iter()
             .find(|message| message["id"] == 900 && message.get("method").is_none())
-        {
-            break reply;
-        }
-        assert!(Instant::now() < deadline, "no reply to the registration");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    });
 
     assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
 }

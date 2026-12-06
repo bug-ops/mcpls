@@ -8,17 +8,12 @@ use super::dto::{
     IncomingCallsResult, OutgoingCall, OutgoingCallsResult, Position, PositionDegradation, Range,
 };
 use super::encoding_ctx::EncodingCtx;
-use super::hierarchy::hierarchy_item_to_mcp;
+use super::hierarchy::{convert_items, hierarchy_item_to_mcp};
 use super::navigation::ItemBudget;
 use super::positioned::{Positioned, Settled, Settlement};
 use super::routing::PreparedDocument;
 use crate::bridge::{ClientPath, Indexed, IndexingSignal};
 use crate::error::Result;
-
-/// Convert LSP call hierarchy item to MCP call hierarchy item.
-async fn convert_call_hierarchy_item(item: CallHierarchyItem, ctx: &EncodingCtx) -> HierarchyItem {
-    hierarchy_item_to_mcp(item, ctx).await
-}
 
 /// Which side of the queried item a call walk follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,23 +73,8 @@ impl Translator {
             )
             .await?;
 
-        // Pre-allocate and build result. Not filtered to workspace roots --
-        // see `lsp_locations_to_mcp`'s doc comment in `navigation.rs` for why
-        // a read-only location outside the workspace (stdlib, a dependency)
-        // is normal, expected navigation rather than something to drop.
-        let mut budget = ItemBudget::new();
-        let lsp_items = budget.admit(response.unwrap_or_default());
-        let mut items = Vec::with_capacity(lsp_items.len());
-        for item in lsp_items {
-            items.push(convert_call_hierarchy_item(item, &ctx).await);
-        }
-
         Ok(Indexed::new(
-            CallHierarchyPrepareResult {
-                items,
-                truncated: budget.truncated(),
-                positions_degraded: ctx.positions_degraded(),
-            },
+            convert_items(response, &ctx).await.into(),
             indexing,
         ))
     }
@@ -236,7 +216,7 @@ impl Translator {
                 from_ranges.push(ctx.normalize_range(&call.ranges_uri, range).await);
             }
             calls.push(WalkedCall {
-                peer: convert_call_hierarchy_item(call.peer, &ctx).await,
+                peer: hierarchy_item_to_mcp(call.peer, &ctx).await,
                 from_ranges,
             });
         }
@@ -514,7 +494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_convert_call_hierarchy_item_kind_is_numeric() {
+    async fn test_hierarchy_item_to_mcp_kind_is_numeric() {
         let item = lsp_types::CallHierarchyItem {
             name: "my_fn".to_string(),
             kind: lsp_types::SymbolKind::Function,
@@ -543,7 +523,7 @@ mod tests {
             },
             data: None,
         };
-        let result = convert_call_hierarchy_item(item, &test_ctx()).await;
+        let result = hierarchy_item_to_mcp(item, &test_ctx()).await;
         // SymbolKind::Function is LSP integer 12
         assert_eq!(result.kind, 12u32);
         assert_eq!(result.name, "my_fn");

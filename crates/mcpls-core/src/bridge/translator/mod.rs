@@ -14,7 +14,6 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use self::clock::{Clock, SystemClock};
 use self::encoding_ctx::EncodingCtx;
 use self::servers::{Backend, Phase, Servers};
 use crate::bridge::encoding::PositionEncoding;
@@ -36,7 +35,6 @@ mod availability;
 mod call_hierarchy;
 #[cfg(test)]
 mod characterization;
-mod clock;
 mod diagnostics;
 mod dto;
 mod edits;
@@ -194,11 +192,6 @@ pub struct Translator {
     abort_transitions: CancellationToken,
     /// How a request flushes pending file changes before it is sent.
     change_flush: OnceLock<Arc<dyn ChangeFlush>>,
-    /// Time source for respawn-backoff bookkeeping ([`respawn`](self::respawn)).
-    /// Always [`SystemClock`] in production; overridden via
-    /// [`Self::with_clock`] in tests so backoff-window tests can advance
-    /// time deterministically instead of sleeping in real time.
-    clock: Arc<dyn Clock>,
     /// Bound `Self::wait_for_indexing_ready` waits for a routed server to
     /// report indexing readiness. Defaults to `navigation::INDEXING_READY_TIMEOUT`;
     /// overridable via [`Self::with_indexing_ready_timeout`], wired from
@@ -247,23 +240,10 @@ impl Translator {
             myself: OnceLock::new(),
             transitions: TaskTracker::new(),
             abort_transitions: CancellationToken::new(),
-            clock: Arc::new(SystemClock),
             indexing_ready_timeout: navigation::INDEXING_READY_TIMEOUT,
             cold_window: positioned::COLD_WINDOW,
             workspace_trust: WorkspaceTrust::default(),
         }
-    }
-
-    /// Override the time source used by respawn-backoff bookkeeping.
-    ///
-    /// Test-only: production always uses [`SystemClock`]. Lets
-    /// backoff-window tests advance a `FakeClock` deterministically instead
-    /// of sleeping in real time.
-    #[cfg(test)]
-    #[must_use]
-    fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = clock;
-        self
     }
 
     /// Set the workspace roots for path validation.
@@ -539,15 +519,19 @@ impl Translator {
         );
     }
 
-    /// Whether `id` is the server the router currently resolves
-    /// `ToolKind::Diagnostics` to for `language_id`.
+    /// The `DiagnosticsRole` of `id` for `language_id`: `Authoritative` when
+    /// it is the server the router currently resolves `ToolKind::Diagnostics`
+    /// to, `Secondary` otherwise.
     ///
-    /// Purpose-built for the startup settlement, which needs this to compute
-    /// each pump's diagnostics role and the diagnostics-route count, without
-    /// exposing the router's lock guard outside this module.
+    /// Keeps the router's lock guard inside this module; used for each pump's
+    /// role and for the startup diagnostics-route count.
     #[must_use]
-    pub fn is_diagnostics_route(&self, language_id: &LanguageId, id: &ServerId) -> bool {
-        lock_std(&self.router).resolve(language_id, ToolKind::Diagnostics) == Some(id)
+    pub fn diagnostics_role(&self, language_id: &LanguageId, id: &ServerId) -> DiagnosticsRole {
+        if lock_std(&self.router).resolve(language_id, ToolKind::Diagnostics) == Some(id) {
+            DiagnosticsRole::Authoritative
+        } else {
+            DiagnosticsRole::Secondary
+        }
     }
 
     /// Negotiated [`PositionEncoding`] of the registered server `id`, or the
@@ -857,6 +841,16 @@ impl std::fmt::Display for RouteLoss<'_> {
     }
 }
 
+/// Moves tokio time forward by `by` in a test that also runs real child
+/// processes, which a paused runtime would starve by auto-advancing past
+/// their timeouts: time is paused only for the jump.
+#[cfg(test)]
+async fn skip_time(by: std::time::Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -942,6 +936,28 @@ mod tests {
         assert!(servers.client(&id).is_some());
         assert!(servers.server(&id).is_some());
         drop(servers);
+    }
+
+    #[test]
+    fn test_diagnostics_role_is_authoritative_only_for_the_diagnostics_route() {
+        let owner = named_config("owner", "rust", None);
+        let other = named_config("other", "rust", Some(vec![ToolKind::Hover]));
+        let translator =
+            Translator::new().with_router(ToolRouter::from_configs([&owner, &other]).unwrap());
+        let rust = LanguageId::from_static("rust");
+
+        assert_eq!(
+            translator.diagnostics_role(&rust, &owner.id()),
+            DiagnosticsRole::Authoritative
+        );
+        assert_eq!(
+            translator.diagnostics_role(&rust, &other.id()),
+            DiagnosticsRole::Secondary
+        );
+        assert_eq!(
+            translator.diagnostics_role(&LanguageId::from_static("python"), &owner.id()),
+            DiagnosticsRole::Secondary
+        );
     }
 
     fn named_config(

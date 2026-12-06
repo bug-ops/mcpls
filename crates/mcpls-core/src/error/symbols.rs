@@ -4,6 +4,8 @@ use std::fmt;
 
 use serde::Serialize;
 
+use crate::mcp::{McpTool, ToolNames};
+
 /// Maximum candidates named in the `Display` text of an ambiguity error;
 /// the structured payload carries all of them.
 const MAX_DISPLAYED_CANDIDATES: usize = 10;
@@ -105,6 +107,27 @@ pub enum SymbolResolutionData {
 
 impl fmt::Display for SymbolResolutionData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_with(f, ToolNames::default())
+    }
+}
+
+/// [`SymbolResolutionData`] spelled for the tools one server exposes.
+struct Named<'a>(&'a SymbolResolutionData, ToolNames<'a>);
+
+impl fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write_with(f, self.1)
+    }
+}
+
+impl SymbolResolutionData {
+    /// The message a client of the server described by `names` reads: the
+    /// [`Display`](fmt::Display) text, pointing only at tools it can call.
+    pub(crate) fn message(&self, names: ToolNames<'_>) -> String {
+        Named(self, names).to_string()
+    }
+
+    fn write_with(&self, f: &mut fmt::Formatter<'_>, names: ToolNames<'_>) -> fmt::Result {
         match self {
             Self::Ambiguous {
                 name,
@@ -123,7 +146,7 @@ impl fmt::Display for SymbolResolutionData {
                     if index > 0 {
                         f.write_str("; ")?;
                     }
-                    candidate.fmt(f)?;
+                    write!(f, "{candidate}")?;
                 }
                 if candidates.len() > MAX_DISPLAYED_CANDIDATES {
                     f.write_str("; ...")?;
@@ -143,7 +166,15 @@ impl fmt::Display for SymbolResolutionData {
                         " ({excluded_by_filters} with that name excluded by `symbol_kind`/`container`)"
                     )?;
                 }
-                f.write_str("; try `workspace_symbol_search` or address it by line and character")
+                if names.exposes(McpTool::WorkspaceSymbolSearch) {
+                    write!(
+                        f,
+                        "; try `{}` or address it by line and character",
+                        names.name(McpTool::WorkspaceSymbolSearch)
+                    )
+                } else {
+                    f.write_str("; address it by line and character")
+                }
             }
             Self::NotDefinedInFile { name } => write!(
                 f,
@@ -163,6 +194,7 @@ impl fmt::Display for SymbolResolutionData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::McpConfig;
 
     #[test]
     fn test_ambiguity_display_lists_at_most_ten_candidates_and_the_hint() {
@@ -190,5 +222,41 @@ mod tests {
         );
         assert!(text.contains("; ..."), "{text}");
         assert!(text.contains("`symbol_kind` or `container`"), "{text}");
+    }
+
+    fn not_found() -> SymbolResolutionData {
+        SymbolResolutionData::NotFound {
+            name: "Config".to_string(),
+            excluded_by_filters: 0,
+        }
+    }
+
+    #[test]
+    fn test_not_found_points_at_the_search_tool_by_its_listed_name() {
+        let prefixed: McpConfig = toml::from_str("tool_prefix = \"p\"").unwrap();
+
+        assert!(
+            not_found()
+                .message(ToolNames::of(&prefixed))
+                .ends_with("try `p_workspace_symbol_search` or address it by line and character")
+        );
+        assert_eq!(
+            not_found().message(ToolNames::default()),
+            not_found().to_string()
+        );
+    }
+
+    #[test]
+    fn test_not_found_drops_the_hint_for_a_disabled_search_tool() {
+        let disabled: McpConfig =
+            toml::from_str("tools = { disabled = [\"workspace_symbol_search\"] }").unwrap();
+
+        let message = not_found().message(ToolNames::of(&disabled));
+
+        assert!(!message.contains("workspace_symbol_search"), "{message}");
+        assert!(
+            message.ends_with("; address it by line and character"),
+            "{message}"
+        );
     }
 }

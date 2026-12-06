@@ -1853,7 +1853,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::bridge::{Capability, PositionEncoding};
+    use crate::bridge::{Capability, DiagnosticsRole, PositionEncoding};
     use crate::config::{FilePattern, HostOs, LanguageId, TimeoutSecs, ToolSet};
     use crate::lsp::JsonRpcError;
 
@@ -3947,8 +3947,9 @@ settings = { "tool.apiToken" = "SETTINGSSECRET123" }
         });
         translator.settle_started(fake_lsp_server_with_config(configs[1].clone()));
 
-        assert!(
-            translator.is_diagnostics_route(&LanguageId::from_static("python"), &pylsp_id),
+        assert_eq!(
+            translator.diagnostics_role(&LanguageId::from_static("python"), &pylsp_id),
+            DiagnosticsRole::Authoritative,
             "pylsp must inherit the diagnostics route once pyright-diag is known dead"
         );
     }

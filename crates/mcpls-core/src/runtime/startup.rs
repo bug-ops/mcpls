@@ -315,7 +315,7 @@ impl StartupSettler<'_> {
         let role_rx = self
             .pump_shared
             .roles
-            .subscribe(&id, self.diagnostics_role(&language, &id));
+            .subscribe(&id, self.translator.diagnostics_role(&language, &id));
         self.languages.insert(id.clone(), language);
         self.recompute_roles().await;
         let pump = self.pumps.spawn(supervised_pump(
@@ -351,24 +351,21 @@ impl StartupSettler<'_> {
         publish_startup_failures(self.translator, &self.pump_shared.subs).await;
     }
 
-    fn diagnostics_role(&self, language: &LanguageId, id: &ServerId) -> DiagnosticsRole {
-        DiagnosticsRole::from_route(self.translator.is_diagnostics_route(language, id))
-    }
-
     /// Pending servers count toward the route count, so it equals the batch
     /// value once every server has settled.
     async fn recompute_roles(&self) {
         for (id, language) in &self.languages {
             self.pump_shared
                 .roles
-                .set(id, self.diagnostics_role(language, id));
+                .set(id, self.translator.diagnostics_role(language, id));
         }
         let route_count = self
             .configured
             .iter()
             .filter(|(id, language)| {
                 self.translator.startup_failure(id).is_none()
-                    && self.translator.is_diagnostics_route(language, id)
+                    && self.translator.diagnostics_role(language, id)
+                        == DiagnosticsRole::Authoritative
             })
             .count();
         self.notification_cache

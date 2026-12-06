@@ -2,9 +2,12 @@
 //! handlers.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::time::Duration;
 
+use futures::future::{Either, select};
 use lsp_types::ReferenceContext;
 use tokio::time::Instant;
 
@@ -45,6 +48,10 @@ use crate::lsp::ReferencesQuirk;
 /// at compile time.
 pub(super) const INDEXING_READY_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_INDEXING_READY_TIMEOUT_SECS);
+
+/// The least time the optional definition request gets after the references
+/// answered.
+const DEFINITION_GRACE: Duration = Duration::from_secs(1);
 
 /// Poll interval used while waiting out [`INDEXING_READY_TIMEOUT`]. A single
 /// mutex lock plus map lookup, not a network round trip, so a short
@@ -416,6 +423,10 @@ impl GotoResponse for lsp_types::DeclarationResponse {
 /// is asked alongside one.
 impl SettledRequest for lsp_types::DefinitionRequest {
     const UNSETTLED: Unsettled = Unsettled::Answer;
+
+    fn work_done(params: &mut Self::Params) -> &mut lsp_types::WorkDoneProgressParams {
+        &mut params.work_done_progress_params
+    }
 
     fn is_empty(result: &Self::Result) -> bool {
         match result {
@@ -797,19 +808,27 @@ impl Translator {
             lsp_types::DefinitionParams::from_position(position, ()),
             started,
         );
-        let (references, definition) = tokio::join!(references, definition);
-        let (all, without) = references?;
+        let (references, definition) = self
+            .race_definition(started, pin!(references), pin!(definition))
+            .await?;
+        let (all, without) = references;
 
         let mut settlement = all.settlement.max(without.settlement);
         let definitions = match definition {
-            Ok(definition) => {
+            Some(Ok(definition)) => {
                 settlement = settlement.max(definition.settlement);
                 definition.result.map_or_default(goto_targets)
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 tracing::debug!(
                     %error,
                     "definition request failed, excluding only the queried declaration"
+                );
+                Vec::new()
+            }
+            None => {
+                tracing::debug!(
+                    "definition request did not answer in time, excluding only the queried declaration"
                 );
                 Vec::new()
             }
@@ -821,6 +840,41 @@ impl Translator {
             drop_queried_declarations(locations, &kept, &definitions, doc.path(), queried);
         }
         Ok(Settled { result, settlement })
+    }
+
+    /// Waits for the references, which are required, and for the definition,
+    /// which is optional: a references error returns at once, and once the
+    /// references are in, the definition gets [`DEFINITION_GRACE`] or as long
+    /// as the references took, whichever is longer, within the call's deadline.
+    /// `None` is a definition that did not answer in that time.
+    async fn race_definition<R, D, RT, DT>(
+        &self,
+        started: Instant,
+        references: Pin<&mut R>,
+        definition: Pin<&mut D>,
+    ) -> Result<(RT, Option<DT>)>
+    where
+        R: Future<Output = Result<RT>>,
+        D: Future<Output = DT>,
+    {
+        let began = Instant::now();
+        match select(references, definition).await {
+            Either::Left((references, definition)) => {
+                let references = references?;
+                let now = Instant::now();
+                let deadline = started
+                    .checked_add(self.indexing_ready_timeout)
+                    .unwrap_or(started);
+                let grace_ends = now
+                    .checked_add(DEFINITION_GRACE.max(now.duration_since(began)))
+                    .map_or(deadline, |ends| ends.min(deadline));
+                Ok((
+                    references,
+                    tokio::time::timeout_at(grace_ends, definition).await.ok(),
+                ))
+            }
+            Either::Right((definition, references)) => Ok((references.await?, Some(definition))),
+        }
     }
 
     /// What an empty answer from `server` covers, from tracker state alone.
@@ -2099,6 +2153,60 @@ mod tests {
             let result = handle.await.unwrap().unwrap();
             assert!(result.result.result.locations.is_empty());
         }
+    }
+
+    /// #1052: a references error is returned at once, not when the unanswered
+    /// definition settles or the deadline passes.
+    #[tokio::test]
+    async fn test_handle_references_error_does_not_wait_for_the_definition() {
+        let dir = TempDir::new().unwrap();
+        let (handle, mut server, _) =
+            spawn_references(&dir, ReferencesQuirk::DeclarationsAsReferences, false);
+        let mut wire = BufReader::new(&mut server.write_stdout);
+
+        let requests = read_pending(&mut wire, 3).await;
+        let failing = requests
+            .iter()
+            .find(|request| asked(request).1.is_some())
+            .unwrap();
+        write_error_response(&mut server.read_half_stdin, &failing["id"], -32603, "boom").await;
+
+        let result = timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the error does not wait for the definition")
+            .unwrap();
+        assert!(result.is_err());
+    }
+
+    /// #1052: a definition that never answers holds the references back for the
+    /// grace period only, and only the queried declaration is excluded.
+    #[tokio::test(start_paused = true)]
+    async fn test_handle_references_answers_after_the_grace_when_the_definition_hangs() {
+        let dir = TempDir::new().unwrap();
+        let (handle, mut server, _) =
+            spawn_references(&dir, ReferencesQuirk::DeclarationsAsReferences, false);
+        let mut wire = BufReader::new(&mut server.write_stdout);
+
+        let began = Instant::now();
+        for request in read_pending(&mut wire, 3).await {
+            if asked(&request).1.is_some() {
+                write_response(
+                    &mut server.read_half_stdin,
+                    &request["id"],
+                    serde_json::json!([]),
+                )
+                .await;
+            }
+        }
+
+        let result = timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the answer does not wait out the whole deadline")
+            .unwrap()
+            .unwrap();
+        assert!(result.result.result.locations.is_empty());
+        assert!(began.elapsed() >= DEFINITION_GRACE);
+        assert!(began.elapsed() < Duration::from_secs(8));
     }
 
     /// #1029: a link names its declaration by `targetSelectionRange`, not by

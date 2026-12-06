@@ -50,7 +50,10 @@ A tool that is not exposed:
 
 - is absent from `tools/list` and cannot be called;
 - is left out of `get_tool_support`;
-- is named as disabled in the [tool-usage skill](../tools/overview.md#the-tool-usage-skill).
+- is named as disabled in the [tool-usage skill](../tools/overview.md#the-tool-usage-skill);
+- is not named in other tools' descriptions, in error hints, in the skill or in the built-in instructions, which also list a capability only while one of its tools is exposed. With a `tool_prefix`, every tool name in that text carries the prefix.
+
+A configured `instructions` text, and messages that language servers send, are shown as written.
 
 The selection is fixed for the life of the process. Startup fails for an unknown or prefixed name, for both keys or neither, for an empty `enabled`, and for a `disabled` list that covers every tool.
 
@@ -122,7 +125,7 @@ language_id = "python"
 
 Supplying any mapping replaces the defaults, so include every language you use.
 
-The defaults apply when the file has no `[workspace]` table at all. A file with a `[workspace]` table but no `language_extensions` starts from an empty list. In every case, the [`file_patterns`](#file_patterns) of your servers add their own mappings, so a file served by a configured server is still recognized.
+The defaults apply whenever `language_extensions` is omitted, with or without a `[workspace]` table, so setting only `roots` keeps the 30 mappings. Writing `language_extensions = []` removes them. In every case, the [`file_patterns`](#file_patterns) of your servers add their own mappings, so a file served by a configured server is still recognized.
 
 #### Default language mappings
 

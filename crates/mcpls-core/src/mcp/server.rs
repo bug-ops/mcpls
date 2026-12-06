@@ -36,7 +36,7 @@ use super::schema_shape::shape_tool_schemas;
 use super::session::{
     HandshakeClaim, ListenPermit, ListenRegistration, ListenUris, SubscriptionRegistry, Target,
 };
-use super::tool_support::{McpTool, ToolSupportReport, prefixed_tool_name};
+use super::tool_support::{McpTool, ToolNames, ToolSupportReport, prefixed_tool_name};
 use super::tools::{
     CachedDiagnosticsParams, CallHierarchyCallsParams, CodeActionsParams, CompletionsParams,
     DeclarationParams, DiagnosticsParams, DocumentSymbolsParams, FoldingRangesParams,
@@ -82,15 +82,59 @@ const DEFAULT_SERVER_DESCRIPTION: &str =
 /// client that outlives an upgrade stays stale.
 const TOOLS_LIST_TTL_MS: u64 = 60 * 60 * 1000;
 
-/// Built-in `RmcpServerConfig.instructions` capability blurb, used when
-/// `[mcp].instructions` is not configured. A configured value replaces this
-/// text entirely rather than appending to it -- see [`McpConfig::instructions`].
-const DEFAULT_INSTRUCTIONS: &str = concat!(
-    "Universal MCP to LSP bridge. Exposes Language Server Protocol ",
-    "capabilities as MCP tools for semantic code intelligence. ",
-    "Supports hover, definition, references, diagnostics, rename, ",
-    "completions, symbols, and formatting."
-);
+/// Opening of the built-in `RmcpServerConfig.instructions`, used when
+/// `[mcp].instructions` is not configured. A configured value replaces the
+/// whole text rather than appending to it -- see [`McpConfig::instructions`].
+const INSTRUCTIONS_LEAD: &str = "Universal MCP to LSP bridge. Exposes Language Server Protocol \
+     capabilities as MCP tools for semantic code intelligence.";
+
+/// What the built-in instructions advertise, each with the tools that provide
+/// it; one is listed while any of its tools is exposed.
+const ADVERTISED_CAPABILITIES: [(&str, &[McpTool]); 8] = [
+    ("hover", &[McpTool::GetHover]),
+    ("definition", &[McpTool::GetDefinition]),
+    ("references", &[McpTool::GetReferences]),
+    (
+        "diagnostics",
+        &[McpTool::GetDiagnostics, McpTool::GetCachedDiagnostics],
+    ),
+    ("rename", &[McpTool::RenameSymbol]),
+    ("completions", &[McpTool::GetCompletions]),
+    (
+        "symbols",
+        &[McpTool::GetDocumentSymbols, McpTool::WorkspaceSymbolSearch],
+    ),
+    (
+        "formatting",
+        &[McpTool::FormatDocument, McpTool::FormatRange],
+    ),
+];
+
+/// The built-in instructions for the tools `names` exposes: only capabilities
+/// a client can call, and a pointer to the support tool only when it is listed.
+fn default_instructions(names: ToolNames<'_>) -> String {
+    let capabilities: Vec<&str> = ADVERTISED_CAPABILITIES
+        .iter()
+        .filter(|(_, tools)| tools.iter().any(|tool| names.exposes(*tool)))
+        .map(|(capability, _)| *capability)
+        .collect();
+    let mut text = INSTRUCTIONS_LEAD.to_string();
+    if let Some((last, init)) = capabilities.split_last() {
+        let list = match init {
+            [] => (*last).to_string(),
+            [only] => format!("{only} and {last}"),
+            _ => format!("{}, and {last}", init.join(", ")),
+        };
+        text = format!("{text} Supports {list}.");
+    }
+    if names.exposes(McpTool::GetToolSupport) {
+        text.push_str(
+            &names
+                .render(" Call {{get_tool_support}} to see which tools work for which languages."),
+        );
+    }
+    text
+}
 
 /// Byte length of the longest tool name currently registered, used only to
 /// keep [`crate::config::MAX_MCP_TOOL_PREFIX_BYTES`] safe (see the
@@ -233,12 +277,18 @@ pub struct McplsServer {
 /// `WorkspaceIndexing`, `ServerInitializing`) get their own bespoke code plus
 /// a structured `data` payload, and everything else falls back to
 /// `INTERNAL_ERROR`.
+fn map_bridge_error(e: crate::error::Error) -> McpError {
+    map_bridge_error_for(e, ToolNames::default())
+}
+
+/// [`map_bridge_error`] with the message pointing only at tools `names`
+/// exposes, under the names `tools/list` gives them.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "by-value `e` lets this be passed straight to `Result::map_err`"
 )]
-fn map_bridge_error(e: crate::error::Error) -> McpError {
-    let message = crate::error::ErrorChain(&e).to_string();
+fn map_bridge_error_for(e: crate::error::Error, names: ToolNames<'_>) -> McpError {
+    let message = e.tool_message(names);
     match e.mcp_error_kind() {
         crate::error::McpErrorKind::InvalidParams => McpError::invalid_params(message, None),
         crate::error::McpErrorKind::InvalidPosition(raw) => {
@@ -260,8 +310,12 @@ fn map_bridge_error(e: crate::error::Error) -> McpError {
 /// The one funnel for errors that can embed server text: a tool error, a
 /// resource error carrying a spawn failure's stderr, a listen failure. An
 /// error built from client input only keeps the plain [`map_bridge_error`].
-fn render_error(error: crate::error::Error, redactions: &Redactions) -> McpError {
-    let mut mapped = map_bridge_error(error);
+fn render_error(
+    error: crate::error::Error,
+    redactions: &Redactions,
+    names: ToolNames<'_>,
+) -> McpError {
+    let mut mapped = map_bridge_error_for(error, names);
     if redactions.is_empty() {
         return mapped;
     }
@@ -362,13 +416,14 @@ fn error_with_data(code: ErrorCode, message: String, data: &impl Serialize) -> M
 fn to_structured_tool_result<T: Serialize + JsonSchema + ServerText>(
     result: crate::error::Result<T>,
     redactions: &Redactions,
+    names: ToolNames<'_>,
 ) -> Result<Json<T>, McpError> {
     match result {
         Ok(mut value) => {
             value.redact_server_text(redactions);
             Ok(Json(value))
         }
-        Err(e) => Err(render_error(e, redactions)),
+        Err(e) => Err(render_error(e, redactions, names)),
     }
 }
 
@@ -751,6 +806,12 @@ impl McplsServer {
                 router.map.remove(tool.name());
             }
         }
+        let names = ToolNames::of(mcp);
+        for route in router.map.values_mut() {
+            if let Some(description) = route.attr.description.as_deref() {
+                route.attr.description = Some(Cow::Owned(names.render(description)));
+            }
+        }
         shape_tool_schemas(router.map.values_mut().map(|route| &mut route.attr));
         if let Some(prefix) = mcp.tool_prefix.as_ref() {
             debug_assert!(router.map.keys().all(|name| router.has_route(name)));
@@ -987,7 +1048,7 @@ impl McplsServer {
 
     /// Search for symbols across the workspace.
     #[tool(
-        description = concat!("Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed; `restart_server` revives an `unavailable` one. With several, a dormant on-demand server is not asked or started: outcome `not_started`. ", positions_note_response!(), " ", out_of_workspace_note!(), " ", index_coverage_note!()),
+        description = concat!("Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed{{?restart_server}}; `{{restart_server}}` revives an `unavailable` one{{/}}. With several, a dormant on-demand server is not asked or started: outcome `not_started`. ", positions_note_response!(), " ", out_of_workspace_note!(), " ", index_coverage_note!()),
         title = "Workspace Symbol Search"
     )]
     async fn workspace_symbol_search(
@@ -1088,7 +1149,7 @@ impl McplsServer {
 
     /// Prepare type hierarchy at a position.
     #[tool(
-        description = concat!("Prepare type hierarchy at position. Returns type items (classes, interfaces, structs) to pass to get_supertypes / get_subtypes, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", indexing_note!(), " ", positions_note_request!(), " ", out_of_workspace_note!()),
+        description = concat!("Prepare type hierarchy at position. Returns type items (classes, interfaces, structs){{?get_supertypes}}{{?get_subtypes}} to pass to {{get_supertypes}} / {{get_subtypes}}{{:}} to pass to {{get_supertypes}}{{/}}{{:}}{{?get_subtypes}} to pass to {{get_subtypes}}{{/}}{{/}}, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", indexing_note!(), " ", positions_note_request!(), " ", out_of_workspace_note!()),
         title = "Prepare Type Hierarchy"
     )]
     async fn prepare_type_hierarchy(
@@ -1110,7 +1171,7 @@ impl McplsServer {
 
     /// Get the supertypes (bases) of a type hierarchy item.
     #[tool(
-        description = concat!("Supertypes (base classes, implemented interfaces) of a type hierarchy item. Takes an item exactly as returned by prepare_type_hierarchy, get_supertypes or get_subtypes; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", positions_note_request!(), " ", out_of_workspace_note!()),
+        description = concat!("Supertypes (base classes, implemented interfaces) of a type hierarchy item. Takes an item exactly as returned by {{?prepare_type_hierarchy}}{{?get_subtypes}}{{prepare_type_hierarchy}}, {{get_supertypes}} or {{get_subtypes}}{{:}}{{prepare_type_hierarchy}} or {{get_supertypes}}{{/}}{{:}}{{?get_subtypes}}{{get_supertypes}} or {{get_subtypes}}{{:}}{{get_supertypes}}{{/}}{{/}}; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", positions_note_request!(), " ", out_of_workspace_note!()),
         title = "Supertypes"
     )]
     async fn get_supertypes(
@@ -1127,7 +1188,7 @@ impl McplsServer {
 
     /// Get the subtypes (derived types) of a type hierarchy item.
     #[tool(
-        description = concat!("Subtypes (derived classes, implementors) of a type hierarchy item. Takes an item exactly as returned by prepare_type_hierarchy, get_supertypes or get_subtypes; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", positions_note_request!(), " ", out_of_workspace_note!()),
+        description = concat!("Subtypes (derived classes, implementors) of a type hierarchy item. Takes an item exactly as returned by {{?prepare_type_hierarchy}}{{?get_supertypes}}{{prepare_type_hierarchy}}, {{get_supertypes}} or {{get_subtypes}}{{:}}{{prepare_type_hierarchy}} or {{get_subtypes}}{{/}}{{:}}{{?get_supertypes}}{{get_supertypes}} or {{get_subtypes}}{{:}}{{get_subtypes}}{{/}}{{/}}; returns one level, capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", positions_note_request!(), " ", out_of_workspace_note!()),
         title = "Subtypes"
     )]
     async fn get_subtypes(
@@ -1166,7 +1227,7 @@ impl McplsServer {
 
     /// Get all occurrences of the symbol at a position within one file.
     #[tool(
-        description = concat!("Occurrences of the symbol at position within the same file, each marked `read`, `write` or `text`. A file-local subset of get_references. Capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", positions_note_request!()),
+        description = concat!("Occurrences of the symbol at position within the same file, each marked `read`, `write` or `text`.{{?get_references}} A file-local subset of {{get_references}}.{{/}} Capped at a fixed maximum; `truncated: true` on the result means more exist than are returned. ", positions_note_request!()),
         title = "Document Highlights"
     )]
     async fn get_document_highlights(
@@ -1188,7 +1249,7 @@ impl McplsServer {
 
     /// Get the chain of ranges enclosing a position.
     #[tool(
-        description = "Ranges enclosing a position, innermost first, as the server reports them; their values can be passed to get_code_actions or format_range. Capped at a fixed maximum; `truncated: true` means the outermost were dropped. `positions_degraded: \"request\"` (non-UTF-16 servers only) means the queried position was inexact: do not trust the result.",
+        description = "Ranges enclosing a position, innermost first, as the server reports them{{?get_code_actions}}{{?format_range}}; their values can be passed to {{get_code_actions}} or {{format_range}}{{:}}; their values can be passed to {{get_code_actions}}{{/}}{{:}}{{?format_range}}; their values can be passed to {{format_range}}{{/}}{{/}}. Capped at a fixed maximum; `truncated: true` means the outermost were dropped. `positions_degraded: \"request\"` (non-UTF-16 servers only) means the queried position was inexact: do not trust the result.",
         title = "Selection Ranges"
     )]
     async fn get_selection_ranges(
@@ -1464,7 +1525,7 @@ impl McplsServer {
 
     /// Report which tools are usable for which languages.
     #[tool(
-        description = "Which tools are usable for which languages in this session, without making a failing call. Call it before using a tool on a new language. Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still initializing or starts on demand) or `always` (needs no language server); `routes` groups the languages (`languages`) sharing a `status`: `supported`, `push_only` (`get_diagnostics` answers from the push cache), `capability_not_advertised`, `initializing`, `unavailable` (failed to start or died), `not_started` (reason `on_demand`: starts on the first call) or `no_server`; a multi-server `workspace_symbol_search` lists one route per server, without `languages`. `file_path` restricts the report to that file's language. `supported` means the call will be dispatched to a capable server, not that it will succeed: indexing, push-only diagnostics and respawn backoff can still fail it.",
+        description = "Which tools are usable for which languages in this session, without making a failing call. Call it before using a tool on a new language. Per tool, `coverage` is `all`, `some`, `none`, `unknown` (a server is still initializing or starts on demand) or `always` (needs no language server); `routes` groups the languages (`languages`) sharing a `status`: `supported`, `push_only`{{?get_diagnostics}} (`{{get_diagnostics}}` answers from the push cache){{/}}, `capability_not_advertised`, `initializing`, `unavailable` (failed to start or died), `not_started` (reason `on_demand`: starts on the first call) or `no_server`{{?workspace_symbol_search}}; a multi-server `{{workspace_symbol_search}}` lists one route per server, without `languages`{{/}}. `file_path` restricts the report to that file's language. `supported` means the call will be dispatched to a capable server, not that it will succeed: indexing, push-only diagnostics and respawn backoff can still fail it.",
         title = "Tool Support"
     )]
     async fn get_tool_support(
@@ -1549,7 +1610,11 @@ impl McplsServer {
 
     /// [`render_error`] with the secrets of every live server.
     fn render_error(&self, error: crate::error::Error) -> McpError {
-        render_error(error, &self.context.translator.server_text_redactions())
+        render_error(
+            error,
+            &self.context.translator.server_text_redactions(),
+            ToolNames::of(&self.context.mcp),
+        )
     }
 
     /// Runs a name-addressable tool: parses the target, resolves a name to a
@@ -1599,7 +1664,11 @@ impl McplsServer {
         &self,
         result: crate::error::Result<T>,
     ) -> Result<Json<T>, McpError> {
-        to_structured_tool_result(result, &self.context.translator.server_text_redactions())
+        to_structured_tool_result(
+            result,
+            &self.context.translator.server_text_redactions(),
+            ToolNames::of(&self.context.mcp),
+        )
     }
 
     /// Builds the diagnostics resource payload for `path`; split out of
@@ -2278,18 +2347,7 @@ impl ServerHandler for McplsServer {
         let mut server_info = RmcpServerConfig::new(capabilities);
         server_info.server_info = implementation;
         let mut instructions = self.context.mcp.instructions.as_ref().map_or_else(
-            || {
-                if !self.context.mcp.exposes(McpTool::GetToolSupport) {
-                    return DEFAULT_INSTRUCTIONS.to_string();
-                }
-                format!(
-                    "{DEFAULT_INSTRUCTIONS} Call {} to see which tools work for which languages.",
-                    prefixed_tool_name(
-                        self.context.mcp.tool_prefix.as_ref(),
-                        McpTool::GetToolSupport.name()
-                    )
-                )
-            },
+            || default_instructions(ToolNames::of(&self.context.mcp)),
             ToString::to_string,
         );
 
@@ -2586,7 +2644,7 @@ mod tests {
         .await;
 
         let error = request.await.unwrap().unwrap_err();
-        let rendered = render_error(error, &union);
+        let rendered = render_error(error, &union, ToolNames::default());
 
         let data = rendered.data.as_ref().map_or_default(ToString::to_string);
         for text in [rendered.message.to_string(), data] {
@@ -2639,7 +2697,7 @@ mod tests {
             path: PathBuf::from("a.rs"),
             source: std::io::Error::other("denied for bravo-secret-222"),
         };
-        let rendered = render_error(file_io, &redactions);
+        let rendered = render_error(file_io, &redactions, ToolNames::default());
         assert!(
             !rendered.message.contains("bravo-secret-222"),
             "{}",
@@ -2660,6 +2718,7 @@ mod tests {
                 data: None,
             }),
             &redactions,
+            ToolNames::default(),
         );
         let data = rendered.data.as_ref().map(ToString::to_string).unwrap();
         assert!(
@@ -2673,6 +2732,7 @@ mod tests {
         let plain = render_error(
             crate::error::Error::NotFileUri(crate::error::EchoedUri::new("nothing secret")),
             &redactions,
+            ToolNames::default(),
         );
         assert!(
             plain.message.contains("nothing secret"),
@@ -3371,8 +3431,40 @@ mod tests {
             Some(DEFAULT_SERVER_DESCRIPTION)
         );
         let instructions = info.instructions.unwrap();
-        assert!(instructions.starts_with(DEFAULT_INSTRUCTIONS));
-        assert!(instructions.contains("get_tool_support"));
+        assert_eq!(
+            instructions,
+            "Universal MCP to LSP bridge. Exposes Language Server Protocol capabilities as MCP \
+             tools for semantic code intelligence. Supports hover, definition, references, \
+             diagnostics, rename, completions, symbols, and formatting. Call get_tool_support \
+             to see which tools work for which languages."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_default_instructions_list_only_exposed_capabilities() {
+        let mcp: McpConfig = toml::from_str(
+            "tools = { disabled = [\"rename_symbol\", \"format_document\", \"format_range\", \"get_tool_support\"] }",
+        )
+        .unwrap();
+        let info =
+            create_test_server_with_mcp_config(ProjectConfigStatus::NotIgnored, mcp).get_info();
+
+        let instructions = info.instructions.unwrap();
+        assert!(!instructions.contains("rename"), "{instructions}");
+        assert!(!instructions.contains("formatting"), "{instructions}");
+        assert!(
+            instructions.contains("completions, and symbols."),
+            "{instructions}"
+        );
+    }
+
+    #[test]
+    fn test_default_instructions_without_any_capability_tool() {
+        let mcp: McpConfig = toml::from_str("tools = { enabled = [\"restart_server\"] }").unwrap();
+
+        let text = default_instructions(ToolNames::of(&mcp));
+
+        assert_eq!(text, INSTRUCTIONS_LEAD);
     }
 
     /// #990: the registry manifest and `serverInfo` describe the same server.
@@ -3392,7 +3484,7 @@ mod tests {
         let info =
             create_test_server_with_mcp_config(ProjectConfigStatus::NotIgnored, mcp).get_info();
 
-        assert_eq!(info.instructions.as_deref(), Some(DEFAULT_INSTRUCTIONS));
+        assert!(!info.instructions.unwrap().contains("get_tool_support"));
     }
 
     #[tokio::test]
@@ -8074,6 +8166,97 @@ sleep 0.3
         }
     }
 
+    /// `text` with every whole-word tool name spelled under `prefix`.
+    fn prefix_tool_names(text: &str, prefix: &str) -> String {
+        let mut out = String::new();
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| {
+            if McpTool::from_name(word).is_some() {
+                out.push_str(prefix);
+                out.push('_');
+            }
+            out.push_str(word);
+            word.clear();
+        };
+        for ch in text.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                word.push(ch);
+            } else {
+                flush(&mut word, &mut out);
+                out.push(ch);
+            }
+        }
+        flush(&mut word, &mut out);
+        out
+    }
+
+    /// Whether `name` occurs in `text` as a whole word.
+    fn names_tool(text: &str, name: &str) -> bool {
+        text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .any(|word| word == name)
+    }
+
+    /// #1036: whatever a client can read in `tools/list` points only at tools
+    /// it can call, under the names it sees.
+    #[test]
+    fn test_tools_list_names_no_tool_the_selection_hides() {
+        let mut leaks = Vec::new();
+        for only in McpTool::ALL {
+            let mcp = McpConfig {
+                tools: Some(toml::from_str(&format!("enabled = [\"{}\"]", only.name())).unwrap()),
+                ..McpConfig::default()
+            };
+            let list =
+                serde_json::to_string(&McplsServer::build_tool_router(&mcp).list_all()).unwrap();
+
+            assert!(!list.contains("{{"), "{list}");
+            leaks.extend(
+                McpTool::ALL
+                    .into_iter()
+                    .filter(|other| *other != only && names_tool(&list, other.name()))
+                    .map(|other| format!("`{}` beside only `{}`", other.name(), only.name())),
+            );
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
+    fn test_tools_list_under_a_prefix_never_names_a_bare_tool() {
+        let prefix: ToolPrefix = "p".parse().unwrap();
+        let tools = McplsServer::build_tool_router(&prefixed_config(&prefix)).list_all();
+        let list = serde_json::to_string(&tools).unwrap();
+
+        for tool in McpTool::ALL {
+            assert!(
+                !names_tool(&list, tool.name()),
+                "`{}` is spelled bare",
+                tool.name()
+            );
+            assert!(tools.iter().any(|t| t.name == format!("p_{}", tool.name())));
+        }
+    }
+
+    #[test]
+    fn test_tool_error_text_follows_the_prefix_and_the_selection() {
+        let error = || {
+            crate::error::Error::SymbolResolution(Box::new(
+                crate::error::SymbolResolutionData::NotFound {
+                    name: "x".to_string(),
+                    excluded_by_filters: 0,
+                },
+            ))
+        };
+        let prefix: ToolPrefix = "p".parse().unwrap();
+
+        let prefixed = map_bridge_error_for(error(), ToolNames::of(&prefixed_config(&prefix)));
+        let hidden: McpConfig =
+            toml::from_str("tools = { disabled = [\"workspace_symbol_search\"] }").unwrap();
+        let disabled = map_bridge_error_for(error(), ToolNames::of(&hidden));
+
+        assert!(prefixed.message.contains("`p_workspace_symbol_search`"));
+        assert!(!disabled.message.contains("workspace_symbol_search"));
+    }
+
     /// A configured prefix rewrites only `name` -- every other field
     /// (description, title, annotations, input schema, output schema) stays
     /// identical to the unprefixed golden snapshot, and no route is gained
@@ -8087,7 +8270,15 @@ sleep 0.3
         assert_eq!(unprefixed.len(), prefixed.len());
         for (before, after) in unprefixed.iter().zip(prefixed.iter()) {
             assert_eq!(after.name, format!("optics_{}", before.name));
-            assert_eq!(after.description, before.description);
+            assert_eq!(
+                after.description.as_deref().map(str::to_owned),
+                before
+                    .description
+                    .as_deref()
+                    .map(|text| prefix_tool_names(text, "optics")),
+                "{}",
+                before.name
+            );
             assert_eq!(after.title, before.title);
             assert_eq!(after.annotations, before.annotations);
             assert_eq!(after.input_schema, before.input_schema);

@@ -492,7 +492,10 @@ pub struct WorkspaceConfig {
 
     /// File extension to language ID mappings.
     /// Allows users to customize which file extensions map to which language servers.
-    #[serde(default)]
+    ///
+    /// Omitting the key keeps the built-in mappings; an explicit empty list
+    /// removes them.
+    #[serde(default = "default_language_extensions")]
     pub language_extensions: Vec<LanguageExtensionMapping>,
 
     /// Maximum depth for recursive project marker search.
@@ -2473,6 +2476,22 @@ mod tests {
 
         let config = ServerConfig::load_from(&config_path).unwrap();
         assert!(config.lsp_servers[0].initialization_options.is_some());
+    }
+
+    #[test]
+    fn partial_workspace_table_keeps_builtin_language_extensions() {
+        let config: ServerConfig = toml::from_str("[workspace]\nroots = [\"/ws\"]\n").unwrap();
+        assert_eq!(
+            config.workspace.language_extensions.len(),
+            default_language_extensions().len()
+        );
+    }
+
+    #[test]
+    fn explicit_empty_language_extensions_stays_empty() {
+        let config: ServerConfig =
+            toml::from_str("[workspace]\nlanguage_extensions = []\n").unwrap();
+        assert!(config.workspace.language_extensions.is_empty());
     }
 
     #[test]

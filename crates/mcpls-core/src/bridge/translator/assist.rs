@@ -1,6 +1,12 @@
 //! Completions, signature help, and inlay hints handlers.
 
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
 use lsp_types::CompletionTriggerKind;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use super::Translator;
 use super::dto::{
@@ -12,7 +18,9 @@ use super::positioned::Positioned;
 use super::routing::{Capability, IndexingGate};
 use crate::bridge::encoding::{LabelOffsets, PositionEncoding, ServerColumn, Utf16Column};
 use crate::bridge::{ClientPath, Indexed};
-use crate::error::Result;
+use crate::config::ServerId;
+use crate::error::{ErrorChain, Result};
+use crate::lsp::LspClient;
 use crate::redaction::Redactions;
 use crate::util::truncate_string;
 
@@ -31,8 +39,8 @@ const MAX_DOC_ITEM_BYTES: usize = 512;
 /// not counting the truncation markers.
 const MAX_DOC_BYTES_PER_CALL: usize = 16 * 1024;
 
-/// Bounds the documentation of one result, spending the per-call budget in
-/// the order the texts appear.
+/// Bounds the free text of one result (detail, documentation, insert text),
+/// spending the per-call budget in the order the texts appear.
 struct DocBudget<'a> {
     remaining: usize,
     truncated: bool,
@@ -51,7 +59,11 @@ impl<'a> DocBudget<'a> {
     /// The text of `doc` cut to [`MAX_DOC_ITEM_BYTES`], or `None` once the
     /// budget is spent.
     fn admit(&mut self, doc: Option<lsp_types::Documentation>) -> Option<String> {
-        let mut text = extract_documentation(doc?);
+        self.admit_text(extract_documentation(doc?))
+    }
+
+    /// As [`Self::admit`], for plain text.
+    fn admit_text(&mut self, mut text: String) -> Option<String> {
         // Before the cut: a secret split by it would escape the redaction of the response.
         self.redactions.redact_in_place(&mut text);
         let cut = (text.len() > MAX_DOC_ITEM_BYTES).then(|| cut_point(&text));
@@ -64,6 +76,24 @@ impl<'a> DocBudget<'a> {
         self.remaining = remaining;
         self.truncated |= cut.is_some();
         Some(truncate_string(text, kept))
+    }
+
+    /// `text` whole, or `None` when it holds a secret, exceeds
+    /// [`MAX_DOC_ITEM_BYTES`] or the budget is spent: text to insert is never
+    /// cut or masked, because either would make it wrong.
+    fn admit_whole(&mut self, text: String) -> Option<String> {
+        if matches!(self.redactions.apply(&text), Cow::Owned(_)) {
+            return None;
+        }
+        let remaining = (text.len() <= MAX_DOC_ITEM_BYTES)
+            .then(|| self.remaining.checked_sub(text.len()))
+            .flatten();
+        let Some(remaining) = remaining else {
+            self.truncated = true;
+            return None;
+        };
+        self.remaining = remaining;
+        Some(text)
     }
 }
 
@@ -165,6 +195,124 @@ fn cap_completions(
     });
     items.truncate(MAX_COMPLETION_ITEMS);
     (items, true)
+}
+
+/// Most top-ranked completion items resolved per call.
+const MAX_COMPLETION_RESOLVES: usize = 5;
+
+/// Time all of a call's `completionItem/resolve` requests share.
+const COMPLETION_RESOLVE_BUDGET: Duration = Duration::from_secs(2);
+
+fn has_additional_edits(item: &lsp_types::CompletionItem) -> bool {
+    item.additional_text_edits
+        .as_ref()
+        .is_some_and(|edits| !edits.is_empty())
+}
+
+/// Takes what a resolved item adds; edits the item already carried win.
+fn merge_resolved(item: &mut lsp_types::CompletionItem, resolved: lsp_types::CompletionItem) {
+    item.detail = resolved.detail.or_else(|| item.detail.take());
+    item.documentation = resolved.documentation.or_else(|| item.documentation.take());
+    if !has_additional_edits(item) {
+        item.additional_text_edits = resolved.additional_text_edits;
+    }
+}
+
+/// Resolves the first [`MAX_COMPLETION_RESOLVES`] items without documentation
+/// concurrently, within [`COMPLETION_RESOLVE_BUDGET`] in total, and merges
+/// what the server returns.
+///
+/// Returns the indices of the items that could have been resolved but were
+/// not: beyond the cap, failed or out of time.
+async fn resolve_completions(
+    items: &mut [lsp_types::CompletionItem],
+    client: &LspClient,
+    server_id: &ServerId,
+) -> Vec<u32> {
+    let mut candidates = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.documentation.is_none())
+        .map(|(index, _)| index);
+    let selected: Vec<usize> = candidates.by_ref().take(MAX_COMPLETION_RESOLVES).collect();
+    let mut unresolved: BTreeSet<usize> = candidates.collect();
+
+    let mut tasks = JoinSet::new();
+    for &index in &selected {
+        let Some(item) = items.get(index).cloned() else {
+            continue;
+        };
+        let client = client.clone();
+        tasks.spawn(async move {
+            let outcome = client
+                .request_typed::<lsp_types::CompletionResolveRequest>(
+                    item,
+                    COMPLETION_RESOLVE_BUDGET,
+                )
+                .await;
+            (index, outcome)
+        });
+    }
+    let mut finished = Vec::new();
+    let in_time = timeout(COMPLETION_RESOLVE_BUDGET, async {
+        while let Some(joined) = tasks.join_next().await {
+            finished.push(joined);
+        }
+    })
+    .await;
+    if in_time.is_err() {
+        tracing::debug!(%server_id, "completionItem/resolve budget spent, returning the rest unresolved");
+    }
+
+    let mut resolved = BTreeSet::new();
+    for joined in finished {
+        match joined {
+            Ok((index, Ok(item))) => {
+                if let Some(slot) = items.get_mut(index) {
+                    merge_resolved(slot, item);
+                    resolved.insert(index);
+                }
+            }
+            Ok((index, Err(err))) => {
+                tracing::warn!(
+                    %server_id,
+                    index,
+                    error = %ErrorChain(&err),
+                    "completionItem/resolve failed, returning the item unresolved"
+                );
+            }
+            Err(join_err) => {
+                tracing::warn!(
+                    %server_id,
+                    error = %join_err,
+                    "completionItem/resolve task failed, returning the item unresolved"
+                );
+            }
+        }
+    }
+    unresolved.extend(
+        selected
+            .into_iter()
+            .filter(|index| !resolved.contains(index)),
+    );
+    unresolved
+        .into_iter()
+        .filter_map(|index| u32::try_from(index).ok())
+        .collect()
+}
+
+/// Takes the text the server would insert for `item`: `textEdit.newText`,
+/// else `insertText`; `None` for a snippet or when it only repeats the label.
+fn insert_text_of(item: &mut lsp_types::CompletionItem) -> Option<String> {
+    if item.insert_text_format == Some(lsp_types::InsertTextFormat::Snippet) {
+        return None;
+    }
+    let text = match item.text_edit.take() {
+        Some(lsp_types::CompletionItemTextEdit::TextEdit(edit)) => edit.new_text,
+        Some(lsp_types::CompletionItemTextEdit::InsertReplaceEdit(edit)) => edit.new_text,
+        None => item.insert_text.take()?,
+    };
+    (text != item.label).then_some(text)
 }
 
 /// Most parameters kept per signature; the rest are dropped (logged).
@@ -299,23 +447,35 @@ impl Translator {
             .document_tracker
             .line_text(doc.path(), position.lsp_line())
             .map_or_default(|line| typed_prefix(&line, position.lsp_character()).to_owned());
-        let (items, capped) = cap_completions(items, &prefix);
+        let (mut items, capped) = cap_completions(items, &prefix);
+
+        let unresolved_items = if self.completion_resolve_supported(doc.server_id()) {
+            resolve_completions(&mut items, doc.client(), doc.server_id()).await
+        } else {
+            Vec::new()
+        };
 
         let redactions = self.server_text_redactions();
         let mut docs = DocBudget::new(&redactions);
         let items = items
             .into_iter()
-            .map(|item| Completion {
-                label: item.label,
-                kind: item.kind.map(lsp_kind_to_u32),
-                detail: item.detail,
-                documentation: docs.admit(item.documentation),
+            .map(|mut item| {
+                let insert_text = insert_text_of(&mut item);
+                Completion {
+                    additional_edits: has_additional_edits(&item),
+                    label: item.label,
+                    kind: item.kind.map(lsp_kind_to_u32),
+                    detail: item.detail.and_then(|detail| docs.admit_text(detail)),
+                    insert_text: insert_text.and_then(|text| docs.admit_whole(text)),
+                    documentation: docs.admit(item.documentation),
+                }
             })
             .collect();
 
         Ok(CompletionsResult {
             items,
             truncated: capped || docs.truncated,
+            unresolved_items,
             positions_degraded: ctx.positions_degraded(),
         })
     }
@@ -1312,5 +1472,252 @@ mod tests {
                 "get_inlay_hints {quiescent:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod completion_detail_tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+    use tokio::io::BufReader;
+
+    use super::*;
+    use crate::bridge::translator::testing::*;
+    use crate::config::ServerId;
+    use crate::test_lsp::{client_path, read_framed_message, write_error_response, write_response};
+
+    fn edit(text: &str) -> lsp_types::TextEdit {
+        serde_json::from_value(serde_json::json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "newText": text,
+        }))
+        .unwrap()
+    }
+
+    fn item(label: &str) -> lsp_types::CompletionItem {
+        lsp_types::CompletionItem {
+            label: label.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_detail_is_redacted_then_cut_within_the_shared_budget() {
+        let secret = "s3cr3t-value-0123456789";
+        let redactions = Redactions::new([("API_TOKEN".to_owned(), secret.to_owned())]);
+        let mut docs = DocBudget::new(&redactions);
+        let lead = "a".repeat(MAX_DOC_ITEM_BYTES - 8);
+
+        let kept = docs.admit_text(format!("{lead}{secret}{lead}")).unwrap();
+
+        assert!(!kept.contains("s3cr"), "{kept}");
+        assert!(docs.truncated);
+        assert!(MAX_DOC_BYTES_PER_CALL - docs.remaining <= MAX_DOC_ITEM_BYTES);
+    }
+
+    #[test]
+    fn test_detail_is_omitted_once_the_call_budget_is_spent() {
+        let redactions = Redactions::default();
+        let mut docs = DocBudget::new(&redactions);
+        let kept: Vec<_> = (0..100)
+            .map(|_| docs.admit_text("d".repeat(MAX_DOC_ITEM_BYTES)))
+            .collect();
+        assert!(kept.iter().any(Option::is_none));
+        assert!(docs.truncated);
+    }
+
+    #[test]
+    fn test_insert_text_is_never_cut_or_masked() {
+        let secret = "s3cr3t-value-0123456789";
+        let redactions = Redactions::new([("API_TOKEN".to_owned(), secret.to_owned())]);
+        let mut docs = DocBudget::new(&redactions);
+
+        assert_eq!(
+            docs.admit_whole("print()".to_owned()).as_deref(),
+            Some("print()")
+        );
+        assert_eq!(docs.admit_whole(format!("f({secret})")), None);
+        assert!(!docs.truncated);
+        assert_eq!(docs.admit_whole("a".repeat(MAX_DOC_ITEM_BYTES + 1)), None);
+        assert!(docs.truncated);
+    }
+
+    #[test]
+    #[expect(
+        clippy::literal_string_with_formatting_args,
+        reason = "LSP snippet placeholder, not a format argument"
+    )]
+    fn test_insert_text_prefers_the_text_edit_and_omits_label_copies_and_snippets() {
+        let mut with_edit = item("f");
+        with_edit.text_edit = Some(lsp_types::CompletionItemTextEdit::TextEdit(edit("foo(x)")));
+        with_edit.insert_text = Some("ignored".to_owned());
+        assert_eq!(insert_text_of(&mut with_edit).as_deref(), Some("foo(x)"));
+
+        let mut plain = item("foo");
+        plain.insert_text = Some("foo".to_owned());
+        assert_eq!(insert_text_of(&mut plain), None);
+
+        let mut bare = item("foo");
+        assert_eq!(insert_text_of(&mut bare), None);
+
+        let mut snippet = item("foo");
+        snippet.insert_text = Some("foo(${1:x})".to_owned());
+        snippet.insert_text_format = Some(lsp_types::InsertTextFormat::Snippet);
+        assert_eq!(insert_text_of(&mut snippet), None);
+    }
+
+    #[test]
+    fn test_merge_resolved_keeps_eager_edits_and_takes_the_rest() {
+        let mut eager = item("a");
+        eager.additional_text_edits = Some(vec![edit("use a;")]);
+        let mut resolved = item("a");
+        resolved.additional_text_edits = Some(vec![edit("use b;")]);
+        resolved.detail = Some("fn a()".to_owned());
+        merge_resolved(&mut eager, resolved);
+        assert_eq!(eager.additional_text_edits.unwrap()[0].new_text, "use a;");
+        assert_eq!(eager.detail.as_deref(), Some("fn a()"));
+
+        let mut bare = item("b");
+        let mut resolved = item("b");
+        resolved.additional_text_edits = Some(vec![edit("use b;")]);
+        merge_resolved(&mut bare, resolved);
+        assert!(has_additional_edits(&bare));
+    }
+
+    fn edit_json(text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+            "newText": text,
+        })
+    }
+
+    /// Serves one completion answer and then `resolves` resolve requests,
+    /// each answered by `answer` (`None` is an error response).
+    async fn complete(
+        resolve_provider: bool,
+        items: serde_json::Value,
+        resolves: usize,
+        answer: impl Fn(&serde_json::Value) -> Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let dir = TempDir::new().unwrap();
+        let server_id = ServerId::from_static("rust");
+        let caps = lsp_types::ServerCapabilities {
+            completion_provider: Some(lsp_types::CompletionOptions {
+                resolve_provider: Some(resolve_provider),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (translator, mut server) = translator_with_capabilities_and_encoding(
+            &dir,
+            &server_id,
+            caps,
+            lsp_types::PositionEncodingKind::UTF8,
+        );
+        let path = dir.path().join("main.rs");
+        fs::write(&path, "doc.getEl").unwrap();
+        let translator = Arc::new(translator);
+        let handle = {
+            let translator = Arc::clone(&translator);
+            let path = path.to_string_lossy().to_string();
+            tokio::spawn(async move {
+                translator
+                    .handle_completions(client_path(path), pos(1, 10), None)
+                    .await
+                    .map(|result| serde_json::to_value(result).unwrap())
+            })
+        };
+
+        let mut wire = BufReader::new(&mut server.write_stdout);
+        let opened = read_framed_message(&mut wire).await;
+        assert_eq!(opened["method"], "textDocument/didOpen");
+        let request = read_framed_message(&mut wire).await;
+        assert_eq!(request["method"], "textDocument/completion");
+        write_response(&mut server.read_half_stdin, &request["id"], items).await;
+        let mut requests = Vec::new();
+        for _ in 0..resolves {
+            let request = read_framed_message(&mut wire).await;
+            assert_eq!(request["method"], "completionItem/resolve");
+            requests.push(request);
+        }
+        for request in &requests {
+            let id = &request["id"];
+            match answer(&request["params"]) {
+                Some(result) => write_response(&mut server.read_half_stdin, id, result).await,
+                None => write_error_response(&mut server.read_half_stdin, id, -32603, "no").await,
+            }
+        }
+        handle.await.unwrap().unwrap()
+    }
+
+    fn undocumented(count: usize) -> serde_json::Value {
+        (0..count)
+            .map(|index| serde_json::json!({"label": format!("f{index}"), "data": index}))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_completions_resolve_the_top_five_and_report_the_rest_unresolved() {
+        let wire = complete(true, undocumented(7), MAX_COMPLETION_RESOLVES, |item| {
+            let label = item["label"].as_str().unwrap();
+            Some(serde_json::json!({
+                "label": label,
+                "detail": format!("detail {label}"),
+                "documentation": format!("doc {label}"),
+                "additionalTextEdits": [edit_json("use x;")],
+            }))
+        })
+        .await;
+
+        let items = wire["items"].as_array().unwrap();
+        assert_eq!(items[0]["detail"], "detail f0");
+        assert_eq!(items[4]["documentation"], "doc f4");
+        assert_eq!(items[0]["additional_edits"], true);
+        assert!(items[5].get("additional_edits").is_none());
+        assert_eq!(wire["unresolved_items"], serde_json::json!([5, 6]));
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_resolve_leaves_the_item_unresolved() {
+        let wire = complete(true, undocumented(2), 2, |item| {
+            (item["label"] == "f1").then(|| serde_json::json!({"label": "f1", "detail": "ok"}))
+        })
+        .await;
+
+        assert_eq!(wire["items"][1]["detail"], "ok");
+        assert_eq!(wire["unresolved_items"], serde_json::json!([0]));
+    }
+
+    #[tokio::test]
+    async fn test_documented_items_are_not_resolved_and_not_reported() {
+        let items = serde_json::json!([{"label": "f", "documentation": "d"}]);
+        let wire = complete(true, items, 0, |_| None).await;
+
+        assert!(wire.get("unresolved_items").is_none());
+        assert_eq!(wire["items"][0]["documentation"], "d");
+    }
+
+    #[tokio::test]
+    async fn test_without_resolve_provider_nothing_is_resolved_or_reported() {
+        let wire = complete(false, undocumented(3), 0, |_| None).await;
+
+        assert!(wire.get("unresolved_items").is_none());
+        assert!(wire["items"][0]["detail"].is_null());
+    }
+
+    #[tokio::test]
+    async fn test_eager_text_edits_and_insert_text_are_reported() {
+        let items = serde_json::json!([{
+            "label": " f(int x)",
+            "insertText": "f",
+            "additionalTextEdits": [edit_json("#include <x>\n")],
+            "documentation": "d",
+        }]);
+        let wire = complete(true, items, 0, |_| None).await;
+
+        assert_eq!(wire["items"][0]["insert_text"], "f");
+        assert_eq!(wire["items"][0]["additional_edits"], true);
     }
 }

@@ -256,7 +256,7 @@ pub(crate) struct ShareFile {
 impl ShareFile {
     /// The share file `file` names; `None` for a URI without a host.
     pub(crate) fn of_uri(file: &lsp_types::Uri) -> Option<Self> {
-        let (host, components) = share_components(&Url::parse(file.as_ref()).ok()?)?;
+        let (host, components) = share_components(file.as_ref())?;
         let mut path = components.join("/");
         if cfg!(windows) {
             path.make_ascii_lowercase();
@@ -327,10 +327,6 @@ impl Hash for DiagnosticsResourceUri {
 pub(crate) struct PublishedDiagnosticsUri {
     source: BoundedUri,
     canonical: BoundedUri,
-    /// Whether the server spelled the path canonically, decided on the paths
-    /// rather than the URI text so percent-encoding and drive-letter case
-    /// cannot make a canonical spelling look like an alias.
-    is_canonical: bool,
     /// How the canonical path was obtained.
     form: CanonicalForm,
 }
@@ -342,8 +338,9 @@ pub(crate) enum CanonicalForm {
     /// Produced by canonicalizing the filesystem (now or earlier).
     Resolved,
     /// The filesystem could not be asked; the published spelling stood in.
-    /// Never reported as canonical, so a stand-in cannot pass for the real
-    /// key in the alias index.
+    /// The cache records the push under the stand-in key as
+    /// `Spelling::Canonical` (its source and canonical keys are equal) and
+    /// looks a lost publication up by its source key.
     Fallback,
 }
 
@@ -357,19 +354,14 @@ impl PublishedDiagnosticsUri {
     /// [`PublishedPathResolver`](super::PublishedPathResolver)'s job.
     pub(super) fn from_canonical_path(
         published: &BoundedUri,
-        published_path: &Path,
         canonical_path: &Path,
         form: CanonicalForm,
         roots: &WorkspaceRoots,
     ) -> Option<Self> {
         let canonical = BoundedUri::try_from(super::try_path_to_uri(canonical_path)?).ok()?;
-        // A share canonicalizes to a verbatim path, so equal URI text counts too.
-        let is_canonical = form == CanonicalForm::Resolved
-            && (same_path(published_path, canonical_path) || *published == canonical);
         roots.contains_canonical(canonical_path).then(|| Self {
             source: published.clone(),
             canonical,
-            is_canonical,
             form,
         })
     }
@@ -385,12 +377,10 @@ impl PublishedDiagnosticsUri {
         canonical: lsp_types::Uri,
         form: CanonicalForm,
     ) -> Self {
-        let is_canonical = source == canonical && form == CanonicalForm::Resolved;
         let bounded = |uri| BoundedUri::try_from(uri).expect("test URI is within the bound");
         Self {
             source: bounded(source),
             canonical: bounded(canonical),
-            is_canonical,
             form,
         }
     }
@@ -398,11 +388,6 @@ impl PublishedDiagnosticsUri {
     /// Whether the canonical path came from the filesystem or stood in for it.
     pub(crate) const fn form(&self) -> CanonicalForm {
         self.form
-    }
-
-    /// Whether the server published under the canonical spelling of the path.
-    pub(crate) const fn is_canonical(&self) -> bool {
-        self.is_canonical
     }
 
     /// The URI exactly as the server published it.
@@ -413,18 +398,6 @@ impl PublishedDiagnosticsUri {
     /// The canonical URI of the published file.
     pub(crate) const fn canonical(&self) -> &lsp_types::Uri {
         self.canonical.uri()
-    }
-}
-
-/// Path equality as the platform's filesystem sees the spelling: drive
-/// letters and names are case-insensitive on Windows only.
-fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        a.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-    } else {
-        a == b
     }
 }
 
@@ -1135,7 +1108,6 @@ mod tests {
 
         let result = PublishedDiagnosticsUri::from_canonical_path(
             &published,
-            &file,
             &long,
             CanonicalForm::Fallback,
             &roots,
@@ -1151,10 +1123,10 @@ mod tests {
         assert_eq!(resolve_one(&uri, &roots_of(&root)).await, None);
     }
 
-    /// Percent-encoding the path must not make a canonical spelling look like
-    /// an alias.
+    /// Percent-encoding the path resolves to the canonical URI but keys as an
+    /// alias (#1072).
     #[tokio::test]
-    async fn test_published_resolve_percent_encoded_spelling_is_canonical() {
+    async fn test_published_resolve_percent_encoded_spelling_keys_as_an_alias() {
         let (_dir, root, file) = workspace();
         let canonical = crate::bridge::path_to_uri(&file).unwrap();
         let encoded = lsp_types::Uri::from(canonical.as_ref().replace("main.rs", "main%2Ers"));
@@ -1162,7 +1134,10 @@ mod tests {
 
         let published = resolve_one(&encoded, &roots_of(&root)).await.unwrap();
 
-        assert!(published.is_canonical());
+        assert_ne!(
+            DiagnosticsKey::of(published.source()),
+            DiagnosticsKey::of(published.canonical())
+        );
         assert_eq!(published.canonical(), &canonical);
     }
 

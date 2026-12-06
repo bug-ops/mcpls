@@ -175,33 +175,67 @@ pub(super) fn truncate_message(
     }
 }
 
+/// Overhead assumed for each present `codeDescription`, `tags` array or
+/// `relatedInformation` entry, on top of its strings: key names, punctuation
+/// and, for a related entry, its fixed-size `range` (about 100 bytes).
+const NESTED_FIELD_ESTIMATE_OVERHEAD_BYTES: usize = 256;
+
+/// Serialized size bound of one `tags` element: a `u32` is at most 10 digits,
+/// plus the separating comma.
+const DIAGNOSTIC_TAG_ESTIMATE_BYTES: usize = 11;
+
+fn uri_len(uri: &Uri) -> usize {
+    let text: &str = uri.as_ref();
+    text.len()
+}
+
+/// The bytes of `d`'s string-valued fields that JSON escaping can expand,
+/// `data` excluded.
+fn raw_string_bytes(d: &LspDiagnostic) -> usize {
+    let related = d
+        .related_information
+        .iter()
+        .flatten()
+        .fold(0usize, |sum, r| {
+            sum.saturating_add(uri_len(&r.location.uri))
+                .saturating_add(r.message.len())
+        });
+    message_as_str(&d.message)
+        .len()
+        .saturating_add(d.source.as_deref().map_or_default(str::len))
+        .saturating_add(match &d.code {
+            Some(lsp_types::Code::String(s)) => s.len(),
+            _ => 0,
+        })
+        .saturating_add(d.code_description.as_ref().map_or(0, |c| uri_len(&c.href)))
+        .saturating_add(related)
+}
+
+/// An upper bound of one diagnostic's serialized size, valid when it has no
+/// `data`.
+fn diagnostic_size_estimate(d: &LspDiagnostic) -> usize {
+    let nested_fields = usize::from(d.code_description.is_some())
+        .saturating_add(usize::from(d.tags.is_some()))
+        .saturating_add(d.related_information.as_ref().map_or(0, Vec::len));
+    let tag_bytes = d
+        .tags
+        .as_ref()
+        .map_or(0, |t| t.len().saturating_mul(DIAGNOSTIC_TAG_ESTIMATE_BYTES));
+    raw_string_bytes(d)
+        .saturating_mul(JSON_ESCAPE_WORST_CASE_FACTOR)
+        .saturating_add(DIAGNOSTIC_ESTIMATE_OVERHEAD_BYTES)
+        .saturating_add(nested_fields.saturating_mul(NESTED_FIELD_ESTIMATE_OVERHEAD_BYTES))
+        .saturating_add(tag_bytes)
+}
+
 /// An upper bound of the serialized size of `diagnostics`, or `None` when a
-/// field that needs real serialization to size (`data`, `code_description`,
-/// `related_information`, `tags`) is present.
+/// diagnostic carries `data`, whose arbitrary JSON needs real serialization to
+/// size.
 fn cheap_size_estimate(diagnostics: &[LspDiagnostic]) -> Option<usize> {
-    let cheaply_estimable = diagnostics.iter().all(|d| {
-        d.data.is_none()
-            && d.code_description.is_none()
-            && d.related_information.is_none()
-            && d.tags.is_none()
-    });
-    cheaply_estimable.then(|| {
-        diagnostics
-            .iter()
-            .map(|d| {
-                let raw_string_bytes = message_as_str(&d.message)
-                    .len()
-                    .saturating_add(d.source.as_deref().map_or_default(str::len))
-                    .saturating_add(match &d.code {
-                        Some(lsp_types::Code::String(s)) => s.len(),
-                        _ => 0,
-                    });
-                raw_string_bytes
-                    .saturating_mul(JSON_ESCAPE_WORST_CASE_FACTOR)
-                    .saturating_add(DIAGNOSTIC_ESTIMATE_OVERHEAD_BYTES)
-            })
-            .sum()
-    })
+    diagnostics
+        .iter()
+        .all(|d| d.data.is_none())
+        .then(|| diagnostics.iter().map(diagnostic_size_estimate).sum())
 }
 
 /// The serialized length of `diagnostics`, or `None` if serialization fails.
@@ -365,4 +399,126 @@ pub(super) fn cap_diagnostics_entry_size(uri: &Uri, diagnostics: &mut Vec<LspDia
          truncated its message and cleared all other fields"
     );
     serialized_len(diagnostics).unwrap_or(MAX_DIAGNOSTICS_ENTRY_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use lsp_types::{
+        CodeDescription, DiagnosticRelatedInformation, DiagnosticTag, Location, Position, Range,
+    };
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn diagnostic(message: String) -> LspDiagnostic {
+        LspDiagnostic {
+            range: Range {
+                start: Position {
+                    line: u32::MAX,
+                    character: u32::MAX,
+                },
+                end: Position {
+                    line: u32::MAX,
+                    character: u32::MAX,
+                },
+            },
+            severity: Some(lsp_types::DiagnosticSeverity::Error),
+            message: message.into(),
+            code: None,
+            source: None,
+            code_description: None,
+            related_information: None,
+            tags: None,
+            data: None,
+        }
+    }
+
+    fn uri(text: String) -> Uri {
+        Uri::from(text)
+    }
+
+    fn rich_diagnostic(text: &str, tags: Vec<DiagnosticTag>, related: usize) -> LspDiagnostic {
+        let mut d = diagnostic(text.to_owned());
+        d.source = Some(text.to_owned());
+        d.code = Some(lsp_types::Code::String(text.to_owned()));
+        d.code_description = Some(CodeDescription::new(uri(format!("https://x/{text}"))));
+        d.tags = Some(tags);
+        d.related_information = Some(
+            (0..related)
+                .map(|_| {
+                    DiagnosticRelatedInformation::new(
+                        Location::new(uri(format!("file:///{text}")), d.range),
+                        text.to_owned(),
+                    )
+                })
+                .collect(),
+        );
+        d
+    }
+
+    #[test]
+    fn tags_code_description_and_related_information_keep_the_cheap_estimate() {
+        let list = vec![rich_diagnostic(
+            "boom",
+            vec![DiagnosticTag::Unnecessary, DiagnosticTag::Deprecated],
+            2,
+        )];
+        let estimate = cheap_size_estimate(&list).expect("no data, so estimable");
+        assert!(estimate >= serialized_len(&list).expect("serializes"));
+        assert!(estimate <= MAX_DIAGNOSTICS_ENTRY_BYTES);
+    }
+
+    #[test]
+    fn data_still_needs_a_measurement() {
+        let mut d = diagnostic("boom".to_owned());
+        d.data = Some(serde_json::json!({"k": 1}));
+        assert!(cheap_size_estimate(&[d]).is_none());
+    }
+
+    #[test]
+    fn a_publish_with_tags_is_sized_by_the_estimate() {
+        let mut list = vec![rich_diagnostic("x", vec![DiagnosticTag::Deprecated], 1)];
+        let expected = cheap_size_estimate(&list).expect("estimable");
+        let bytes = cap_diagnostics_entry_size(&uri("file:///a.rs".to_owned()), &mut list);
+        assert_eq!(bytes, expected);
+        assert_eq!(list.len(), 1);
+    }
+
+    fn escape_heavy() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop_oneof![
+                Just('\u{0}'),
+                Just('"'),
+                Just('\\'),
+                Just('\n'),
+                any::<char>()
+            ],
+            0..40,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    fn tag() -> impl Strategy<Value = DiagnosticTag> {
+        prop_oneof![
+            Just(DiagnosticTag::Unnecessary),
+            Just(DiagnosticTag::Deprecated),
+            any::<u32>().prop_map(DiagnosticTag::Custom),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn estimate_is_at_least_the_serialized_length(
+            text in escape_heavy(),
+            tags in proptest::collection::vec(tag(), 0..6),
+            related in 0usize..4,
+            count in 1usize..4,
+        ) {
+            let list: Vec<_> = (0..count)
+                .map(|_| rich_diagnostic(&text, tags.clone(), related))
+                .collect();
+            let estimate = cheap_size_estimate(&list).expect("no data, so estimable");
+            prop_assert!(estimate >= serialized_len(&list).expect("serializes"));
+        }
+    }
 }

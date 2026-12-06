@@ -27,6 +27,14 @@ fn spawns(workspace: &Workspace, id: &str) -> usize {
     workspace.received(id, "initialize").len()
 }
 
+/// Blocks until the server is reported dormant, i.e. startup has settled without spawning it.
+fn wait_dormant(mcp: &mut Mcp) {
+    eventually("the dormant server to be reported", || {
+        let result = mcp.ok("get_tool_support", &json!({}));
+        result.to_string().contains("\"on_demand\"").then_some(())
+    });
+}
+
 fn symbols(mcp: &mut Mcp, file: &Path) -> Value {
     mcp.call("get_document_symbols", &json!({"file_path": file}))
 }
@@ -38,6 +46,8 @@ fn test_on_demand_server_is_started_by_the_first_call_not_at_startup() {
     let mut mcp = workspace.start();
     // A round trip plus a grace period in which an eager server would spawn.
     mcp.request("tools/list", &json!({}));
+    wait_dormant(&mut mcp);
+    // Absence cannot be polled: a bounded wait in which an eager server would have spawned.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(spawns(&workspace, "fake"), 0);
 
@@ -52,7 +62,7 @@ fn test_on_demand_concurrent_first_calls_start_one_process() {
     let workspace = on_demand(json!({"initialize_delay_ms": 500}));
     let file = workspace.write("a.fk", "zeta\n");
     let mut mcp = workspace.start();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_dormant(&mut mcp);
     let params = json!({"name": "get_document_symbols", "arguments": {"file_path": file}});
 
     let ids = [(); 2].map(|()| mcp.post("tools/call", &params));
@@ -70,7 +80,7 @@ fn test_on_demand_start_slower_than_the_deadline_reports_initializing_then_serve
     short_indexing_wait(&workspace);
     let file = workspace.write("a.fk", "zeta\n");
     let mut mcp = workspace.start();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_dormant(&mut mcp);
 
     let first = symbols(&mut mcp, &file);
 
@@ -88,7 +98,7 @@ fn test_on_demand_failed_start_is_reported_and_retried_by_a_later_call() {
     let workspace = on_demand(json!({"fail_first_initialize": true}));
     let file = workspace.write("a.fk", "zeta\n");
     let mut mcp = workspace.start();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_dormant(&mut mcp);
 
     let first = symbols(&mut mcp, &file);
 
@@ -106,10 +116,7 @@ fn test_get_tool_support_reports_a_dormant_server_without_starting_it() {
     let workspace = on_demand(json!({}));
     let mut mcp = workspace.start();
 
-    eventually("the dormant server to be reported", || {
-        let result = mcp.ok("get_tool_support", &json!({}));
-        result.to_string().contains("\"on_demand\"").then_some(())
-    });
+    wait_dormant(&mut mcp);
 
     assert_eq!(spawns(&workspace, "fake"), 0);
 }
@@ -119,7 +126,7 @@ fn test_diagnostics_cache_reads_of_a_dormant_server_say_it_is_not_running() {
     let workspace = on_demand(json!({}));
     let file = workspace.write("a.fk", "zeta\n");
     let mut mcp = workspace.start();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_dormant(&mut mcp);
 
     let tool = mcp.call("get_cached_diagnostics", &json!({"file_path": file}));
     let uri = format!("lsp-diagnostics://{}", file.display());
@@ -160,7 +167,7 @@ fn test_workspace_symbol_search_reports_not_started_without_starting() {
 fn test_restart_server_all_skips_a_dormant_server() {
     let workspace = on_demand(json!({}));
     let mut mcp = workspace.start();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_dormant(&mut mcp);
 
     let response = mcp.call("restart_server", &json!({"all": true}));
 
@@ -175,7 +182,7 @@ fn test_restart_server_all_skips_a_dormant_server() {
 fn test_restart_server_naming_a_dormant_server_starts_it() {
     let workspace = on_demand(json!({}));
     let mut mcp = workspace.start();
-    std::thread::sleep(Duration::from_millis(500));
+    wait_dormant(&mut mcp);
 
     let response = mcp.call("restart_server", &json!({"servers": ["fake"]}));
 

@@ -5,10 +5,9 @@
 //! `timeout_seconds` on every tool call that arrives while it is down.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use tokio::sync::Mutex;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 
 use super::Translator;
 use super::restart::{
@@ -138,7 +137,7 @@ impl Translator {
         let delay = RESPAWN_BACKOFF_BASE
             .saturating_mul(1 << shift)
             .min(RESPAWN_BACKOFF_MAX);
-        let elapsed = self.clock.now().saturating_duration_since(last_attempt);
+        let elapsed = Instant::now().saturating_duration_since(last_attempt);
         (elapsed < delay).then(|| delay.saturating_sub(elapsed))
     }
 
@@ -153,7 +152,7 @@ impl Translator {
         id: &ServerId,
         transition: impl FnOnce(Option<RespawnBackoff>, Instant) -> RespawnBackoff,
     ) {
-        let now = self.clock.now();
+        let now = Instant::now();
         if let Some(slot) = lock_std(&self.servers).get_mut(id) {
             slot.backoff = Some(transition(slot.backoff, now));
         }
@@ -192,7 +191,7 @@ impl Translator {
     ///   fresh, unbacked-off start, spawning one child process per tool
     ///   call forever.
     pub(super) fn reconcile_respawn_stability(&self, id: &ServerId) {
-        let now = self.clock.now();
+        let now = Instant::now();
         if let Some(slot) = lock_std(&self.servers).get_mut(id)
             && let Some(RespawnBackoff {
                 last: LastAttempt::Succeeded(at),
@@ -390,7 +389,7 @@ impl Translator {
     ) -> (Option<LspClient>, Vec<DiagnosticsKey>) {
         let id = attempt.disarm();
         self.record_respawn_success(id);
-        let role = DiagnosticsRole::from_route(self.is_diagnostics_route(language_id, id));
+        let role = self.diagnostics_role(language_id, id);
 
         if let Some(handle) = self.take_notification_task(id) {
             handle.abort();
@@ -535,7 +534,7 @@ pub(super) enum BackoffPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::translator::clock::{Clock, FakeClock};
+    use crate::bridge::translator::skip_time;
     use crate::config::ServerId;
     #[cfg(unix)]
     use crate::test_lsp::client_path;
@@ -584,10 +583,9 @@ mod tests {
         drop(committed);
     }
 
-    #[test]
-    fn test_respawn_backoff_remaining_returns_none_once_delay_elapsed() {
-        let clock = Arc::new(FakeClock::new());
-        let translator = Translator::new().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    #[tokio::test(start_paused = true)]
+    async fn test_respawn_backoff_remaining_returns_none_once_delay_elapsed() {
+        let translator = Translator::new();
         let id = ServerId::from_static("rust");
 
         translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
@@ -597,10 +595,10 @@ mod tests {
             "immediately after a failure, the backoff window must still be active"
         );
 
-        clock.advance(RESPAWN_BACKOFF_MAX);
+        tokio::time::advance(RESPAWN_BACKOFF_MAX).await;
         assert!(
             translator.respawn_backoff_remaining(&id).is_none(),
-            "once the fake clock has advanced past the computed delay, \
+            "once the clock has advanced past the computed delay, \
              the backoff window must be reported as elapsed"
         );
     }
@@ -624,10 +622,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_reconcile_respawn_stability_clears_backoff_after_proven_stable() {
-        let clock = Arc::new(FakeClock::new());
-        let translator = Translator::new().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    #[tokio::test(start_paused = true)]
+    async fn test_reconcile_respawn_stability_clears_backoff_after_proven_stable() {
+        let translator = Translator::new();
         let id = ServerId::from_static("rust");
 
         translator.set_expected_servers(std::collections::HashSet::from([id.clone()]));
@@ -638,7 +635,7 @@ mod tests {
             "a recorded success must still leave a backoff entry pending reconciliation"
         );
 
-        clock.advance(RESPAWN_BACKOFF_BASE);
+        tokio::time::advance(RESPAWN_BACKOFF_BASE).await;
         translator.reconcile_respawn_stability(&id);
 
         assert!(
@@ -1017,8 +1014,7 @@ fi
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let clock = Arc::new(FakeClock::new());
-            let translator = Translator::new().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+            let translator = Translator::new();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1057,8 +1053,7 @@ fi
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let clock = Arc::new(FakeClock::new());
-            let translator = Translator::new().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+            let translator = Translator::new();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1084,7 +1079,7 @@ fi
 
             // Advance well past the computed backoff delay and swap in a
             // config that will actually succeed this time.
-            clock.advance(RESPAWN_BACKOFF_MAX);
+            skip_time(RESPAWN_BACKOFF_MAX).await;
             let working_script = write_crash_after_init_script(dir.path());
             set_respawn_config(
                 &translator,
@@ -1115,8 +1110,7 @@ fi
             let seed_config = stub_server_config("rust", &seed_script);
 
             let seed = LspServer::spawn(seed_config).await.unwrap().server;
-            let clock = Arc::new(FakeClock::new());
-            let translator = Translator::new().with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+            let translator = Translator::new();
             translator.register_client(id.clone(), seed.client().clone());
             translator.register_server(id.clone(), seed);
             wait_until_dead(&translator, &id).await;
@@ -1539,7 +1533,7 @@ sleep 1
 
             let respawn_script = write_responder_script(dir.path(), 1);
             // `language_id` must match the router's ("rust"), not the
-            // routing identity ("hover-only"): otherwise `is_diagnostics_route`
+            // routing identity ("hover-only"): otherwise `diagnostics_role`
             // returns `false` because of a language mismatch rather than
             // because of the `handles: Some([Hover])` restriction this test
             // means to exercise, which would pass for the wrong reason.

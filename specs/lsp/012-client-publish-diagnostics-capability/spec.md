@@ -177,7 +177,7 @@ THEN the subscriber receives a resources/updated notification
 
 > [!note] Residuals
 > - A capped string ends with the truncation marker, which comes on top of the stated byte cap.
-> - The cheap publish size estimate does not cover tags, related information or the rule link, so such publishes leave the fast path (#1031).
+> - The cheap publish size estimate covers tags, the rule link and related information; only a diagnostic carrying `data` still needs a measured size (#1031).
 
 ## 4. Non-Functional Requirements
 

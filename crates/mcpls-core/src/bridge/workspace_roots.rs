@@ -368,17 +368,33 @@ fn percent_decode(path: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// The URL `file://localhost/...` normalizes the `localhost` authority away, so
+/// the host is read from the text and the rest is parsed as an authority-free URL.
+fn split_localhost(uri: &str) -> Option<Url> {
+    const PREFIX: &str = "file://localhost/";
+    let (head, rest) = uri.split_at_checked(PREFIX.len())?;
+    head.eq_ignore_ascii_case(PREFIX)
+        .then(|| Url::parse(&format!("file:///{rest}")).ok())?
+}
+
 /// The host (lowercased) and decoded Win32 components, share name first, of a
-/// `file://host/...` URL, on every platform and without filesystem access.
+/// `file://host/...` URI text, on every platform and without filesystem access.
 ///
-/// `None` without a host, and for a path with a component that could climb
-/// (`.` or `..`, also with trailing dots and spaces), name a drive or an
-/// alternate data stream (`:`), or form a verbatim or device prefix (`?`, `.`).
-pub(super) fn share_components(url: &Url) -> Option<(String, Vec<String>)> {
+/// `file://localhost/...` yields the host `localhost`. `None` without a host,
+/// and for a path with a component that could climb (`.` or `..`, also with
+/// trailing dots and spaces), name a drive or an alternate data stream (`:`), or
+/// form a verbatim or device prefix (`?`, `.`).
+pub(super) fn share_components(uri: &str) -> Option<(String, Vec<String>)> {
+    let (host, url) = if let Some(url) = split_localhost(uri) {
+        ("localhost".to_owned(), url)
+    } else {
+        let url = Url::parse(uri).ok()?;
+        let host = url.host_str().filter(|host| !host.is_empty())?.to_owned();
+        (host, url)
+    };
     if url.scheme() != "file" {
         return None;
     }
-    let host = url.host_str().filter(|host| !host.is_empty())?;
     let decoded = percent_decode(url.path())?;
     let components: Vec<String> = decoded
         .split(['\\', '/'])
@@ -905,8 +921,8 @@ impl WorkspaceRoots {
     /// Purely lexical, so a server-supplied host is never contacted unless the
     /// workspace itself is on that share. Like [`Self::admits_uri`] it is a
     /// pre-filter: the caller re-checks the canonical result.
-    pub(crate) fn share_path_of(&self, url: &Url) -> Option<PathBuf> {
-        let (host, components) = share_components(url)?;
+    pub(crate) fn share_path_of(&self, uri: &str) -> Option<PathBuf> {
+        let (host, components) = share_components(uri)?;
         let matches_root =
             |(server, parts): (&str, Vec<&str>)| {
                 server.eq_ignore_ascii_case(&host)
@@ -931,7 +947,7 @@ impl WorkspaceRoots {
     }
 
     fn share_path_of_uri(&self, uri: &Uri) -> Option<PathBuf> {
-        self.share_path_of(&Url::parse(uri.as_ref()).ok()?)
+        self.share_path_of(uri.as_ref())
     }
 
     /// The path to canonicalize for a URI a server published: a local path, or
@@ -1809,7 +1825,7 @@ mod tests {
     }
 
     fn share_path(roots: &WorkspaceRoots, url: &str) -> Option<PathBuf> {
-        roots.share_path_of(&Url::parse(url).unwrap())
+        roots.share_path_of(url)
     }
 
     #[test]
@@ -1851,6 +1867,50 @@ mod tests {
         }
         let local = WorkspaceRoots::for_test(vec![abs("/ws")], vec![]);
         assert_eq!(share_path(&local, "file://server/share/ws/a.rs"), None);
+    }
+
+    #[test]
+    fn test_share_components_reads_the_localhost_authority_from_the_text() {
+        assert_eq!(
+            share_components("file://localhost/share/ws/a%20b.rs"),
+            Some((
+                "localhost".to_owned(),
+                vec!["share".into(), "ws".into(), "a b.rs".into()]
+            ))
+        );
+        assert_eq!(
+            share_components("FILE://LocalHost/share/ws/a.rs"),
+            Some((
+                "localhost".to_owned(),
+                vec!["share".into(), "ws".into(), "a.rs".into()]
+            ))
+        );
+        assert_eq!(
+            share_components("file://localhostx/share/a.rs").map(|(host, _)| host),
+            Some("localhostx".to_owned())
+        );
+        for uri in [
+            "file://localhost/",
+            "file://localhost/share/ws/..%20/a.rs",
+            "file://localhost/C:/a.rs",
+            "file:///share/ws/a.rs",
+        ] {
+            assert_eq!(share_components(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn test_share_path_of_accepts_localhost_only_for_a_localhost_root() {
+        let on_localhost =
+            WorkspaceRoots::for_test(vec![PathBuf::from(r"\\?\UNC\localhost\Share\ws")], vec![]);
+        assert_eq!(
+            share_path(&on_localhost, "file://localhost/share/ws/a.rs"),
+            Some(PathBuf::from(r"\\localhost\share\ws\a.rs"))
+        );
+        assert_eq!(
+            share_path(&share_roots(), "file://localhost/share/ws/a.rs"),
+            None
+        );
     }
 
     #[test]

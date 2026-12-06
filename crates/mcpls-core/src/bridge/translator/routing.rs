@@ -1684,6 +1684,20 @@ impl Translator {
         )
     }
 
+    /// Returns true when the routed server's `completionProvider` advertises
+    /// `resolveProvider: true`, meaning it answers `completionItem/resolve`.
+    ///
+    /// As [`Self::code_action_resolve_supported`], an unregistered server counts as
+    /// not supporting resolve: resolve is a best-effort enhancement.
+    pub(super) fn completion_resolve_supported(&self, server_id: &ServerId) -> bool {
+        let servers = lock_std(&self.servers);
+        servers
+            .server(server_id)
+            .map(crate::lsp::LspServer::capabilities)
+            .and_then(|caps| caps.completion_provider.as_ref())
+            .is_some_and(|options| options.resolve_provider == Some(true))
+    }
+
     /// Parse and validate a file URI, returning the validated path.
     ///
     /// # Errors

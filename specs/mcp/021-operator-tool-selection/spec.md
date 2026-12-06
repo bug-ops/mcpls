@@ -64,7 +64,7 @@ THEN restart_server is absent, the call is rejected as an unknown tool, and the 
 ## Known Limitations
 
 - The selection restricts tools only; it is not access control for `resources/read` or `resources/subscribe`.
-- Tool descriptions and server text can still name unprefixed or disabled tools (#1036).
+- Tool descriptions, the usage skill, the default instructions and the tool-error hints name only exposed tools, under the configured prefix (#1036). A custom `[mcp].instructions` text is sent verbatim, server-originated text such as LSP messages is not rewritten, and the error hint is rewritten only for a top-level `SymbolResolution` or `ServerNotStarted` error, not one nested in another error's source chain.
 
 ## Agent Boundaries
 

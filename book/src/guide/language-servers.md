@@ -103,7 +103,7 @@ args = ["--lsp"]
 file_patterns = ["**/*.nu"]
 ```
 
-Extensions are written without the dot and are case-sensitive. If you supply any `language_extensions`, list every language you need, because your list replaces the defaults.
+Extensions are written without the dot and are case-sensitive. Omitting `language_extensions` keeps the 30 built-in mappings, also in a `[workspace]` table that sets other fields. If you supply any `language_extensions`, list every language you need, because your list replaces the defaults; `language_extensions = []` removes them all.
 
 ## Monorepos
 

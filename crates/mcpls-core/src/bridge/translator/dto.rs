@@ -1011,6 +1011,13 @@ pub struct Completion {
     pub detail: Option<String>,
     /// Documentation.
     pub documentation: Option<String>,
+    /// Text to insert; omitted when it equals `label`, or is cut, redacted or a snippet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub insert_text: Option<String>,
+    /// Set when accepting the item also applies other edits (an import).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub additional_edits: bool,
 }
 
 /// Result of a completions request.
@@ -1018,13 +1025,17 @@ pub struct Completion {
 pub struct CompletionsResult {
     /// List of completion items.
     pub items: Vec<Completion>,
-    /// Whether items or their documentation were capped.
+    /// Whether items or their text were capped.
     ///
     /// Items are ranked by how well they match the identifier typed before the cursor, so a
-    /// longer typed prefix narrows the list. Documentation is bounded per item and per call. A
-    /// server's own `isIncomplete` is not reflected here. Omitted (defaults to `false`) when serialized.
+    /// longer typed prefix narrows the list. Detail, documentation and insert text are bounded per
+    /// item and together per call. A server's own `isIncomplete` is not reflected here. Omitted
+    /// (defaults to `false`) when serialized.
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
+    /// 0-based `items` indices left unresolved: their absent detail, documentation, edits are unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_items: Vec<u32>,
     /// Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise.
     ///
     /// Tells whether the queried position or only the returned offsets are affected.
@@ -1119,7 +1130,7 @@ pub enum ServerStatus {
     },
     /// The server has not finished starting; retry later.
     Initializing,
-    /// Failed to start or died; this search never restarts it (use `restart_server`).
+    /// Failed to start or died; this search never restarts it.
     Unavailable,
     /// The server did not answer before its request deadline.
     TimedOut,
@@ -1403,16 +1414,23 @@ impl LocationsResult {
         if self.workspace_root.is_some() {
             return;
         }
-        let Some((root, uri)) = roots
+        let candidates: Vec<(&Path, Url)> = roots
             .canonical()
             .iter()
-            .filter_map(|root| Some((root, Url::from_directory_path(root).ok()?)))
-            .find(|(root, uri)| {
-                self.locations.iter().any(|found| {
-                    RelativeUri::of(&found.inner.location, roots, root, uri.as_str()).is_some()
-                })
-            })
-        else {
+            .filter_map(|root| Some((root.as_path(), Url::from_directory_path(root).ok()?)))
+            .collect();
+        let mut first = None::<usize>;
+        for found in &self.locations {
+            let Some(index) = RelativeUri::root_index(&found.inner.location, roots, &candidates)
+            else {
+                continue;
+            };
+            first = Some(first.map_or(index, |best| best.min(index)));
+            if first == Some(0) {
+                break;
+            }
+        }
+        let Some((root, uri)) = first.and_then(|index| candidates.into_iter().nth(index)) else {
             return;
         };
         for found in &mut self.locations {
@@ -1427,6 +1445,30 @@ impl LocationsResult {
 }
 
 impl RelativeUri {
+    /// The index in `candidates` of the root that can express `location`, if
+    /// any: a location lies under one root, so at most one candidate can.
+    fn root_index(
+        location: &Location,
+        roots: &WorkspaceRoots,
+        candidates: &[(&Path, Url)],
+    ) -> Option<usize> {
+        let LocationUri::Absolute(uri) = &location.uri else {
+            return None;
+        };
+        if location.out_of_workspace
+            || !candidates
+                .iter()
+                .any(|(_, root_uri)| Self::rest_below(uri.as_ref(), root_uri.as_str()).is_some())
+        {
+            return None;
+        }
+        let owner = roots.canonical_root_of(&uri_to_path(uri)?)?;
+        let index = candidates.iter().position(|(root, _)| *root == owner)?;
+        let (_, root_uri) = candidates.get(index)?;
+        Self::rest_below(uri.as_ref(), root_uri.as_str())?;
+        Some(index)
+    }
+
     /// The reference naming `location` below `root`, spelled `root_uri`.
     fn of(
         location: &Location,
@@ -1437,16 +1479,16 @@ impl RelativeUri {
         let LocationUri::Absolute(uri) = &location.uri else {
             return None;
         };
-        let path = uri_to_path(uri).filter(|_| !location.out_of_workspace)?;
-        if roots.canonical_root_of(&path) != Some(root) {
+        if location.out_of_workspace {
             return None;
         }
-        Self::below(uri.as_ref(), root_uri)
+        let rest = Self::rest_below(uri.as_ref(), root_uri)?;
+        (roots.canonical_root_of(&uri_to_path(uri)?) == Some(root)).then(|| Self(rest.to_owned()))
     }
 
     /// The rest of `uri` after `root_uri`, when RFC 3986 resolution of that
     /// rest against `root_uri` yields `uri` again.
-    fn below(uri: &str, root_uri: &str) -> Option<Self> {
+    fn rest_below<'u>(uri: &'u str, root_uri: &str) -> Option<&'u str> {
         let rest = uri.strip_prefix(root_uri)?;
         // A `:` in the first segment would read as a scheme.
         // ASSUMPTION: encoding it would not resolve back to the server's spelling, so keep it absolute.
@@ -1454,13 +1496,18 @@ impl RelativeUri {
             .split('/')
             .next()
             .is_some_and(|first| first.contains(':'));
-        let rewritten_on_resolve = rest.contains(['?', '#', '\\'])
-            || rest.split('/').any(|segment| {
-                let dots = segment.to_ascii_lowercase().replace("%2e", ".");
-                matches!(dots.as_str(), "" | "." | "..")
-            });
-        (!scheme_like && !rewritten_on_resolve).then(|| Self(rest.to_owned()))
+        let rewritten_on_resolve =
+            rest.contains(['?', '#', '\\']) || rest.split('/').any(is_dot_segment);
+        (!scheme_like && !rewritten_on_resolve).then_some(rest)
     }
+}
+
+/// Whether `segment` is empty or spells `.` or `..` (each dot optionally as
+/// `%2e`), which RFC 3986 resolution removes or rewrites.
+fn is_dot_segment(segment: &str) -> bool {
+    ["", ".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"]
+        .iter()
+        .any(|dots| segment.eq_ignore_ascii_case(dots))
 }
 
 /// What an empty references or workspace-symbol answer covers.
@@ -2088,9 +2135,11 @@ impl ServerText for Completion {
             kind: _,
             detail,
             documentation,
+            insert_text,
+            additional_edits: _,
         } = self;
         redactions.note_payload(label);
-        for prose in [detail, documentation].into_iter().flatten() {
+        for prose in [detail, documentation, insert_text].into_iter().flatten() {
             redactions.redact_in_place(prose);
         }
     }
@@ -2101,6 +2150,7 @@ impl ServerText for CompletionsResult {
         let Self {
             items,
             truncated: _,
+            unresolved_items: _,
             positions_degraded: _,
         } = self;
         items.redact_server_text(redactions);
@@ -2668,6 +2718,8 @@ mod tests {
             kind: Some(3),
             detail: Some(format!("fn {SECRET}()")),
             documentation: Some(format!("docs {SECRET}")),
+            insert_text: None,
+            additional_edits: false,
         };
 
         completion.redact_server_text(&set);
@@ -3182,5 +3234,58 @@ mod relativize_tests {
 
         assert_eq!(uris(&result), originals);
         assert_eq!(result.workspace_root, None);
+    }
+
+    #[test]
+    fn test_relativize_picks_the_first_root_in_one_pass_whatever_the_location_order() {
+        let (_first, first) = workspace();
+        let (_second, second) = workspace();
+        let (_third, third) = workspace();
+        let roots =
+            WorkspaceRoots::for_test(vec![first, second.clone(), third.clone()], Vec::new());
+        let originals = vec![
+            uri_of(&third.join("c.rs")),
+            uri_of(&second.join("b.rs")),
+            "untitled:y".to_owned(),
+        ];
+        let mut result = found(&originals);
+
+        result.relativize(&roots);
+
+        assert_eq!(uris(&result), [originals[0].as_str(), "b.rs", "untitled:y"]);
+        assert_eq!(
+            result.workspace_root,
+            Some(Url::from_directory_path(second).unwrap().into())
+        );
+    }
+
+    /// The pre-#1032 spelling check, allocating per segment.
+    fn reference_rest<'u>(uri: &'u str, root_uri: &str) -> Option<&'u str> {
+        let rest = uri.strip_prefix(root_uri)?;
+        let scheme_like = rest
+            .split('/')
+            .next()
+            .is_some_and(|first| first.contains(':'));
+        let rewritten_on_resolve = rest.contains(['?', '#', '\\'])
+            || rest.split('/').any(|segment| {
+                let dots = segment.to_ascii_lowercase().replace("%2e", ".");
+                matches!(dots.as_str(), "" | "." | "..")
+            });
+        (!scheme_like && !rewritten_on_resolve).then_some(rest)
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_rest_below_matches_the_allocating_reference(
+            rest in "[%2eE./a:?#\\\\]{0,14}",
+            prefixed: bool,
+        ) {
+            let root = "file:///ws/";
+            let uri = if prefixed { format!("{root}{rest}") } else { rest };
+            proptest::prop_assert_eq!(
+                RelativeUri::rest_below(&uri, root),
+                reference_rest(&uri, root)
+            );
+        }
     }
 }

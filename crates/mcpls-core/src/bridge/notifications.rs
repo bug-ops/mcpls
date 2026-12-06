@@ -1444,6 +1444,7 @@ impl NotificationCache {
     ) -> PushWrite {
         let source_key = SlotKey::pushed(DiagnosticsKey::of(published.source()));
         let canonical_key = DiagnosticsKey::of(published.canonical());
+        let is_canonical_spelling = source_key.uri == canonical_key;
 
         let already_indexed = self
             .entries
@@ -1451,8 +1452,7 @@ impl NotificationCache {
             .is_some_and(|entry| entry.file(&source_key) == &canonical_key);
         let at_capacity = self.pushed_slot_count(&canonical_key) >= MAX_SOURCES_PER_FILE;
         if !already_indexed && at_capacity {
-            let alias_to_evict = published
-                .is_canonical()
+            let alias_to_evict = is_canonical_spelling
                 .then(|| self.oldest_alias_source(&canonical_key))
                 .flatten();
             let Some(oldest_alias) = alias_to_evict else {
@@ -1490,7 +1490,7 @@ impl NotificationCache {
 
         let seq = self.next_seq();
         let opening = self.document_opening(published.canonical());
-        let spelling = if published.is_canonical() {
+        let spelling = if is_canonical_spelling {
             Spelling::Canonical
         } else {
             Spelling::Alias(canonical_key)
@@ -4402,6 +4402,107 @@ mod tests {
 
     fn published(source: &str) -> PublishedDiagnosticsUri {
         PublishedDiagnosticsUri::for_test(file_uri(source), file_uri("main.rs"))
+    }
+
+    fn equivalent_spelling(
+        roots: &crate::bridge::WorkspaceRoots,
+        canonical_path: &std::path::Path,
+        spelling: &str,
+    ) -> PublishedDiagnosticsUri {
+        let canonical = crate::bridge::path_to_uri(canonical_path).unwrap();
+        let source = crate::lsp::BoundedUri::try_from(Uri::from(
+            canonical.as_ref().replace("a.rs", spelling),
+        ))
+        .unwrap();
+        PublishedDiagnosticsUri::from_canonical_path(
+            &source,
+            canonical_path,
+            CanonicalForm::Resolved,
+            roots,
+        )
+        .unwrap()
+    }
+
+    /// #1072: a spelling that resolves to the canonical path but differs as a
+    /// key must be indexed as an alias, or a read through the canonical URI
+    /// misses it.
+    #[test]
+    fn test_equivalent_spelling_is_readable_through_the_canonical_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = crate::bridge::WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
+        let canonical_path = dir.path().canonicalize().unwrap().join("a.rs");
+        let canonical = crate::bridge::path_to_uri(&canonical_path).unwrap();
+        let published = equivalent_spelling(&roots, &canonical_path, "%61.rs");
+        assert_ne!(published.source(), published.canonical());
+
+        let mut cache = NotificationCache::new();
+        cache.store_published_diagnostics(
+            &test_server(),
+            &published,
+            None,
+            vec![diagnostic_at(1, "e")],
+        );
+
+        assert!(cache.diagnostic_sources(&canonical).merge().is_some());
+    }
+
+    /// #1072 (S4): the cap admission uses the same key predicate as the stored
+    /// spelling, so a path-equal alias cannot evict the aliases it joins.
+    #[test]
+    fn test_equivalent_spelling_beyond_the_cap_is_dropped() {
+        const SPELLINGS: [&str; 9] = [
+            "%61.rs",
+            "a%2Ers",
+            "%61%2Ers",
+            "a.%72s",
+            "%61.%72s",
+            "a%2E%72s",
+            "%61%2E%72s",
+            "a%2Er%73",
+            "a.r%73",
+        ];
+        assert_eq!(SPELLINGS.len(), MAX_SOURCES_PER_FILE + 1);
+        let dir = tempfile::tempdir().unwrap();
+        let roots = crate::bridge::WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
+        let canonical_path = dir.path().canonicalize().unwrap().join("a.rs");
+        let canonical = crate::bridge::path_to_uri(&canonical_path).unwrap();
+        let server = test_server();
+        let mut cache = NotificationCache::new();
+        for (n, spelling) in SPELLINGS.iter().enumerate() {
+            cache.store_published_diagnostics(
+                &server,
+                &equivalent_spelling(&roots, &canonical_path, spelling),
+                None,
+                vec![diagnostic_at(u32::try_from(n).unwrap(), &format!("s{n}"))],
+            );
+        }
+
+        let shown = messages(&cache.diagnostic_sources(&canonical).merge().unwrap());
+        assert_eq!(shown.len(), MAX_SOURCES_PER_FILE, "{shown:?}");
+        assert!(shown.contains(&"s0".to_owned()), "oldest alias kept");
+        assert!(!shown.contains(&"s8".to_owned()), "ninth alias dropped");
+    }
+
+    /// #1072: a Node server publishes `d%3A`, mcpls keys on `D:`.
+    #[cfg(windows)]
+    #[test]
+    fn test_percent_encoded_drive_is_readable_through_the_canonical_uri() {
+        let mut cache = NotificationCache::new();
+        let server = test_server();
+        let roots = crate::bridge::WorkspaceRoots::for_test(vec![r"D:\ws".into()], vec![]);
+        let canonical_path = std::path::Path::new(r"D:\ws\a.rs");
+        let canonical = crate::bridge::path_to_uri(canonical_path).unwrap();
+        let source = crate::lsp::BoundedUri::try_from(Uri::from("file:///d%3A/ws/a.rs")).unwrap();
+        let published = PublishedDiagnosticsUri::from_canonical_path(
+            &source,
+            canonical_path,
+            CanonicalForm::Resolved,
+            &roots,
+        )
+        .unwrap();
+        cache.store_published_diagnostics(&server, &published, None, vec![diagnostic_at(1, "e")]);
+
+        assert!(cache.diagnostic_sources(&canonical).merge().is_some());
     }
 
     fn diagnostic_at(line: u32, message: &str) -> LspDiagnostic {

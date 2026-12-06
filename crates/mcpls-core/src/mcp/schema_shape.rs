@@ -672,7 +672,15 @@ mod tests {
         assert_eq!(unshaped.len(), shaped.len());
         for (before, after) in unshaped.iter().zip(&shaped) {
             assert_eq!(before.name, after.name);
-            assert_eq!(before.description, after.description, "{}", before.name);
+            assert_eq!(
+                before
+                    .description
+                    .as_deref()
+                    .map(|text| crate::mcp::ToolNames::default().render(text)),
+                after.description.as_deref().map(str::to_owned),
+                "{}",
+                before.name
+            );
             for (old, new) in schemas_of(before).zip(schemas_of(after)) {
                 assert_eq!(
                     without_annotations(&Value::Object(old.clone())),

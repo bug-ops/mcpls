@@ -6,7 +6,7 @@
 
 use rmcp::model::{Resource, Skill, SkillFrontmatter, SkillResource, SkillResources};
 
-use super::tool_support::{McpTool, prefixed_tool_name};
+use super::tool_support::{McpTool, ToolNames};
 use crate::config::McpConfig;
 
 /// URI of the skill's only file.
@@ -34,15 +34,13 @@ pub(super) struct UsageSkill {
 impl UsageSkill {
     /// Renders the skill for the tool names and selection of `mcp`.
     pub(super) fn render(mcp: &McpConfig) -> Self {
-        let mut body = BODY.to_owned();
-        let mut disabled = Vec::new();
-        for tool in McpTool::ALL {
-            let name = prefixed_tool_name(mcp.tool_prefix.as_ref(), tool.name());
-            body = body.replace(&format!("{{{{{}}}}}", tool.name()), &name);
-            if !mcp.exposes(tool) {
-                disabled.push(format!("`{name}`"));
-            }
-        }
+        let names = ToolNames::of(mcp);
+        let mut body = names.render(BODY);
+        let disabled: Vec<String> = McpTool::ALL
+            .into_iter()
+            .filter(|tool| !names.exposes(*tool))
+            .map(|tool| format!("`{}`", names.name(tool)))
+            .collect();
         if !disabled.is_empty() {
             body.push_str("\nDisabled by the operator and not available here: ");
             body.push_str(&disabled.join(", "));
