@@ -806,10 +806,6 @@ const FAR_FUTURE: Duration = Duration::from_hours(262_800);
 /// `now + after`, saturating at 30 years so an absurd configured duration
 /// cannot overflow `Instant` or end a wait at once; falls back to `now` only
 /// if even that overflows.
-#[cfg_attr(
-    not(any(test, feature = "transport-http")),
-    expect(dead_code, reason = "only the HTTP transport arms deadlines so far")
-)]
 pub fn deadline_after(now: tokio::time::Instant, after: Duration) -> tokio::time::Instant {
     now.checked_add(after)
         .or_else(|| now.checked_add(FAR_FUTURE))
@@ -821,10 +817,6 @@ pub fn deadline_after(now: tokio::time::Instant, after: Duration) -> tokio::time
 ///
 /// The result never exceeds `time`, so a lookback that overflows errs toward
 /// covering more rather than nothing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the file-watch sweeps")
-)]
 pub fn earlier_by(time: SystemTime, by: Duration) -> SystemTime {
     time.checked_sub(by)
         .unwrap_or_else(|| time.min(SystemTime::UNIX_EPOCH))
@@ -834,20 +826,12 @@ pub fn earlier_by(time: SystemTime, by: Duration) -> SystemTime {
 ///
 /// Implementors guarantee that [`Self::bit`] has exactly one bit set and
 /// differs per variant, so at most eight variants fit.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first implemented by the file-watch kinds")
-)]
 pub trait Flag: Copy {
     /// The single bit of this variant.
     fn bit(self) -> u8;
 }
 
 /// A set of [`Flag`]s stored in one byte.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the file-watch kinds")
-)]
 #[derive(Debug)]
 pub struct FlagSet<F> {
     bits: u8,
@@ -876,10 +860,6 @@ impl<F> PartialEq for FlagSet<F> {
 
 impl<F> Eq for FlagSet<F> {}
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the file-watch kinds")
-)]
 impl<F> FlagSet<F> {
     /// The set with no flag.
     #[must_use]
@@ -927,10 +907,6 @@ impl<F> FlagSet<F> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the file-watch kinds")
-)]
 impl<F: Flag> FlagSet<F> {
     /// The set holding only `flag`.
     #[must_use]

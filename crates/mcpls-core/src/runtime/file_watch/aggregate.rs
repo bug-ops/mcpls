@@ -7,11 +7,14 @@ use std::time::SystemTime;
 
 use ignore::WalkBuilder;
 
-use super::source::{EventHint, is_package_dir, is_skipped};
+use super::source::{EventFlag, EventHint, is_package_dir, is_skipped};
 use crate::lsp::watched_files::FileChangeKind;
 
 /// Most paths pending at once; past it the roots are rescanned instead.
 pub const MAX_PENDING_PATHS: usize = 20_000;
+
+/// Most path bytes pending at once, so long paths do not outgrow the count cap.
+pub const MAX_PENDING_PATH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Longest path reported, in bytes.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -34,9 +37,13 @@ pub struct PathEvents {
 
 /// The paths with events that are not reported yet.
 #[derive(Debug, Default)]
-pub struct Pending(BTreeMap<PathBuf, PathEvents>);
+pub struct Pending {
+    paths: BTreeMap<PathBuf, PathEvents>,
+    /// The bytes of every path in `paths`.
+    bytes: usize,
+}
 
-/// [`MAX_PENDING_PATHS`] was reached.
+/// [`MAX_PENDING_PATHS`] or [`MAX_PENDING_PATH_BYTES`] was reached.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PendingFull;
 
@@ -46,14 +53,16 @@ impl Pending {
         if path.as_os_str().len() > MAX_PATH_BYTES {
             return Ok(());
         }
-        if let Some(events) = self.0.get_mut(&path) {
-            events.hints = events.hints.with(hint);
+        if let Some(events) = self.paths.get_mut(&path) {
+            events.hints = events.hints.union(hint);
             return Ok(());
         }
-        if self.0.len() >= MAX_PENDING_PATHS {
+        let bytes = self.bytes.saturating_add(path.as_os_str().len());
+        if self.paths.len() >= MAX_PENDING_PATHS || bytes > MAX_PENDING_PATH_BYTES {
             return Err(PendingFull);
         }
-        self.0.insert(
+        self.bytes = bytes;
+        self.paths.insert(
             path,
             PathEvents {
                 first: hint,
@@ -64,15 +73,17 @@ impl Pending {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.paths.is_empty()
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.paths.clear();
+        self.bytes = 0;
     }
 
     pub fn take(&mut self) -> Vec<(PathBuf, PathEvents)> {
-        std::mem::take(&mut self.0).into_iter().collect()
+        self.bytes = 0;
+        std::mem::take(&mut self.paths).into_iter().collect()
     }
 }
 
@@ -160,12 +171,16 @@ pub enum Observed {
     Other,
 }
 
+/// The modification time of `metadata`; a file system that records none reads
+/// as the epoch, so a sweep never takes the file for news.
+fn modified_or_epoch(metadata: &std::fs::Metadata) -> SystemTime {
+    metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 /// Looks `path` up; blocks.
 pub fn observe(path: &Path) -> Observed {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            Observed::File(metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH))
-        }
+        Ok(metadata) if metadata.is_file() => Observed::File(modified_or_epoch(&metadata)),
         Ok(metadata) if metadata.is_dir() => Observed::Dir,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Observed::Absent,
         Ok(_) | Err(_) => Observed::Other,
@@ -219,26 +234,22 @@ pub struct Classified {
 ///
 /// A path that was created and is gone again, without ever being reported,
 /// amounts to nothing.
-pub fn classify(
-    batch: Vec<(PathBuf, PathEvents)>,
-    observed: &[Observed],
-    known: &mut KnownPaths,
-) -> Classified {
+pub fn classify(batch: Vec<(PathBuf, PathEvents, Observed)>, known: &mut KnownPaths) -> Classified {
     let mut out = Classified::default();
     // A removed directory expands to files that may have events of their own.
     let mut reported_gone = HashSet::new();
-    for ((path, events), observed) in batch.into_iter().zip(observed) {
-        match *observed {
+    for (path, events, observed) in batch {
+        match observed {
             Observed::File(modified) => {
                 let appeared = events
                     .hints
-                    .intersects(EventHint::CREATE.with(EventHint::RENAME_TO));
+                    .intersects(EventHint::of(EventFlag::Create).with(EventFlag::RenameTo));
                 // A reported file stays `Changed`: FSEvents keeps its create flag.
                 let kind = if appeared
-                    && !events.first.intersects(EventHint::REMOVE)
+                    && !events.first.intersects(EventHint::of(EventFlag::Remove))
                     && !known.contains(&path)
                 {
-                    if events.hints.intersects(EventHint::RENAME_TO) {
+                    if events.hints.intersects(EventHint::of(EventFlag::RenameTo)) {
                         ChangeKind::Placed
                     } else {
                         ChangeKind::Created
@@ -251,11 +262,12 @@ pub fn classify(
             }
             Observed::Absent => {
                 let below = known.under(&path);
-                let never_seen = events.first.intersects(EventHint::CREATE) && below.is_empty();
+                let never_seen =
+                    events.first.intersects(EventHint::of(EventFlag::Create)) && below.is_empty();
                 if never_seen
                     || events
                         .hints
-                        .within(EventHint::CREATE.with(EventHint::MODIFY))
+                        .within(EventHint::of(EventFlag::Create).with(EventFlag::Modify))
                 {
                     continue;
                 }
@@ -270,9 +282,9 @@ pub fn classify(
                 }
             }
             Observed::Dir => {
-                let appeared = EventHint::CREATE
-                    .with(EventHint::RENAME_TO)
-                    .with(EventHint::FOLDER);
+                let appeared = EventHint::of(EventFlag::Create)
+                    .with(EventFlag::RenameTo)
+                    .with(EventFlag::Folder);
                 if !events.hints.intersects(appeared) {
                     continue;
                 }
@@ -319,12 +331,49 @@ pub fn is_real_directory(root: &Path, dir: &Path) -> bool {
         })
 }
 
+/// Whether a [`walk`] read everything it was asked to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Reading {
+    /// Every entry below the start was read, or vanished meanwhile.
+    #[default]
+    Whole,
+    /// Some entry could not be read (permission denied or another I/O error),
+    /// so what lies below it was not seen.
+    Unreadable,
+}
+
+impl Found {
+    /// The path found.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Dir(path) | Self::File { path, .. } => path,
+        }
+    }
+}
+
+impl Reading {
+    /// Whether an entry that failed with `error` leaves the reading short; an
+    /// entry that vanished does not.
+    fn after(self, error: Option<&std::io::Error>) -> Self {
+        if error.is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            self
+        } else {
+            Self::Unreadable
+        }
+    }
+}
+
 /// Lists everything below `start`, itself below `root`, that the skip rules
 /// admit, never following symlinks, until `visit` breaks. A `start` that is no
 /// longer a real directory below `root` is not listed. Blocks.
-pub fn walk(root: &Path, start: &Path, mut visit: impl FnMut(Found) -> std::ops::ControlFlow<()>) {
+pub fn walk(
+    root: &Path,
+    start: &Path,
+    mut visit: impl FnMut(Found) -> std::ops::ControlFlow<()>,
+) -> Reading {
+    let mut reading = Reading::Whole;
     if !is_real_directory(root, start) {
-        return;
+        return reading;
     }
     let boundary = root.to_path_buf();
     let walker = WalkBuilder::new(start)
@@ -337,7 +386,14 @@ pub fn walk(root: &Path, start: &Path, mut visit: impl FnMut(Found) -> std::ops:
                 .is_ok_and(|relative| !is_skipped(relative))
         })
         .build();
-    for entry in walker.filter_map(Result::ok) {
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                reading = reading.after(error.io_error());
+                continue;
+            }
+        };
         if entry.depth() == 0 {
             continue;
         }
@@ -347,11 +403,15 @@ pub fn walk(root: &Path, start: &Path, mut visit: impl FnMut(Found) -> std::ops:
         let found = if file_type.is_dir() {
             Found::Dir(entry.into_path())
         } else if file_type.is_file() {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    reading = reading.after(error.io_error());
+                    continue;
+                }
             };
             Found::File {
-                modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                modified: modified_or_epoch(&metadata),
                 created: metadata.created().ok(),
                 path: entry.into_path(),
             }
@@ -359,16 +419,33 @@ pub fn walk(root: &Path, start: &Path, mut visit: impl FnMut(Found) -> std::ops:
             continue;
         };
         if visit(found).is_break() {
-            return;
+            break;
         }
     }
+    reading
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     const NOW: SystemTime = SystemTime::UNIX_EPOCH;
+
+    fn classify_with(
+        batch: Vec<(PathBuf, PathEvents)>,
+        observed: &[Observed],
+        known: &mut KnownPaths,
+    ) -> Classified {
+        assert_eq!(batch.len(), observed.len());
+        let seen = batch
+            .into_iter()
+            .zip(observed)
+            .map(|((path, events), observed)| (path, events, *observed))
+            .collect();
+        classify(seen, known)
+    }
 
     fn batch(events: &[(&str, &[EventHint])]) -> Vec<(PathBuf, PathEvents)> {
         let mut pending = Pending::default();
@@ -390,9 +467,15 @@ mod tests {
     #[test]
     fn a_file_created_and_deleted_within_a_window_is_nothing() {
         let mut known = KnownPaths::default();
-        let events = batch(&[("/ws/a", &[EventHint::CREATE, EventHint::REMOVE])]);
+        let events = batch(&[(
+            "/ws/a",
+            &[
+                EventHint::of(EventFlag::Create),
+                EventHint::of(EventFlag::Remove),
+            ],
+        )]);
 
-        let out = classify(events, &[Observed::Absent], &mut known);
+        let out = classify_with(events, &[Observed::Absent], &mut known);
 
         assert_eq!(out, Classified::default());
     }
@@ -402,11 +485,23 @@ mod tests {
         let mut known = KnownPaths::default();
         known.insert(PathBuf::from("/ws/a"), NOW);
         let events = batch(&[
-            ("/ws/a", &[EventHint::CREATE, EventHint::REMOVE]),
-            ("/ws/b", &[EventHint::MODIFY, EventHint::REMOVE]),
+            (
+                "/ws/a",
+                &[
+                    EventHint::of(EventFlag::Create),
+                    EventHint::of(EventFlag::Remove),
+                ],
+            ),
+            (
+                "/ws/b",
+                &[
+                    EventHint::of(EventFlag::Modify),
+                    EventHint::of(EventFlag::Remove),
+                ],
+            ),
         ]);
 
-        let out = classify(events, &[Observed::Absent, Observed::Absent], &mut known);
+        let out = classify_with(events, &[Observed::Absent, Observed::Absent], &mut known);
 
         assert_eq!(
             out.changes,
@@ -422,9 +517,9 @@ mod tests {
         let mut known = KnownPaths::default();
         known.insert(PathBuf::from("/ws/a/x"), NOW);
         known.insert(PathBuf::from("/ws/ab"), NOW);
-        let events = batch(&[("/ws/a", &[EventHint::RENAME_FROM])]);
+        let events = batch(&[("/ws/a", &[EventHint::of(EventFlag::RenameFrom)])]);
 
-        let out = classify(events, &[Observed::Absent], &mut known);
+        let out = classify_with(events, &[Observed::Absent], &mut known);
 
         assert_eq!(
             out.changes,
@@ -444,13 +539,19 @@ mod tests {
         known.insert(PathBuf::from("/ws/b/f1"), NOW);
         known.insert(PathBuf::from("/ws/b/f2"), NOW);
         let events = batch(&[
-            ("/ws/b", &[EventHint::REMOVE]),
-            ("/ws/b/f1", &[EventHint::REMOVE]),
-            ("/ws/b/f2", &[EventHint::MODIFY, EventHint::REMOVE]),
+            ("/ws/b", &[EventHint::of(EventFlag::Remove)]),
+            ("/ws/b/f1", &[EventHint::of(EventFlag::Remove)]),
+            (
+                "/ws/b/f2",
+                &[
+                    EventHint::of(EventFlag::Modify),
+                    EventHint::of(EventFlag::Remove),
+                ],
+            ),
         ]);
         let gone = [Observed::Absent; 3];
 
-        let out = classify(events, &gone, &mut known);
+        let out = classify_with(events, &gone, &mut known);
 
         // `below` holds the directory's known files, then the directory itself.
         assert_eq!(
@@ -467,13 +568,25 @@ mod tests {
     fn a_present_file_is_created_changed_or_replaced() {
         let mut known = KnownPaths::default();
         let events = batch(&[
-            ("/ws/new", &[EventHint::CREATE, EventHint::MODIFY]),
-            ("/ws/old", &[EventHint::MODIFY]),
-            ("/ws/replaced", &[EventHint::REMOVE, EventHint::CREATE]),
+            (
+                "/ws/new",
+                &[
+                    EventHint::of(EventFlag::Create),
+                    EventHint::of(EventFlag::Modify),
+                ],
+            ),
+            ("/ws/old", &[EventHint::of(EventFlag::Modify)]),
+            (
+                "/ws/replaced",
+                &[
+                    EventHint::of(EventFlag::Remove),
+                    EventHint::of(EventFlag::Create),
+                ],
+            ),
         ]);
         let file = Observed::File(NOW);
 
-        let out = classify(events, &[file, file, file], &mut known);
+        let out = classify_with(events, &[file, file, file], &mut known);
 
         assert_eq!(
             out.changes,
@@ -490,13 +603,19 @@ mod tests {
         let mut known = KnownPaths::default();
         known.insert(PathBuf::from("/ws/seen"), NOW);
         let events = batch(&[
-            ("/ws/unseen", &[EventHint::RENAME_TO]),
-            ("/ws/seen", &[EventHint::RENAME_TO]),
-            ("/ws/both", &[EventHint::CREATE, EventHint::RENAME_TO]),
+            ("/ws/unseen", &[EventHint::of(EventFlag::RenameTo)]),
+            ("/ws/seen", &[EventHint::of(EventFlag::RenameTo)]),
+            (
+                "/ws/both",
+                &[
+                    EventHint::of(EventFlag::Create),
+                    EventHint::of(EventFlag::RenameTo),
+                ],
+            ),
         ]);
         let file = Observed::File(NOW);
 
-        let out = classify(events, &[file, file, file], &mut known);
+        let out = classify_with(events, &[file, file, file], &mut known);
 
         assert_eq!(
             out.changes,
@@ -530,11 +649,11 @@ mod tests {
     fn a_new_directory_is_listed_and_a_new_package_only_reported() {
         let mut known = KnownPaths::default();
         let events = batch(&[
-            ("/ws/node_modules/pkg", &[EventHint::CREATE]),
-            ("/ws/src", &[EventHint::RENAME_TO]),
+            ("/ws/node_modules/pkg", &[EventHint::of(EventFlag::Create)]),
+            ("/ws/src", &[EventHint::of(EventFlag::RenameTo)]),
         ]);
 
-        let out = classify(events, &[Observed::Dir, Observed::Dir], &mut known);
+        let out = classify_with(events, &[Observed::Dir, Observed::Dir], &mut known);
 
         assert_eq!(
             out.changes,
@@ -559,15 +678,21 @@ mod tests {
         let mut pending = Pending::default();
         for index in 0..MAX_PENDING_PATHS {
             pending
-                .add(PathBuf::from(index.to_string()), EventHint::MODIFY)
+                .add(
+                    PathBuf::from(index.to_string()),
+                    EventHint::of(EventFlag::Modify),
+                )
                 .unwrap();
         }
 
         assert_eq!(
-            pending.add(PathBuf::from("more"), EventHint::MODIFY),
+            pending.add(PathBuf::from("more"), EventHint::of(EventFlag::Modify)),
             Err(PendingFull)
         );
-        assert_eq!(pending.add(PathBuf::from("0"), EventHint::REMOVE), Ok(()));
+        assert_eq!(
+            pending.add(PathBuf::from("0"), EventHint::of(EventFlag::Remove)),
+            Ok(())
+        );
     }
 
     #[test]
@@ -576,7 +701,7 @@ mod tests {
         let file = dir.path().join("file");
         std::fs::write(&file, "x").unwrap();
 
-        assert!(matches!(observe(&file), Observed::File(_)));
+        assert_matches!(observe(&file), Observed::File(_));
         assert_eq!(observe(dir.path()), Observed::Dir);
         assert_eq!(observe(&dir.path().join("none")), Observed::Absent);
     }
@@ -594,9 +719,9 @@ mod tests {
         // A lookup through a file fails with something other than absence.
         assert_eq!(observe(&file.join("below")), Observed::Other);
         let mut known = KnownPaths::default();
-        let events = batch(&[("/ws/link", &[EventHint::CREATE])]);
+        let events = batch(&[("/ws/link", &[EventHint::of(EventFlag::Create)])]);
         assert_eq!(
-            classify(events, &[Observed::Other], &mut known),
+            classify_with(events, &[Observed::Other], &mut known),
             Classified::default()
         );
     }
@@ -607,10 +732,14 @@ mod tests {
         assert!(pending.is_empty());
         let too_long = PathBuf::from("a".repeat(MAX_PATH_BYTES + 1));
 
-        pending.add(too_long, EventHint::MODIFY).unwrap();
+        pending
+            .add(too_long, EventHint::of(EventFlag::Modify))
+            .unwrap();
         assert!(pending.is_empty());
         let longest = PathBuf::from("a".repeat(MAX_PATH_BYTES));
-        pending.add(longest, EventHint::MODIFY).unwrap();
+        pending
+            .add(longest, EventHint::of(EventFlag::Modify))
+            .unwrap();
         assert!(!pending.is_empty());
 
         pending.clear();

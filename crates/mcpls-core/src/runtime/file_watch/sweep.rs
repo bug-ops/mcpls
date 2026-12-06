@@ -10,11 +10,15 @@ use std::time::SystemTime;
 
 use tracing::debug;
 
-use super::aggregate::{ChangeKind, Found, Observed, observe, walk};
+use super::aggregate::{ChangeKind, Found, Observed, Reading, observe, walk};
 use crate::lsp::ConnectionId;
 
 /// Most entries one sweep visits.
 pub const MAX_SWEPT_ENTRIES: usize = 100_000;
+
+/// Most path bytes one sweep visits, so a very deep tree is cut by size as well
+/// as by count.
+pub const MAX_SWEPT_PATH_BYTES: usize = 32 * 1024 * 1024;
 
 /// Why a sweep runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -206,6 +210,8 @@ pub enum SweepCoverage {
     Complete,
     /// The entry limit cut it short.
     Truncated,
+    /// Some directory could not be read, so what lies below it was not seen.
+    Unreadable,
     /// The watch was stopped under it.
     Stopped,
 }
@@ -263,13 +269,15 @@ fn sweep_at_most(
 ) -> SweepOutcome {
     let mut outcome = SweepOutcome::default();
     let mut visited = 0_usize;
+    let mut path_bytes = 0_usize;
     let deduplicates = matches!(plan.audience, Audience::All) && plan.cause.deduplicates();
-    walk(within, &plan.root, |found| {
+    let reading = walk(within, &plan.root, |found| {
         if stop.load(Ordering::Relaxed) {
             return ControlFlow::Break(());
         }
         visited = visited.saturating_add(1);
-        if visited > entries {
+        path_bytes = path_bytes.saturating_add(found.path().as_os_str().len());
+        if visited > entries || path_bytes > MAX_SWEPT_PATH_BYTES {
             debug!("sweep truncated at its entry limit");
             outcome.coverage = SweepCoverage::Truncated;
             return ControlFlow::Break(());
@@ -299,6 +307,10 @@ fn sweep_at_most(
         });
         ControlFlow::Continue(())
     });
+    if reading == Reading::Unreadable && outcome.coverage == SweepCoverage::Complete {
+        debug!("sweep could not read some entries");
+        outcome.coverage = SweepCoverage::Unreadable;
+    }
     if plan.cause.recovers_deletions() {
         let below = known.keys().filter(|path| path.starts_with(&plan.root));
         let suspects = plan

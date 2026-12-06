@@ -1,6 +1,7 @@
 //! The engine against a fake event source and fake connections, in paused
 //! time.
 
+use std::assert_matches;
 use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 
@@ -308,10 +309,10 @@ async fn a_file_created_and_deleted_between_flushes_is_not_reported() {
     let mut harness = Harness::new();
     let mut connected = harness.watching(Takes::All).await;
 
-    harness.event("brief", source::EventHint::CREATE);
-    harness.event("brief", source::EventHint::REMOVE);
+    harness.event("brief", source::EventHint::of(source::EventFlag::Create));
+    harness.event("brief", source::EventHint::of(source::EventFlag::Remove));
     harness.write("kept");
-    harness.event("kept", source::EventHint::CREATE);
+    harness.event("kept", source::EventHint::of(source::EventFlag::Create));
     harness.flush(&connected).await;
 
     assert_eq!(
@@ -336,7 +337,7 @@ async fn a_placed_file_is_told_by_the_kind_the_watcher_wants() {
     tokio::time::sleep(REGISTERED_DELAY * 2).await;
 
     harness.write("saved");
-    harness.event("saved", source::EventHint::RENAME_TO);
+    harness.event("saved", source::EventHint::of(source::EventFlag::RenameTo));
     harness.flush(&changes_only).await;
 
     assert_eq!(
@@ -355,7 +356,7 @@ async fn lost_events_are_swept_and_known_deletions_recovered() {
     let mut harness = Harness::new();
     let mut connected = harness.watching(Takes::All).await;
     harness.write("known");
-    harness.event("known", source::EventHint::CREATE);
+    harness.event("known", source::EventHint::of(source::EventFlag::Create));
     harness.flush(&connected).await;
     connected.next().await;
 
@@ -376,7 +377,7 @@ async fn a_failed_delivery_is_made_up_by_a_sweep() {
     let mut connected = harness.watching(Takes::FailsOnce).await;
 
     harness.write("missed");
-    harness.event("missed", source::EventHint::CREATE);
+    harness.event("missed", source::EventHint::of(source::EventFlag::Create));
     harness.flush(&connected).await;
     assert!(connected.nothing_yet());
 
@@ -392,7 +393,7 @@ async fn a_connection_that_does_not_read_delays_no_other() {
     let _wedged = harness.watching(Takes::Nothing).await;
     let mut connected = harness.watching(Takes::All).await;
     harness.write("a");
-    harness.event("a", source::EventHint::CREATE);
+    harness.event("a", source::EventHint::of(source::EventFlag::Create));
     let started = Instant::now();
 
     harness.flush(&connected).await;
@@ -426,7 +427,7 @@ async fn many_changes_are_sent_in_bounded_notifications() {
     for index in 0..CHUNK + 5 {
         let name = format!("f{index:05}");
         harness.write(&name);
-        harness.event(&name, source::EventHint::CREATE);
+        harness.event(&name, source::EventHint::of(source::EventFlag::Create));
     }
 
     let mut sizes = Vec::new();
@@ -452,7 +453,7 @@ fn directory_watches_leave_skipped_and_package_contents_out() {
     }
     let (batches, mut received) = mpsc::channel(4);
 
-    enumerate(root, &batches);
+    enumerate(root, &batches, &Arc::default());
     drop(batches);
     let mut watched = Vec::new();
     let mut finished = Vec::new();
@@ -535,10 +536,7 @@ async fn a_wedged_connection_is_lost_at_its_queue_bound_and_delays_no_flush() {
         received.recv().await.expect("the good connection");
     }
 
-    assert!(matches!(
-        engine.couriers[&wedged].delivery,
-        Delivery::Lost { .. }
-    ));
+    assert_matches!(engine.couriers[&wedged].delivery, Delivery::Lost { .. });
     assert_eq!(engine.couriers[&good].delivery, Delivery::Ok);
     assert!(
         engine
@@ -1367,7 +1365,7 @@ async fn stopping_under_a_registration_sweep_keeps_what_it_owed() {
             owed: Some(long_ago)
         }
     );
-    assert!(!engine.coverage.contains_key(&(first, root)));
+    assert_eq!(engine.coverage[&(first, root)], RootCoverage::FirstOwed);
 }
 
 #[tokio::test]
@@ -1699,3 +1697,6 @@ fn roots_inside_roots_are_watched_once() {
 
     assert_eq!(outermost(roots), ["/other", "/ws"].map(PathBuf::from));
 }
+
+mod acceptance;
+mod acceptance_pending;
