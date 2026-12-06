@@ -603,10 +603,12 @@ pub struct Range {
 /// # Examples
 ///
 /// ```
+/// use std::assert_matches;
+///
 /// use mcpls_core::bridge::LocationUri;
 ///
 /// let absolute: LocationUri = serde_json::from_str(r#""file:///ws/a.rs""#)?;
-/// assert!(matches!(absolute, LocationUri::Absolute(_)));
+/// assert_matches!(absolute, LocationUri::Absolute(_));
 /// let relative: LocationUri = serde_json::from_str(r#""src/a.rs""#)?;
 /// assert_eq!(relative.as_str(), "src/a.rs");
 /// # Ok::<(), serde_json::Error>(())

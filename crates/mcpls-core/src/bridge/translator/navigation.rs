@@ -32,6 +32,7 @@ use crate::bridge::{ClientPath, Indexed, IndexingState, uri_to_path};
 use crate::config::ServerId;
 use crate::error::{Error, Result};
 use crate::lsp::ReferencesQuirk;
+use crate::util::deadline_after;
 
 /// Default maximum time [`Translator::wait_for_indexing_ready`] waits for a
 /// routed LSP server to report it has finished its initial workspace load,
@@ -862,12 +863,10 @@ impl Translator {
             Either::Left((references, definition)) => {
                 let references = references?;
                 let now = Instant::now();
-                let deadline = started
-                    .checked_add(self.indexing_ready_timeout)
-                    .unwrap_or(started);
-                let grace_ends = now
-                    .checked_add(DEFINITION_GRACE.max(now.duration_since(began)))
-                    .map_or(deadline, |ends| ends.min(deadline));
+                let deadline = deadline_after(started, self.indexing_ready_timeout);
+                let grace_ends =
+                    deadline_after(now, DEFINITION_GRACE.max(now.duration_since(began)))
+                        .min(deadline);
                 Ok((
                     references,
                     tokio::time::timeout_at(grace_ends, definition).await.ok(),

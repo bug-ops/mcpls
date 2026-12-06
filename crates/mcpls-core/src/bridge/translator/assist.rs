@@ -301,6 +301,15 @@ async fn resolve_completions(
         .collect()
 }
 
+/// The range the text edit of `item` replaces; for an insert-replace edit, its
+/// `insert` range. `None` when the text does not come from a text edit.
+fn text_edit_range(item: &lsp_types::CompletionItem) -> Option<lsp_types::Range> {
+    match item.text_edit.as_ref()? {
+        lsp_types::CompletionItemTextEdit::TextEdit(edit) => Some(edit.range),
+        lsp_types::CompletionItemTextEdit::InsertReplaceEdit(edit) => Some(edit.insert),
+    }
+}
+
 /// Takes the text the server would insert for `item`: `textEdit.newText`,
 /// else `insertText`; `None` for a snippet or when it only repeats the label.
 fn insert_text_of(item: &mut lsp_types::CompletionItem) -> Option<String> {
@@ -457,21 +466,26 @@ impl Translator {
 
         let redactions = self.server_text_redactions();
         let mut docs = DocBudget::new(&redactions);
-        let items = items
-            .into_iter()
-            .map(|mut item| {
-                let insert_text = insert_text_of(&mut item);
-                Completion {
-                    additional_edits: has_additional_edits(&item),
-                    label: item.label,
-                    kind: item.kind.map(lsp_kind_to_u32),
-                    detail: item.detail.and_then(|detail| docs.admit_text(detail)),
-                    insert_text: insert_text.and_then(|text| docs.admit_whole(text)),
-                    replace_range: None,
-                    documentation: docs.admit(item.documentation),
-                }
-            })
-            .collect();
+        let uri = doc.uri();
+        let mut completions = Vec::with_capacity(items.len());
+        for mut item in items {
+            let edit_range = text_edit_range(&item);
+            let insert_text = insert_text_of(&mut item).and_then(|text| docs.admit_whole(text));
+            let replace_range = match (&insert_text, edit_range) {
+                (Some(_), Some(range)) => Some(ctx.normalize_range(uri, range).await),
+                _ => None,
+            };
+            completions.push(Completion {
+                additional_edits: has_additional_edits(&item),
+                label: item.label,
+                kind: item.kind.map(lsp_kind_to_u32),
+                detail: item.detail.and_then(|detail| docs.admit_text(detail)),
+                insert_text,
+                replace_range,
+                documentation: docs.admit(item.documentation),
+            });
+        }
+        let items = completions;
 
         Ok(CompletionsResult {
             items,
