@@ -9,6 +9,7 @@ use lsp_types::FileChangeType;
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::sweep::Recipient;
 use super::*;
 use crate::bridge::WorkspaceRoots;
 use crate::util::lock_std;
@@ -542,7 +543,7 @@ async fn a_wedged_connection_is_lost_at_its_queue_bound_and_delays_no_flush() {
         engine
             .plans
             .iter()
-            .any(|(_, plan)| plan.cause == SweepCause::Lost && plan.since_of(wedged).is_some())
+            .any(|(_, plan)| plan.cause() == SweepCause::Lost && plan.since_of(wedged).is_some())
     );
     let started = Instant::now();
     let (done, flushed) = oneshot::channel();
@@ -690,7 +691,7 @@ async fn a_source_that_cannot_start_leaves_every_root_to_sweeps() {
         engine
             .plans
             .iter()
-            .filter(|(_, plan)| plan.cause == SweepCause::Partial)
+            .filter(|(_, plan)| plan.cause() == SweepCause::Partial)
             .count(),
         1
     );
@@ -710,7 +711,7 @@ async fn a_sweep_of_an_unwatched_root_reports_a_known_file_that_is_gone() {
     // Only the Partial sweep: the registration's own does not look for deletions.
     engine
         .plans
-        .retain(|(_, plan)| plan.cause == SweepCause::Partial);
+        .retain(|(_, plan)| plan.cause() == SweepCause::Partial);
     tokio::time::advance(PARTIAL_PERIOD).await;
     engine.start_sweep();
     let done = finished(&mut engine.running).await;
@@ -744,7 +745,7 @@ fn planned(engine: &Engine) -> Vec<(SweepCause, &Path)> {
     engine
         .plans
         .iter()
-        .map(|(_, plan)| (plan.cause, plan.root.as_path()))
+        .map(|(_, plan)| (plan.cause(), plan.root()))
         .collect()
 }
 
@@ -943,9 +944,9 @@ async fn the_next_partial_sweep_looks_back_to_where_the_last_one_began() {
     let (_, next) = engine
         .plans
         .iter()
-        .find(|(_, plan)| plan.cause == SweepCause::Partial)
+        .find(|(_, plan)| plan.cause() == SweepCause::Partial)
         .expect("the next sweep");
-    assert!(next.since <= before, "{:?} > {before:?}", next.since);
+    assert!(next.since() <= before, "{:?} > {before:?}", next.since());
 }
 
 #[cfg(unix)]
@@ -1026,12 +1027,7 @@ async fn a_failed_cut_delivery_lists_that_directory_again() {
     engine.plans.clear();
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::new(
-            SweepCause::Cut,
-            new.clone(),
-            Audience::All,
-            SystemTime::UNIX_EPOCH,
-        ),
+        SweepPlan::cut(new.clone(), CutAudience::All, BTreeMap::new()),
     );
 
     run_next_sweep(&mut engine).await;
@@ -1039,9 +1035,10 @@ async fn a_failed_cut_delivery_lists_that_directory_again() {
     let planned: Vec<_> = engine
         .plans
         .iter()
-        .map(|(_, plan)| (plan.cause, plan.root.clone(), plan.audience.clone()))
+        .map(|(_, plan)| (plan.cause(), plan.root().to_path_buf(), plan.recipients()))
         .collect();
-    assert_eq!(planned, [(SweepCause::Cut, new, Audience::One(connection))]);
+    let told = vec![(Recipient::One(connection), SystemTime::UNIX_EPOCH)];
+    assert_eq!(planned, [(SweepCause::Cut, new, told)]);
     run_next_sweep(&mut engine).await;
 
     assert_eq!(names(&received.recv().await.unwrap()), ["a"]);
@@ -1075,7 +1072,7 @@ async fn a_registration_sweep_that_never_ran_is_planned_again() {
 
     let started = registry.started();
     assert!(engine.plans.iter().any(|(_, plan)| {
-        plan.cause == SweepCause::Registered
+        plan.cause() == SweepCause::Registered
             && plan
                 .since_of(connection)
                 .is_some_and(|since| since < started)
@@ -1124,12 +1121,7 @@ async fn a_stopped_lapse_sweep_owes_its_span() {
         );
         engine.plan_sweep(
             Instant::now(),
-            SweepPlan::new(
-                SweepCause::Lost,
-                root.clone(),
-                Audience::One(connection),
-                long_ago,
-            ),
+            SweepPlan::lost(root.clone(), connection, long_ago, Vec::new()),
         );
         if running {
             engine.start_sweep();
@@ -1509,9 +1501,9 @@ async fn a_directory_cut_by_files_has_every_subdirectory_watched() {
     let (_, plan) = engine
         .plans
         .iter()
-        .find(|(_, plan)| plan.cause == SweepCause::Cut)
+        .find(|(_, plan)| plan.cause() == SweepCause::Cut)
         .expect("a cut sweep");
-    assert_eq!(plan.already.len(), MAX_SCANNED_FILES);
+    assert_eq!(plan.already_reported(), MAX_SCANNED_FILES);
     assert!(engine.watched.contains(&new.join("sub")));
 }
 
@@ -1563,12 +1555,7 @@ async fn a_cut_sweep_leaves_a_loss_standing() {
     engine.couriers.get_mut(&connection).unwrap().delivery = lost;
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::new(
-            SweepCause::Cut,
-            new,
-            Audience::One(connection),
-            SystemTime::UNIX_EPOCH,
-        ),
+        SweepPlan::cut(new, CutAudience::One(connection), BTreeMap::new()),
     );
 
     run_next_sweep(&mut engine).await;
@@ -1629,29 +1616,13 @@ async fn sweeps_after_a_loss_are_spaced_and_registrations_are_not() {
     engine.reconcile().await;
     engine.plans.clear();
     let before = Instant::now();
-    engine.plan_sweep(
-        before,
-        SweepPlan::new(
-            SweepCause::Rescan,
-            root.clone(),
-            Audience::All,
-            SystemTime::now(),
-        ),
-    );
+    engine.plan_sweep(before, SweepPlan::rescan(root.clone(), SystemTime::now()));
     run_next_sweep(&mut engine).await;
     let not_before = engine.not_before[&root];
     assert!(not_before >= before + SWEEP_SPACING, "{not_before:?}");
 
     let now = Instant::now();
-    engine.plan_sweep(
-        now,
-        SweepPlan::new(
-            SweepCause::Rescan,
-            root.clone(),
-            Audience::All,
-            SystemTime::now(),
-        ),
-    );
+    engine.plan_sweep(now, SweepPlan::rescan(root.clone(), SystemTime::now()));
     assert_eq!(engine.sweep_due(), Some(not_before.max(now)));
     engine.plan_sweep(
         now,
@@ -1659,7 +1630,7 @@ async fn sweeps_after_a_loss_are_spaced_and_registrations_are_not() {
     );
     assert_eq!(engine.sweep_due(), Some(now));
     let (index, _) = engine.next_sweep().unwrap();
-    assert_eq!(engine.plans[index].1.cause, SweepCause::Registered);
+    assert_eq!(engine.plans[index].1.cause(), SweepCause::Registered);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1672,7 +1643,7 @@ async fn a_partially_watched_root_is_swept_every_two_minutes() {
     engine.mark_partial(&root);
 
     let (due, plan) = &engine.plans[0];
-    assert_eq!(plan.cause, SweepCause::Partial);
+    assert_eq!(plan.cause(), SweepCause::Partial);
     assert_eq!(*due, now + PARTIAL_PERIOD);
     assert_eq!(PARTIAL_PERIOD, Duration::from_mins(2));
 }

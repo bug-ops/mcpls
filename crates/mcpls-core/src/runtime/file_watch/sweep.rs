@@ -37,12 +37,6 @@ pub enum SweepCause {
 }
 
 impl SweepCause {
-    /// Whether files already reported with the same modification time are
-    /// left out: not when the receiver may never have been told of them.
-    const fn deduplicates(self) -> bool {
-        matches!(self, Self::Rescan | Self::Partial | Self::Cut)
-    }
-
     /// Whether a sweep stopped before it ran or finished leaves its span owed
     /// to the connections it served.
     pub const fn owes_when_stopped(self) -> bool {
@@ -68,11 +62,6 @@ impl RegisteredSince {
             .map(|(connection, since)| (*connection, *since))
     }
 
-    #[cfg(test)]
-    pub fn get(&self, connection: ConnectionId) -> Option<SystemTime> {
-        self.0.get(&connection).copied()
-    }
-
     fn merge(&mut self, other: Self) {
         for (connection, since) in other.0 {
             self.0
@@ -81,113 +70,311 @@ impl RegisteredSince {
                 .or_insert(since);
         }
     }
+
+    /// The earliest start.
+    fn earliest(&self) -> SystemTime {
+        self.0
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    }
 }
 
-/// Who a sweep tells.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Audience {
+/// Who a [`SweepCause::Cut`] sweep tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutAudience {
     /// Every connection that wants the changes.
     All,
+    /// The one whose delivery of the listing failed.
     One(ConnectionId),
-    /// Each connection with its own start; see [`SweepPlan::registered`].
-    Each(RegisteredSince),
 }
 
-impl Audience {
-    /// Whether sweeps for the two can be one walk.
-    fn merges_with(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::All, Self::All) | (Self::Each(_), Self::Each(_)) => true,
-            (Self::One(a), Self::One(b)) => a == b,
-            _ => false,
-        }
-    }
+/// Whom a sweep tells of what it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recipient {
+    /// Every connection that wants the changes.
+    Every,
+    One(ConnectionId),
+}
 
-    /// Drops the connections not in `live`; `false` when no one is left.
-    pub fn retain_live(&mut self, live: &HashSet<ConnectionId>) -> bool {
+impl Recipient {
+    /// The connection named, `None` for every one: the shape of the engine's
+    /// `only` parameters.
+    pub const fn only(self) -> Option<ConnectionId> {
         match self {
-            Self::All => true,
-            Self::One(connection) => live.contains(connection),
-            Self::Each(each) => {
-                each.0.retain(|connection, _| live.contains(connection));
-                !each.0.is_empty()
-            }
+            Self::Every => None,
+            Self::One(connection) => Some(connection),
         }
     }
+}
+
+/// What one sweep looks for and whom it tells; each cause carries only what it
+/// uses, so no pairing the sweeps do not make can be built.
+#[derive(Debug)]
+pub enum SweepKind {
+    /// Events were lost somewhere below the root.
+    Rescan { since: SystemTime },
+    /// A notification to `connection` failed; `suspects` are paths whose
+    /// deletion may have gone untold, checked besides the known files.
+    Lost {
+        connection: ConnectionId,
+        since: SystemTime,
+        suspects: Vec<PathBuf>,
+    },
+    /// The first sweep of each connection, from its own start.
+    Registered(RegisteredSince),
+    /// The root is not watched whole.
+    Partial { since: SystemTime },
+    /// A directory that appeared; `already` holds the files its listing
+    /// reported, with the modification time they had.
+    Cut {
+        audience: CutAudience,
+        already: BTreeMap<PathBuf, SystemTime>,
+    },
 }
 
 /// What one sweep looks at.
 #[derive(Debug)]
 pub struct SweepPlan {
-    pub cause: SweepCause,
-    pub root: PathBuf,
-    pub audience: Audience,
-    /// Files modified before this are not news; for [`Audience::Each`] the
-    /// earliest of its starts.
-    pub since: SystemTime,
-    /// Paths whose deletion may have gone untold, checked besides the known.
-    pub suspects: Vec<PathBuf>,
-    /// Files already reported, with the modification time they had.
-    pub already: BTreeMap<PathBuf, SystemTime>,
+    root: PathBuf,
+    kind: SweepKind,
 }
 
 impl SweepPlan {
-    pub const fn new(
-        cause: SweepCause,
+    /// A sweep after events were lost below `root`, looking back to `since`.
+    pub const fn rescan(root: PathBuf, since: SystemTime) -> Self {
+        Self {
+            root,
+            kind: SweepKind::Rescan { since },
+        }
+    }
+
+    /// A sweep making up for a failed delivery to `connection`.
+    pub const fn lost(
         root: PathBuf,
-        audience: Audience,
+        connection: ConnectionId,
         since: SystemTime,
+        suspects: Vec<PathBuf>,
     ) -> Self {
         Self {
-            cause,
             root,
-            audience,
-            since,
-            suspects: Vec::new(),
-            already: BTreeMap::new(),
+            kind: SweepKind::Lost {
+                connection,
+                since,
+                suspects,
+            },
         }
     }
 
     /// The first sweep of `root` for `connection`, which looks back to `since`.
     pub fn registered(root: PathBuf, connection: ConnectionId, since: SystemTime) -> Self {
         let each = RegisteredSince(HashMap::from([(connection, since)]));
-        Self::new(SweepCause::Registered, root, Audience::Each(each), since)
+        Self {
+            root,
+            kind: SweepKind::Registered(each),
+        }
+    }
+
+    /// The sweep of a root that is not watched whole.
+    pub const fn partial(root: PathBuf, since: SystemTime) -> Self {
+        Self {
+            root,
+            kind: SweepKind::Partial { since },
+        }
+    }
+
+    /// The sweep of directory `root` that appeared, which a listing left short.
+    pub const fn cut(
+        root: PathBuf,
+        audience: CutAudience,
+        already: BTreeMap<PathBuf, SystemTime>,
+    ) -> Self {
+        Self {
+            root,
+            kind: SweepKind::Cut { audience, already },
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Why the sweep runs.
+    pub const fn cause(&self) -> SweepCause {
+        match self.kind {
+            SweepKind::Rescan { .. } => SweepCause::Rescan,
+            SweepKind::Lost { .. } => SweepCause::Lost,
+            SweepKind::Registered(_) => SweepCause::Registered,
+            SweepKind::Partial { .. } => SweepCause::Partial,
+            SweepKind::Cut { .. } => SweepCause::Cut,
+        }
+    }
+
+    /// Files modified before this are not news; for a registration sweep the
+    /// earliest of its starts, for a cut one the epoch.
+    pub fn since(&self) -> SystemTime {
+        match &self.kind {
+            SweepKind::Rescan { since }
+            | SweepKind::Lost { since, .. }
+            | SweepKind::Partial { since } => *since,
+            SweepKind::Registered(each) => each.earliest(),
+            SweepKind::Cut { .. } => SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// Whether files already reported with the same modification time are
+    /// left out: not when a single receiver may never have been told of them.
+    const fn deduplicates(&self) -> bool {
+        matches!(
+            self.kind,
+            SweepKind::Rescan { .. }
+                | SweepKind::Partial { .. }
+                | SweepKind::Cut {
+                    audience: CutAudience::All,
+                    ..
+                }
+        )
     }
 
     /// Whether `other` asks for the same walk.
     pub fn absorbs(&self, other: &Self) -> bool {
-        self.cause == other.cause
-            && self.root == other.root
-            && self.audience.merges_with(&other.audience)
+        self.root == other.root
+            && match (&self.kind, &other.kind) {
+                (SweepKind::Rescan { .. }, SweepKind::Rescan { .. })
+                | (SweepKind::Registered(_), SweepKind::Registered(_))
+                | (SweepKind::Partial { .. }, SweepKind::Partial { .. }) => true,
+                (SweepKind::Lost { connection: a, .. }, SweepKind::Lost { connection: b, .. }) => {
+                    a == b
+                }
+                (SweepKind::Cut { audience: a, .. }, SweepKind::Cut { audience: b, .. }) => a == b,
+                _ => false,
+            }
     }
 
     /// Folds `other`, which [`Self::absorbs`], into this plan.
     pub fn absorb(&mut self, other: Self) {
-        self.since = self.since.min(other.since);
-        if let (Audience::Each(mine), Audience::Each(theirs)) = (&mut self.audience, other.audience)
-        {
-            mine.merge(theirs);
-        }
-        self.suspects.extend(other.suspects);
-        self.suspects.truncate(super::MAX_SCANNED_FILES);
-        for (path, modified) in other.already {
-            if self.already.len() >= super::MAX_SCANNED_FILES {
-                break;
+        match (&mut self.kind, other.kind) {
+            (SweepKind::Rescan { since: mine }, SweepKind::Rescan { since })
+            | (SweepKind::Partial { since: mine }, SweepKind::Partial { since }) => {
+                *mine = (*mine).min(since);
             }
-            self.already.entry(path).or_insert(modified);
+            (SweepKind::Registered(mine), SweepKind::Registered(theirs)) => mine.merge(theirs),
+            (
+                SweepKind::Lost {
+                    since: mine,
+                    suspects: mine_suspects,
+                    ..
+                },
+                SweepKind::Lost {
+                    since, suspects, ..
+                },
+            ) => {
+                *mine = (*mine).min(since);
+                mine_suspects.extend(suspects);
+                mine_suspects.truncate(super::MAX_SCANNED_FILES);
+            }
+            (SweepKind::Cut { already: mine, .. }, SweepKind::Cut { already, .. }) => {
+                for (path, modified) in already {
+                    if mine.len() >= super::MAX_SCANNED_FILES {
+                        break;
+                    }
+                    mine.entry(path).or_insert(modified);
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Each connection to tell, `None` standing for every one, with the time
-    /// its news starts.
-    pub fn recipients(&self) -> Vec<(Option<ConnectionId>, SystemTime)> {
-        match &self.audience {
-            Audience::All => vec![(None, self.since)],
-            Audience::One(connection) => vec![(Some(*connection), self.since)],
-            Audience::Each(each) => each
+    /// Each one to tell, with the time its news starts.
+    pub fn recipients(&self) -> Vec<(Recipient, SystemTime)> {
+        match &self.kind {
+            SweepKind::Rescan { since } | SweepKind::Partial { since } => {
+                vec![(Recipient::Every, *since)]
+            }
+            SweepKind::Lost {
+                connection, since, ..
+            } => vec![(Recipient::One(*connection), *since)],
+            SweepKind::Registered(each) => each
                 .iter()
-                .map(|(connection, since)| (Some(connection), since))
+                .map(|(connection, since)| (Recipient::One(connection), since))
                 .collect(),
+            SweepKind::Cut { audience, .. } => vec![(
+                match audience {
+                    CutAudience::All => Recipient::Every,
+                    CutAudience::One(connection) => Recipient::One(*connection),
+                },
+                SystemTime::UNIX_EPOCH,
+            )],
+        }
+    }
+
+    /// Each named connection the sweep serves, with the time its news starts.
+    pub fn served(&self) -> impl Iterator<Item = (ConnectionId, SystemTime)> {
+        self.recipients()
+            .into_iter()
+            .filter_map(|(recipient, since)| Some((recipient.only()?, since)))
+    }
+
+    /// What a sweep stopped before it finished leaves owed: each connection it
+    /// served, the root and where its news starts.
+    pub fn owed_when_stopped(&self) -> Vec<(ConnectionId, PathBuf, SystemTime)> {
+        if !self.cause().owes_when_stopped() {
+            return Vec::new();
+        }
+        self.served()
+            .map(|(connection, since)| (connection, self.root.clone(), since))
+            .collect()
+    }
+
+    /// Drops the connections not in `live`; `false` when no one is left to
+    /// serve and the plan is not for every connection.
+    pub fn retain_live(&mut self, live: &HashSet<ConnectionId>) -> bool {
+        match &mut self.kind {
+            SweepKind::Rescan { .. }
+            | SweepKind::Partial { .. }
+            | SweepKind::Cut {
+                audience: CutAudience::All,
+                ..
+            } => true,
+            SweepKind::Lost { connection, .. }
+            | SweepKind::Cut {
+                audience: CutAudience::One(connection),
+                ..
+            } => live.contains(connection),
+            SweepKind::Registered(each) => {
+                each.0.retain(|connection, _| live.contains(connection));
+                !each.0.is_empty()
+            }
+        }
+    }
+
+    /// The suspected deletions of a recovery sweep, and the connection it
+    /// serves, taken out of the plan.
+    pub fn take_suspects(&mut self) -> Option<(ConnectionId, Vec<PathBuf>)> {
+        match &mut self.kind {
+            SweepKind::Lost {
+                connection,
+                suspects,
+                ..
+            } => Some((*connection, std::mem::take(suspects))),
+            _ => None,
+        }
+    }
+
+    /// The files a cut sweep leaves out as already reported.
+    const fn already(&self) -> Option<&BTreeMap<PathBuf, SystemTime>> {
+        match &self.kind {
+            SweepKind::Cut { already, .. } => Some(already),
+            _ => None,
+        }
+    }
+
+    /// The paths whose deletion may have gone untold.
+    fn suspects(&self) -> &[PathBuf] {
+        match &self.kind {
+            SweepKind::Lost { suspects, .. } => suspects,
+            _ => &[],
         }
     }
 
@@ -195,11 +382,17 @@ impl SweepPlan {
     /// specifically.
     #[cfg(test)]
     pub fn since_of(&self, connection: ConnectionId) -> Option<SystemTime> {
-        match &self.audience {
-            Audience::All => None,
-            Audience::One(only) => (*only == connection).then_some(self.since),
-            Audience::Each(each) => each.get(connection),
-        }
+        self.recipients()
+            .into_iter()
+            .find_map(|(recipient, since)| {
+                (recipient == Recipient::One(connection)).then_some(since)
+            })
+    }
+
+    /// The files a cut sweep leaves out as already reported.
+    #[cfg(test)]
+    pub fn already_reported(&self) -> usize {
+        self.already().map_or(0, BTreeMap::len)
     }
 }
 
@@ -270,8 +463,10 @@ fn sweep_at_most(
     let mut outcome = SweepOutcome::default();
     let mut visited = 0_usize;
     let mut path_bytes = 0_usize;
-    let deduplicates = matches!(plan.audience, Audience::All) && plan.cause.deduplicates();
-    let reading = walk(within, &plan.root, |found| {
+    let deduplicates = plan.deduplicates();
+    let since = plan.since();
+    let already = plan.already();
+    let reading = walk(within, plan.root(), |found| {
         if stop.load(Ordering::Relaxed) {
             return ControlFlow::Break(());
         }
@@ -293,8 +488,8 @@ fn sweep_at_most(
                 created,
             } => (path, modified, created),
         };
-        if modified < plan.since
-            || plan.already.get(&path) == Some(&modified)
+        if modified < since
+            || already.is_some_and(|already| already.get(&path) == Some(&modified))
             // A single receiver may never have been told of any of them.
             || (deduplicates && known.get(&path) == Some(&modified))
         {
@@ -311,12 +506,12 @@ fn sweep_at_most(
         debug!("sweep could not read some entries");
         outcome.coverage = SweepCoverage::Unreadable;
     }
-    if plan.cause.recovers_deletions() {
-        let below = known.keys().filter(|path| path.starts_with(&plan.root));
+    if plan.cause().recovers_deletions() {
+        let below = known.keys().filter(|path| path.starts_with(plan.root()));
         let suspects = plan
-            .suspects
+            .suspects()
             .iter()
-            .filter(|path| path.starts_with(&plan.root) && !known.contains_key(*path));
+            .filter(|path| path.starts_with(plan.root()) && !known.contains_key(*path));
         outcome.vanished = below
             .chain(suspects)
             .filter(|path| !stop.load(Ordering::Relaxed) && observe(path) == Observed::Absent)
@@ -336,7 +531,14 @@ mod tests {
     use super::*;
 
     fn plan(root: &std::path::Path, cause: SweepCause, since: SystemTime) -> SweepPlan {
-        SweepPlan::new(cause, root.to_path_buf(), Audience::All, since)
+        let root = root.to_path_buf();
+        match cause {
+            SweepCause::Rescan => SweepPlan::rescan(root, since),
+            SweepCause::Lost => SweepPlan::lost(root, ConnectionId::next(), since, Vec::new()),
+            SweepCause::Registered => SweepPlan::registered(root, ConnectionId::next(), since),
+            SweepCause::Partial => SweepPlan::partial(root, since),
+            SweepCause::Cut => SweepPlan::cut(root, CutAudience::All, BTreeMap::new()),
+        }
     }
 
     #[test]
@@ -472,11 +674,15 @@ mod tests {
                 .modified()
                 .unwrap()
         };
-        let mut cut = plan(dir.path(), SweepCause::Cut, SystemTime::UNIX_EPOCH);
-        cut.audience = Audience::One(ConnectionId::next());
-        cut.already.insert(dir.path().join("a"), modified("a"));
-        cut.already
-            .insert(dir.path().join("b"), SystemTime::UNIX_EPOCH);
+        let already = BTreeMap::from([
+            (dir.path().join("a"), modified("a")),
+            (dir.path().join("b"), SystemTime::UNIX_EPOCH),
+        ]);
+        let cut = SweepPlan::cut(
+            dir.path().to_path_buf(),
+            CutAudience::One(ConnectionId::next()),
+            already,
+        );
 
         let outcome = sweep(&cut, dir.path(), &BTreeMap::new(), &Arc::default());
         let told: Vec<_> = outcome.present.iter().map(|found| &found.path).collect();
@@ -500,13 +706,13 @@ mod tests {
         merged.absorb(next);
         merged.absorb(SweepPlan::registered(root.clone(), a, early));
 
-        assert_eq!(merged.since, early);
+        assert_eq!(merged.since(), early);
         let mut starts = merged.recipients();
         starts.sort_by_key(|(_, since)| *since);
         assert_eq!(starts.len(), 2);
         assert_eq!(merged.since_of(a), Some(early));
         assert_eq!(merged.since_of(b), Some(early));
-        let lost = SweepPlan::new(SweepCause::Lost, root, Audience::One(a), late);
+        let lost = SweepPlan::lost(root, a, late, Vec::new());
         assert!(!merged.absorbs(&lost));
         assert_eq!(lost.since_of(b), None);
     }
@@ -522,14 +728,15 @@ mod tests {
             SystemTime::UNIX_EPOCH,
         ));
 
-        assert!(each.audience.retain_live(&live));
+        assert!(each.retain_live(&live));
         assert_eq!(each.recipients().len(), 1);
-        assert!(!Audience::One(b).retain_live(&live));
-        assert!(Audience::All.retain_live(&live));
-        assert!(
-            !SweepPlan::registered(PathBuf::from("/ws"), b, SystemTime::UNIX_EPOCH)
-                .audience
-                .retain_live(&live)
-        );
+        let root = PathBuf::from("/ws");
+        let lost = |connection| {
+            SweepPlan::lost(root.clone(), connection, SystemTime::UNIX_EPOCH, Vec::new())
+        };
+        assert!(!lost(b).retain_live(&live));
+        assert!(lost(a).retain_live(&live));
+        assert!(SweepPlan::rescan(root.clone(), SystemTime::UNIX_EPOCH).retain_live(&live));
+        assert!(!SweepPlan::registered(root, b, SystemTime::UNIX_EPOCH).retain_live(&live));
     }
 }

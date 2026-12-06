@@ -39,7 +39,7 @@ use self::source::{
     WatchOp, event_channel, is_package_dir,
 };
 use self::sweep::{
-    Audience, MAX_SWEPT_ENTRIES, SweepCause, SweepCoverage, SweepOutcome, SweepPlan, sweep,
+    CutAudience, MAX_SWEPT_ENTRIES, SweepCause, SweepCoverage, SweepOutcome, SweepPlan, sweep,
 };
 use crate::bridge::{ChangeFlush, FileWatchWiring, Translator, try_path_to_uri};
 use crate::config::ServerId;
@@ -835,13 +835,8 @@ impl Engine {
             .into_iter()
             .chain(scanned.truncated_dirs)
         {
-            let mut plan = SweepPlan::new(
-                SweepCause::Cut,
-                dir.clone(),
-                Audience::All,
-                SystemTime::UNIX_EPOCH,
-            );
-            plan.already = scanned.reported.remove(&dir).unwrap_or_default();
+            let already = scanned.reported.remove(&dir).unwrap_or_default();
+            let plan = SweepPlan::cut(dir, CutAudience::All, already);
             self.plan_sweep(Instant::now(), plan);
         }
         scanned
@@ -1071,11 +1066,10 @@ impl Engine {
                 let now = Instant::now();
                 self.plan_sweep(
                     deadline_after(now, SWEEP_SPACING),
-                    SweepPlan::new(
-                        SweepCause::Cut,
+                    SweepPlan::cut(
                         dir.clone(),
-                        Audience::One(loss.connection),
-                        SystemTime::UNIX_EPOCH,
+                        CutAudience::One(loss.connection),
+                        BTreeMap::new(),
                     ),
                 );
                 return;
@@ -1088,13 +1082,7 @@ impl Engine {
         courier.delivery = Delivery::Lost { since };
         let due = Instant::now();
         for root in self.setup.roots.clone() {
-            let mut plan = SweepPlan::new(
-                SweepCause::Lost,
-                root,
-                Audience::One(loss.connection),
-                since,
-            );
-            plan.suspects.clone_from(&loss.deleted);
+            let plan = SweepPlan::lost(root, loss.connection, since, loss.deleted.clone());
             self.plan_sweep(due, plan);
         }
     }
@@ -1109,10 +1097,7 @@ impl Engine {
             .cloned()
             .collect();
         for root in roots {
-            self.plan_sweep(
-                Instant::now(),
-                SweepPlan::new(SweepCause::Rescan, root, Audience::All, since),
-            );
+            self.plan_sweep(Instant::now(), SweepPlan::rescan(root, since));
         }
     }
 
@@ -1137,9 +1122,9 @@ impl Engine {
             .iter()
             .enumerate()
             .map(|(index, (due, plan))| {
-                let spaced = match plan.cause {
+                let spaced = match plan.cause() {
                     SweepCause::Registered | SweepCause::Cut => None,
-                    _ => self.not_before.get(&plan.root),
+                    _ => self.not_before.get(plan.root()),
                 };
                 (
                     index,
@@ -1158,19 +1143,12 @@ impl Engine {
             return;
         };
         let (_, plan) = self.plans.swap_remove(index);
-        let Some(within) = self.root_of(&plan.root).cloned() else {
+        let Some(within) = self.root_of(plan.root()).cloned() else {
             return;
         };
         let known = self.known.snapshot();
         let stop = Arc::clone(&self.stop_sweeps);
-        self.running_owed = if plan.cause.owes_when_stopped() {
-            plan.recipients()
-                .into_iter()
-                .filter_map(|(connection, since)| Some((connection?, plan.root.clone(), since)))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        self.running_owed = plan.owed_when_stopped();
         self.running = Some(tokio::spawn(on_blocking_pool(
             BackgroundTask::FileWatch,
             move || {
@@ -1209,11 +1187,12 @@ impl Engine {
                 return;
             }
         };
-        if plan.cause != SweepCause::Cut {
+        if plan.cause() != SweepCause::Cut {
             let not_before = deadline_after(Instant::now(), spacing(took));
-            self.not_before.insert(plan.root.clone(), not_before);
+            self.not_before
+                .insert(plan.root().to_path_buf(), not_before);
         }
-        if plan.cause == SweepCause::Cut
+        if plan.cause() == SweepCause::Cut
             && outcome.coverage == SweepCoverage::Truncated
             && !std::mem::replace(&mut self.warned_cut, true)
         {
@@ -1227,19 +1206,20 @@ impl Engine {
             self.known.remove(path);
         }
         self.running_owed.clear();
-        if plan.cause == SweepCause::Registered {
+        if plan.cause() == SweepCause::Registered {
             match outcome.coverage {
                 SweepCoverage::Stopped => {}
                 // Its connections stay `First`; the root's partial sweeps look
                 // back to where this one began until the subtree can be read.
-                SweepCoverage::Unreadable => self.mark_partial_since(&plan.root, plan.since),
+                SweepCoverage::Unreadable => self.mark_partial_since(plan.root(), plan.since()),
                 SweepCoverage::Complete | SweepCoverage::Truncated => self.mark_covered(&plan),
             }
         }
         if outcome.coverage == SweepCoverage::Stopped {
             self.keep_suspects(&mut plan);
         }
-        for (connection, since) in plan.recipients() {
+        for (recipient, since) in plan.recipients() {
+            let connection = recipient.only();
             self.settle_delivery(&plan, outcome.coverage, connection, since);
             let present = outcome
                 .present
@@ -1248,7 +1228,7 @@ impl Engine {
             let mut changes: Vec<Change> = present
                 .map(|found| Change {
                     path: found.path.clone(),
-                    kind: found.kind(plan.cause, since),
+                    kind: found.kind(plan.cause(), since),
                 })
                 .collect();
             changes.extend(outcome.vanished.iter().map(|path| Change {
@@ -1256,32 +1236,31 @@ impl Engine {
                 kind: ChangeKind::Deleted,
             }));
             // A failed delivery must look back as far as this sweep did.
-            let redo = if plan.cause == SweepCause::Cut {
-                Redo::Cut(plan.root.clone())
+            let redo = if plan.cause() == SweepCause::Cut {
+                Redo::Cut(plan.root().to_path_buf())
             } else {
                 Redo::Since(since)
             };
             self.report(changes, connection, redo).await;
         }
-        if plan.cause == SweepCause::Partial && self.partial.contains(&plan.root) {
+        if plan.cause() == SweepCause::Partial && self.partial.contains(plan.root()) {
             // From where this walk began: what changed behind it is still news;
             // a walk that missed a subtree looks back as far as the one before.
             let since = match outcome.coverage {
-                SweepCoverage::Unreadable => plan.since,
+                SweepCoverage::Unreadable => plan.since(),
                 _ => earlier_by(began, MARK_SLACK),
             };
-            self.plan_partial(plan.root, since);
+            self.plan_partial(plan.root().to_path_buf(), since);
         }
     }
 
     /// A connection a finished registration sweep served has been told of the
     /// root.
     fn mark_covered(&mut self, plan: &SweepPlan) {
-        for (connection, _) in plan.recipients() {
-            let Some(connection) = connection else {
-                continue;
-            };
-            if let Some(entry) = self.coverage.get_mut(&(connection, plan.root.clone()))
+        for (connection, _) in plan.served() {
+            if let Some(entry) = self
+                .coverage
+                .get_mut(&(connection, plan.root().to_path_buf()))
                 && *entry == RootCoverage::First
             {
                 *entry = RootCoverage::Covered { owed: None };
@@ -1300,7 +1279,7 @@ impl Engine {
         let Some(connection) = connection else {
             return;
         };
-        if coverage != SweepCoverage::Complete || plan.cause == SweepCause::Cut {
+        if coverage != SweepCoverage::Complete || plan.cause() == SweepCause::Cut {
             return;
         }
         if let Some(courier) = self.couriers.get_mut(&connection)
@@ -1313,7 +1292,7 @@ impl Engine {
 
     fn plan_partial(&mut self, root: PathBuf, since: SystemTime) {
         let now = Instant::now();
-        let plan = SweepPlan::new(SweepCause::Partial, root, Audience::All, since);
+        let plan = SweepPlan::partial(root, since);
         self.plan_sweep(deadline_after(now, PARTIAL_PERIOD), plan);
     }
 
@@ -1559,8 +1538,7 @@ impl Engine {
         self.couriers.retain(|id, _| live.contains(id));
         self.coverage.retain(|(id, _), _| live.contains(id));
         self.lapse_deletions.retain(|id, _| live.contains(id));
-        self.plans
-            .retain_mut(|(_, plan)| plan.audience.retain_live(&live));
+        self.plans.retain_mut(|(_, plan)| plan.retain_live(&live));
         let wanting: Vec<Target> = targets
             .into_iter()
             .filter(|target| !target.registry.is_empty())
@@ -1608,8 +1586,7 @@ impl Engine {
         let suspects = self.lapse_deletions.remove(&connection).unwrap_or_default();
         for root in self.setup.roots.clone() {
             let since = self.take_owed(connection, &root, from).unwrap_or(from);
-            let mut plan = SweepPlan::new(SweepCause::Lost, root, Audience::One(connection), since);
-            plan.suspects.clone_from(&suspects);
+            let plan = SweepPlan::lost(root, connection, since, suspects.clone());
             self.plan_sweep(due, plan);
         }
     }
@@ -1671,15 +1648,7 @@ impl Engine {
         let mut owed = std::mem::take(&mut self.running_owed);
         for (_, mut plan) in std::mem::take(&mut self.plans) {
             self.keep_suspects(&mut plan);
-            if plan.cause.owes_when_stopped() {
-                owed.extend(
-                    plan.recipients()
-                        .into_iter()
-                        .filter_map(|(connection, since)| {
-                            Some((connection?, plan.root.clone(), since))
-                        }),
-                );
-            }
+            owed.extend(plan.owed_when_stopped());
         }
         for (connection, root, since) in owed {
             self.owe(connection, root, since);
@@ -1697,14 +1666,15 @@ impl Engine {
     /// Keeps the suspected deletions of a recovery sweep that will not run for
     /// the connection it serves, to be told once it registers again.
     fn keep_suspects(&mut self, plan: &mut SweepPlan) {
-        if let Audience::One(connection) = plan.audience
-            && plan.cause == SweepCause::Lost
-            && self
-                .coverage
-                .keys()
-                .any(|(covered, _)| *covered == connection)
+        let Some((connection, suspects)) = plan.take_suspects() else {
+            return;
+        };
+        if self
+            .coverage
+            .keys()
+            .any(|(covered, _)| *covered == connection)
         {
-            self.keep_lapse_deletions(connection, std::mem::take(&mut plan.suspects));
+            self.keep_lapse_deletions(connection, suspects);
         }
     }
 

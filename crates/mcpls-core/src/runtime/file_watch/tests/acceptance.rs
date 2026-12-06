@@ -266,11 +266,11 @@ fn sweep_over_unreadable_directory_is_not_complete() {
     let Some(locked) = locked_directory(dir.path()) else {
         return;
     };
-    let plan = SweepPlan::new(
-        SweepCause::Lost,
+    let plan = SweepPlan::lost(
         dir.path().to_path_buf(),
-        Audience::All,
+        ConnectionId::next(),
         SystemTime::UNIX_EPOCH,
+        Vec::new(),
     );
 
     let outcome = sweep(&plan, dir.path(), &BTreeMap::new(), &Arc::default());
@@ -301,12 +301,7 @@ async fn loss_stays_standing_after_sweep_over_unreadable_directory() {
     };
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::new(
-            SweepCause::Lost,
-            root.clone(),
-            Audience::One(connection),
-            SystemTime::UNIX_EPOCH,
-        ),
+        SweepPlan::lost(root.clone(), connection, SystemTime::UNIX_EPOCH, Vec::new()),
     );
 
     run_next_sweep(&mut engine).await;

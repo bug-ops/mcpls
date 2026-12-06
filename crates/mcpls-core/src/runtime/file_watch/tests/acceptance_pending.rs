@@ -31,7 +31,7 @@ async fn unreadable_registration_sweep_keeps_connection_first_and_root_partial()
     let (connection, _received) = registered(&fleet, &root, Takes::All);
     engine.reconcile().await;
     let plan = engine.plans.pop().expect("the first sweep").1;
-    assert_eq!(plan.cause, SweepCause::Registered);
+    assert_eq!(plan.cause(), SweepCause::Registered);
 
     engine
         .finish_sweep(Ok(Ok(unreadable_done(plan, SystemTime::now()))))
@@ -53,7 +53,7 @@ async fn unreadable_partial_sweep_keeps_the_previous_since() {
     let (mut engine, _fleet) = driven_engine(&root);
     engine.mark_partial(&root);
     let (_, plan) = engine.plans.pop().expect("the partial sweep");
-    let previous = plan.since;
+    let previous = plan.since();
     engine.last_flush = SystemTime::now() + Duration::from_hours(1);
 
     engine
@@ -63,9 +63,9 @@ async fn unreadable_partial_sweep_keeps_the_previous_since() {
     let (_, next) = engine
         .plans
         .iter()
-        .find(|(_, plan)| plan.cause == SweepCause::Partial)
+        .find(|(_, plan)| plan.cause() == SweepCause::Partial)
         .expect("the next sweep");
-    assert_eq!(next.since, previous);
+    assert_eq!(next.since(), previous);
 }
 
 /// #1088: `Unreadable` is what a permission denial reads as, not `Truncated`.
@@ -82,11 +82,11 @@ fn sweep_over_permission_denied_directory_is_unreadable() {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
         return;
     }
-    let plan = SweepPlan::new(
-        SweepCause::Lost,
+    let plan = SweepPlan::lost(
         dir.path().to_path_buf(),
-        Audience::All,
+        ConnectionId::next(),
         SystemTime::UNIX_EPOCH,
+        Vec::new(),
     );
 
     let outcome = sweep(&plan, dir.path(), &BTreeMap::new(), &Arc::default());
