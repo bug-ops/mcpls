@@ -20,6 +20,10 @@ use crate::util::lock_std;
 /// Longest the probe walks the workspace; past it there is no baseline.
 pub const BASELINE_BUDGET: Duration = Duration::from_secs(1);
 
+/// Longest the spawn waits for the probe: its own budget plus the time to
+/// notice it, so a walk stuck on a hung mount cannot hold the spawn.
+pub const BASELINE_DEADLINE: Duration = Duration::from_millis(1500);
+
 /// Wait after a probe that recorded something, before the server is spawned:
 /// a write in the same clock tick as its fingerprint then happened before the
 /// spawn, and the server reads it.
@@ -113,8 +117,8 @@ impl WatchBaseline {
     }
 }
 
-/// Records the baseline of a workspace's files; blocks. `None` when the walk
-/// passed its bounds.
+/// Records the baseline of a workspace's files; blocks. `None` exactly when the
+/// walk passed its bounds: the workspace is too large to record.
 pub type BaselineProbe = fn(&WorkspaceRoots) -> Option<WatchBaseline>;
 
 /// Whether an earlier connection of the same server registered watchers.
@@ -136,6 +140,7 @@ pub type RegisteredFlag = Arc<AtomicBool>;
 #[derive(Debug, Default)]
 pub struct SpawnHistory {
     latest: StdMutex<Option<RegisteredFlag>>,
+    too_large: AtomicBool,
 }
 
 impl SpawnHistory {
@@ -152,10 +157,17 @@ impl SpawnHistory {
     }
 
     /// Whether the next spawn gets a baseline: not when the previous
-    /// connection of this server never registered a watcher.
+    /// connection of this server never registered a watcher, and not once a
+    /// probe found the workspace too large (it is not probed again for this
+    /// server).
     #[must_use]
     pub fn wants_baseline(&self) -> bool {
-        self.prior() != PriorConnection::NeverRegistered
+        !self.too_large.load(Ordering::Acquire) && self.prior() != PriorConnection::NeverRegistered
+    }
+
+    /// Notes that the workspace passed the probe's bounds or time.
+    pub fn mark_too_large(&self) {
+        self.too_large.store(true, Ordering::Release);
     }
 
     /// Starts the record of a connection about to spawn; its registry sets the

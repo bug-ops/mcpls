@@ -28,8 +28,9 @@ pub enum TokenAge {
 
 /// When a [`LoadBook`] drops open tokens whose work went stale.
 ///
-/// Each variant fixes the [`TokenAge`] it judges by, so a consumer cannot pair
-/// a cadence with the wrong age.
+/// Each variant fixes the [`TokenAge`] it evicts by, so a consumer cannot pair
+/// a cadence with the wrong age. [`LoadBook::stale_at`] is a read and takes the
+/// caller's age.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Eviction {
     /// On every accepted frame, by the token's `begin`: a lost `end` cannot
@@ -236,13 +237,18 @@ impl LoadBook {
                 TokenAge::Refreshed => self.last_activity.unwrap_or(read),
             })
             .filter(|at| is_live(*at)),
-            None => self.latest_live_token(age),
+            None => self.latest_live_on(age),
         };
         latest.and_then(|at| at.checked_add(INDEXING_STALENESS_BOUND))
     }
 
-    /// The most recent time on `age` of a stored token that is still live.
-    pub fn latest_live_token(&self, age: TokenAge) -> Option<Instant> {
+    /// The most recent time of a stored token that is still live on the age
+    /// this book evicts by.
+    pub fn latest_live_token(&self) -> Option<Instant> {
+        self.latest_live_on(self.eviction.age())
+    }
+
+    fn latest_live_on(&self, age: TokenAge) -> Option<Instant> {
         self.open
             .values()
             .map(|times| times.at(age))

@@ -435,7 +435,6 @@ struct Lanes {
 }
 
 /// What the message loop needs to handle inbound messages.
-#[derive(Default)]
 struct InboundState {
     pending_requests: PendingRequests,
     lanes: Option<Lanes>,
@@ -444,7 +443,23 @@ struct InboundState {
     load: Arc<LoadWindow>,
     watches: Option<Arc<WatchRegistry>>,
     /// The loop's own command channel, for replies sent after the loop moved on.
-    commands: Option<mpsc::Sender<ClientCommand>>,
+    commands: mpsc::Sender<ClientCommand>,
+}
+
+#[cfg(test)]
+impl Default for InboundState {
+    /// No lanes or registry, and a command channel nobody reads.
+    fn default() -> Self {
+        Self {
+            pending_requests: PendingRequests::default(),
+            lanes: None,
+            redactions: Arc::default(),
+            settings: None,
+            load: Arc::default(),
+            watches: None,
+            commands: mpsc::channel(1).0,
+        }
+    }
 }
 
 /// Where an inbound notification goes, with the sender that takes it; see
@@ -613,7 +628,7 @@ impl LspClient {
                 settings: Self::shared_settings(&config),
                 load: Arc::clone(&load),
                 watches: watches.clone(),
-                commands: Some(command_tx.clone()),
+                commands: command_tx.clone(),
             },
         ));
 
@@ -1527,12 +1542,11 @@ impl LspClient {
             | InboundMessage::UndecodableFrame => {}
             InboundMessage::Request(request) => {
                 debug!(method = %request.method, id = ?request.id, "Received server request");
-                let deferred =
-                    Self::defer_watch_request(&request, watches.as_deref(), commands.as_ref());
+                let deferred = Self::defer_watch_request(&request, watches.as_deref(), commands);
                 let reply = match deferred {
                     Some(Ok(())) => return Ok(()),
                     Some(Err(error)) => JsonRpcReply::new(request.id, JsonRpcOutcome::Error(error)),
-                    None => Self::server_request_reply(request, settings, watches.as_deref()),
+                    None => Self::server_request_reply(request, settings),
                 };
                 let value = serde_json::to_value(&reply)?;
                 transport.send(&value).await?;
@@ -1599,13 +1613,13 @@ impl LspClient {
 
     /// Hands a watched-file registration change to the registry's worker, which
     /// answers it after installing the change. `None` for any other request,
-    /// or when the loop has no registry or command channel.
+    /// or when the connection has no registry.
     fn defer_watch_request(
         request: &JsonRpcRequest,
         watches: Option<&WatchRegistry>,
-        commands: Option<&mpsc::Sender<ClientCommand>>,
+        commands: &mpsc::Sender<ClientCommand>,
     ) -> Option<std::result::Result<(), JsonRpcError>> {
-        let (watches, commands) = watches.zip(commands)?;
+        let watches = watches?;
         let params = request.params.as_ref();
         let id = request.id.clone();
         match LspRequestMethod::from(request.method.as_str()) {
@@ -1622,17 +1636,9 @@ impl LspClient {
     fn server_request_reply(
         request: JsonRpcRequest,
         settings: Option<&LspSettings>,
-        watches: Option<&WatchRegistry>,
     ) -> JsonRpcReply {
-        let outcome = match (watches, LspRequestMethod::from(request.method.as_str())) {
-            (Some(watches), LspRequestMethod::ClientRegisterCapability) => watches
-                .register(request.params.as_ref())
-                .map(|()| Value::Null),
-            (Some(watches), LspRequestMethod::ClientUnregisterCapability) => watches
-                .unregister(request.params.as_ref())
-                .map(|()| Value::Null),
-            _ => Self::server_request_result(&request.method, request.params.as_ref(), settings),
-        };
+        let outcome =
+            Self::server_request_result(&request.method, request.params.as_ref(), settings);
         JsonRpcReply::new(request.id, outcome.into())
     }
 
@@ -2604,7 +2610,7 @@ mod tests {
     }
 
     fn reply_json(request: JsonRpcRequest) -> Value {
-        serde_json::to_value(LspClient::server_request_reply(request, None, None)).unwrap()
+        serde_json::to_value(LspClient::server_request_reply(request, None)).unwrap()
     }
 
     #[tokio::test]

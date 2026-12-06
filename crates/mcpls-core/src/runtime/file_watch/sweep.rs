@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use tracing::debug;
 
-use super::aggregate::{ChangeKind, Found, Observed, Reading, observe, walk};
+use super::aggregate::{ChangeKind, Found, Gaps, Observed, Reading, observe, walk_noting};
 use crate::lsp::ConnectionId;
 use crate::lsp::watch_baseline::Fingerprint;
 
@@ -441,6 +441,8 @@ pub struct SweepOutcome {
     /// Every directory visited, to be watched where watches are per directory.
     pub directories: Vec<PathBuf>,
     pub coverage: SweepCoverage,
+    /// What an [`SweepCoverage::Unreadable`] sweep could not read.
+    pub gaps: Gaps,
 }
 
 /// Runs `plan` over the file system below the workspace root `within`;
@@ -468,7 +470,8 @@ fn sweep_at_most(
     let deduplicates = plan.deduplicates();
     let since = plan.since();
     let already = plan.already();
-    let reading = walk(within, plan.root(), |found| {
+    let mut gaps = Gaps::default();
+    let reading = walk_noting(within, plan.root(), &mut gaps, |found| {
         if stop.load(Ordering::Relaxed) {
             return ControlFlow::Break(());
         }
@@ -525,6 +528,7 @@ fn sweep_at_most(
     if stop.load(Ordering::Relaxed) {
         outcome.coverage = SweepCoverage::Stopped;
     }
+    outcome.gaps = gaps;
     outcome
 }
 

@@ -32,8 +32,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
 use self::aggregate::{
-    Change, ChangeKind, Found, KnownPaths, MAX_SCANNED_DIRS, MAX_SCANNED_FILES, Pending, classify,
-    is_real_directory, observe, walk,
+    Change, ChangeKind, Found, Gaps, KnownPaths, MAX_GAP_DIRS, MAX_SCANNED_DIRS, MAX_SCANNED_FILES,
+    Pending, Reading, classify, is_real_directory, observe, walk,
 };
 use self::source::{
     EVENT_QUEUE_CAPACITY, EventQueue, EventSink, EventSource, NotifySource, RawEvent, WatchError,
@@ -431,6 +431,8 @@ impl WatchMode {
 /// What the enumeration of the roots sends, per directory watch.
 enum Enumerated {
     Directories(Vec<PathBuf>),
+    /// Part of the root could not be read, so its directories have no watch.
+    Unreadable(PathBuf),
     /// Every directory of the root was sent.
     Finished(PathBuf),
 }
@@ -517,13 +519,79 @@ struct PendingWindow {
     last: Instant,
 }
 
+/// The directories of one root that sweeps cannot read.
+enum RootGaps {
+    /// Each with the start of the first sweep that could not read it.
+    Recorded(BTreeMap<PathBuf, SystemTime>),
+    /// More than [`MAX_GAP_DIRS`]: every unreadable sweep holds the root back.
+    Overflowed,
+}
+
+/// The roots only a slow sweep covers whole.
+#[derive(Default)]
+struct Partial {
+    roots: BTreeSet<PathBuf>,
+    unreadable: BTreeMap<PathBuf, RootGaps>,
+}
+
+/// What the gaps of a sweep change.
+#[derive(Default)]
+struct Noted {
+    /// Every gap was already known, so the sweep missed nothing new.
+    only_known: bool,
+    /// Directories readable again, with when each was first unreadable.
+    reopened: Vec<(PathBuf, SystemTime)>,
+    /// A directory not known before is unreadable.
+    grew: bool,
+}
+
+impl Partial {
+    /// Records the `gaps` of a walk of all of `below`, in `root`, that started
+    /// at `began`.
+    fn note(&mut self, root: &Path, below: &Path, gaps: &Gaps, began: SystemTime) -> Noted {
+        let entry = self
+            .unreadable
+            .entry(root.to_path_buf())
+            .or_insert_with(|| RootGaps::Recorded(BTreeMap::new()));
+        let RootGaps::Recorded(known) = entry else {
+            return Noted::default();
+        };
+        let mut noted = Noted {
+            only_known: !gaps.unplaced
+                && !gaps.dirs.is_empty()
+                && gaps.dirs.iter().all(|dir| known.contains_key(dir)),
+            ..Noted::default()
+        };
+        if !gaps.unplaced {
+            known.retain(|dir, first| {
+                let reopened = dir.starts_with(below)
+                    && !dir.ancestors().any(|above| gaps.dirs.contains(above));
+                if reopened {
+                    noted.reopened.push((dir.clone(), *first));
+                }
+                !reopened
+            });
+        }
+        for dir in &gaps.dirs {
+            if !known.contains_key(dir) {
+                noted.grew = true;
+                known.insert(dir.clone(), began);
+            }
+        }
+        if known.len() > MAX_GAP_DIRS {
+            *entry = RootGaps::Overflowed;
+            noted.only_known = false;
+        }
+        noted
+    }
+}
+
 /// A running source and what depends on it.
 struct ActiveWatch {
     /// Shared with the blocking pool while a watch change runs.
     source: Arc<StdMutex<Box<dyn EventSource>>>,
     mode: ModeState,
-    /// The roots only a slow sweep covers whole.
-    partial: BTreeSet<PathBuf>,
+    partial: Partial,
     pending: Pending,
     window: Option<PendingWindow>,
 }
@@ -533,7 +601,7 @@ impl ActiveWatch {
         Self {
             source: Arc::new(StdMutex::new(source)),
             mode,
-            partial: BTreeSet::new(),
+            partial: Partial::default(),
             pending: Pending::default(),
             window: None,
         }
@@ -571,7 +639,7 @@ enum Watching {
     Stopped,
     /// The source could not start; only sweeps find changes.
     SourceFailed {
-        partial: BTreeSet<PathBuf>,
+        partial: Partial,
     },
     Active(ActiveWatch),
 }
@@ -597,12 +665,12 @@ impl Watching {
     const fn partial(&self) -> Option<&BTreeSet<PathBuf>> {
         match self {
             Self::Stopped => None,
-            Self::SourceFailed { partial } => Some(partial),
-            Self::Active(active) => Some(&active.partial),
+            Self::SourceFailed { partial } => Some(&partial.roots),
+            Self::Active(active) => Some(&active.partial.roots),
         }
     }
 
-    const fn partial_mut(&mut self) -> Option<&mut BTreeSet<PathBuf>> {
+    const fn partial_mut(&mut self) -> Option<&mut Partial> {
         match self {
             Self::Stopped => None,
             Self::SourceFailed { partial } => Some(partial),
@@ -749,7 +817,7 @@ fn enumerate(root: &Path, batches: &mpsc::Sender<Enumerated>, stop: &Arc<AtomicB
             .is_ok()
     };
     let mut ran_out = true;
-    walk(root, root, |found| {
+    let reading = walk(root, root, |found| {
         if stop.load(Ordering::Relaxed) {
             ran_out = false;
             return std::ops::ControlFlow::Break(());
@@ -767,6 +835,9 @@ fn enumerate(root: &Path, batches: &mpsc::Sender<Enumerated>, stop: &Arc<AtomicB
     });
     if ran_out && !stop.load(Ordering::Relaxed) && (batch.is_empty() || send(batch)) {
         // A closed channel means the watch was stopped.
+        if reading == Reading::Unreadable {
+            let _ = batches.blocking_send(Enumerated::Unreadable(root.to_path_buf()));
+        }
         let _ = batches.blocking_send(Enumerated::Finished(root.to_path_buf()));
     }
 }
@@ -1114,6 +1185,11 @@ impl Engine {
                 }
                 return;
             }
+            debug!(
+                round,
+                directories = fresh.len(),
+                "watching directories that appeared"
+            );
             tried.extend(fresh.iter().cloned());
             self.watch_directories(fresh.clone()).await;
             let again: Vec<(PathBuf, PathBuf)> = outermost(fresh)
@@ -1249,14 +1325,14 @@ impl Engine {
 
     /// Answers `request` once its targets sent what was queued before it,
     /// waiting for room in a full queue up to the flush deadline.
-    fn acknowledge(&self, request: FlushRequest) {
+    fn acknowledge(&mut self, request: FlushRequest) {
         let queues: Vec<mpsc::Sender<Parcel>> = request
             .targets
             .iter()
             .filter_map(|target| Some(self.couriers.get(target)?.parcels.clone()))
             .collect();
         let deadline = request.deadline;
-        tokio::spawn(async move {
+        self.deliveries.spawn(async move {
             let marked = async {
                 let mut waits = Vec::with_capacity(queues.len());
                 for queue in queues {
@@ -1429,8 +1505,9 @@ impl Engine {
             self.known.remove(path);
         }
         self.running_owed.clear();
+        let coverage = self.note_gaps(&plan, outcome.coverage, &outcome.gaps, began);
         if plan.cause() == SweepCause::Registered {
-            match outcome.coverage {
+            match coverage {
                 SweepCoverage::Stopped => {}
                 // Its connections stay `First`; the root's partial sweeps look
                 // back to where this one began until the subtree can be read.
@@ -1438,12 +1515,12 @@ impl Engine {
                 SweepCoverage::Complete | SweepCoverage::Truncated => self.mark_covered(&plan),
             }
         }
-        if outcome.coverage == SweepCoverage::Stopped {
+        if coverage == SweepCoverage::Stopped {
             self.keep_suspects(&mut plan);
         }
         for (recipient, since) in plan.recipients() {
             let connection = recipient.only();
-            self.settle_delivery(&plan, outcome.coverage, connection, since);
+            self.settle_delivery(&plan, coverage, connection, since);
             let baseline = self
                 .registry_of(connection)
                 .and_then(|registry| registry.baseline());
@@ -1482,11 +1559,67 @@ impl Engine {
         {
             // From where this walk began: what changed behind it is still news;
             // a walk that missed a subtree looks back as far as the one before.
-            let since = match outcome.coverage {
+            if coverage == SweepCoverage::Complete {
+                self.cover_waiting(plan.root());
+            }
+            let since = match coverage {
                 SweepCoverage::Unreadable => plan.since(),
                 _ => earlier_by(began, MARK_SLACK),
             };
             self.plan_partial(plan.root().to_path_buf(), since);
+        }
+    }
+
+    /// Records what a walk could not read and plans the sweep of what became
+    /// readable; returns the coverage the sweep counts as, which is whole when
+    /// all it missed was unreadable before.
+    fn note_gaps(
+        &mut self,
+        plan: &SweepPlan,
+        coverage: SweepCoverage,
+        gaps: &Gaps,
+        began: SystemTime,
+    ) -> SweepCoverage {
+        if !matches!(
+            coverage,
+            SweepCoverage::Complete | SweepCoverage::Unreadable
+        ) {
+            return coverage;
+        }
+        let Some(root) = self.root_of(plan.root()).cloned() else {
+            return coverage;
+        };
+        let Some(partial) = self.watching.partial_mut() else {
+            return coverage;
+        };
+        let noted = partial.note(&root, plan.root(), gaps, began);
+        if noted.grew {
+            self.mark_partial_since_unless_partial(&root, plan.since());
+        }
+        for (dir, first) in noted.reopened {
+            let plan = SweepPlan::rescan(dir, earlier_by(first, MARK_SLACK));
+            self.plan_sweep(Instant::now(), plan);
+        }
+        if noted.only_known {
+            SweepCoverage::Complete
+        } else {
+            coverage
+        }
+    }
+
+    /// A whole partial sweep of `root` looked back far enough for every
+    /// connection still `First` that has no sweep of its own queued.
+    fn cover_waiting(&mut self, root: &Path) {
+        let queued: HashSet<ConnectionId> = self
+            .plans
+            .iter()
+            .filter(|(_, plan)| plan.cause() == SweepCause::Registered && plan.root() == root)
+            .flat_map(|(_, plan)| plan.served().map(|(connection, _)| connection))
+            .collect();
+        for ((connection, covered), entry) in &mut self.coverage {
+            if covered == root && !queued.contains(connection) && *entry == RootCoverage::First {
+                *entry = RootCoverage::Covered { owed: None };
+            }
         }
     }
 
@@ -1516,7 +1649,8 @@ impl Engine {
     }
 
     /// Forgets the baseline of each connection `plan` served whose first sweeps
-    /// of every root have finished.
+    /// of every root have finished, the catch-ups of the directory walk
+    /// included: those look back over what the baseline covers.
     fn drop_finished_baselines(&self, plan: &SweepPlan) {
         for (connection, _) in plan.served() {
             let covered = self.setup.roots.iter().all(|root| {
@@ -1525,10 +1659,34 @@ impl Engine {
                     Some(RootCoverage::Covered { .. })
                 )
             });
-            if covered && let Some(registry) = self.registry_of(Some(connection)) {
+            if covered
+                && !self.catch_up_pending(connection)
+                && let Some(registry) = self.registry_of(Some(connection))
+            {
                 registry.drop_baseline();
             }
         }
+    }
+
+    /// Whether the directory walk may still plan, or has queued, a sweep of
+    /// `connection`.
+    fn catch_up_pending(&self, connection: ConnectionId) -> bool {
+        let walking = self
+            .watching
+            .per_directory()
+            .and_then(|directories| directories.enumeration.as_ref())
+            .is_some_and(|walk| {
+                !self
+                    .setup
+                    .roots
+                    .iter()
+                    .all(|root| walk.finished.contains(root))
+            });
+        walking
+            || self.plans.iter().any(|(_, plan)| {
+                plan.cause() == SweepCause::Registered
+                    && plan.served().any(|(served, _)| served == connection)
+            })
     }
 
     /// Ends the loss of `connection` that a whole sweep made up for.
@@ -1560,12 +1718,17 @@ impl Engine {
     }
 
     fn mark_partial(&mut self, root: &Path) {
+        self.mark_partial_since_unless_partial(root, self.mark());
+    }
+
+    /// Leaves the look-back of a root already partial as it is.
+    fn mark_partial_since_unless_partial(&mut self, root: &Path, since: SystemTime) {
         if self
             .watching
             .partial()
             .is_some_and(|partial| !partial.contains(root))
         {
-            self.mark_partial_since(root, self.mark());
+            self.mark_partial_since(root, since);
         }
     }
 
@@ -1575,7 +1738,7 @@ impl Engine {
         let Some(partial) = self.watching.partial_mut() else {
             return;
         };
-        if partial.insert(root.to_path_buf()) {
+        if partial.roots.insert(root.to_path_buf()) {
             warn!(
                 "a workspace root is only partially watched; some changes are found by a slow sweep"
             );
@@ -1620,6 +1783,7 @@ impl Engine {
             Some(Enumerated::Directories(directories)) => {
                 self.watch_directories(directories).await;
             }
+            Some(Enumerated::Unreadable(root)) => self.mark_partial(&root),
             Some(Enumerated::Finished(root)) => {
                 if let Some(enumeration) = self
                     .watching
@@ -1867,7 +2031,10 @@ impl Engine {
         let Some(source) = source else {
             warn!("could not start the file watcher; changes are only found by a slow sweep");
             self.watching = Watching::SourceFailed {
-                partial: roots.iter().cloned().collect(),
+                partial: Partial {
+                    roots: roots.iter().cloned().collect(),
+                    ..Partial::default()
+                },
             };
             for root in roots {
                 self.plan_partial(root, self.mark());

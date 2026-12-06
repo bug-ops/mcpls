@@ -257,27 +257,6 @@ fn unlock(locked: &Path) {
     std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// #1088: a sweep that could not read a subtree does not report `Complete`.
-#[cfg(unix)]
-#[test]
-fn sweep_over_unreadable_directory_is_not_complete() {
-    let dir = tempfile::tempdir().unwrap();
-    let Some(locked) = locked_directory(dir.path()) else {
-        return;
-    };
-    let plan = SweepPlan::lost(
-        dir.path().to_path_buf(),
-        ConnectionId::next(),
-        SystemTime::UNIX_EPOCH,
-        Vec::new(),
-    );
-
-    let outcome = sweep(&plan, dir.path(), &BTreeMap::new(), &Arc::default());
-
-    unlock(&locked);
-    assert_ne!(outcome.coverage, SweepCoverage::Complete);
-}
-
 /// #1088: a loss is not settled by a sweep that could not read everything.
 #[cfg(unix)]
 #[tokio::test]

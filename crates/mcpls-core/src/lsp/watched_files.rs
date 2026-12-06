@@ -44,6 +44,20 @@ const MAX_WATCHERS: usize = 512;
 /// request spends it again, so repeating an id cannot buy unbounded work.
 const MAX_PARSED_WATCHERS: usize = 2 * MAX_WATCHERS;
 
+/// Most decoded request bytes waiting in the queue; bounds its memory, which
+/// the reply count alone does not.
+const MAX_QUEUED_COST: usize = 8 * 1024 * 1024;
+
+/// What an item of a request costs on top of its text.
+const ITEM_COST: usize = 64;
+
+/// Longest base URI a queued relative pattern keeps; no real path is longer.
+const MAX_QUEUED_BASE_BYTES: usize = 16 * 1024;
+
+/// Most glob and base URI bytes one queued request keeps, so a trimmed request
+/// always fits an empty queue.
+const MAX_TRIMMED_TEXT: usize = MAX_QUEUED_COST / 2;
+
 /// Longest accepted glob, in bytes.
 const MAX_GLOB_BYTES: usize = 1024;
 
@@ -565,37 +579,61 @@ impl RegistrationPlan {
 /// A request's change, decoded and not applied yet.
 #[derive(Debug)]
 enum Change {
-    Register(Vec<(String, Vec<FileSystemWatcher>)>),
+    Register(Vec<(String, Vec<FileSystemWatcher>)>, RegistrationCoverage),
     Unregister(Vec<String>),
 }
 
 impl Change {
     fn ids(&self) -> Vec<&str> {
         match self {
-            Self::Register(registrations) => {
+            Self::Register(registrations, _) => {
                 registrations.iter().map(|(id, _)| id.as_str()).collect()
             }
             Self::Unregister(ids) => ids.iter().map(String::as_str).collect(),
         }
     }
 
-    /// The change without the ids `later` requests touch again, and those ids.
-    fn split(self, later: &HashSet<String>) -> (Self, HashSet<String>) {
+    /// What the decoded change holds in memory, in bytes, roughly.
+    fn cost(&self) -> usize {
+        match self {
+            Self::Register(registrations, _) => registrations
+                .iter()
+                .map(|(id, watchers)| {
+                    watchers
+                        .iter()
+                        .fold(ITEM_COST.saturating_add(id.len()), |total, watcher| {
+                            let (glob, base) = watcher_text_bytes(watcher);
+                            total
+                                .saturating_add(ITEM_COST)
+                                .saturating_add(glob)
+                                .saturating_add(base)
+                        })
+                })
+                .fold(0, usize::saturating_add),
+            Self::Unregister(ids) => ids
+                .iter()
+                .map(|id| ITEM_COST.saturating_add(id.len()))
+                .fold(0, usize::saturating_add),
+        }
+    }
+
+    /// The change without the ids `later` names, and those ids.
+    fn split(self, later: impl Fn(&str) -> bool) -> (Self, HashSet<String>) {
         let mut superseded = HashSet::new();
         let kept = match self {
-            Self::Register(mut registrations) => {
+            Self::Register(mut registrations, trimmed) => {
                 registrations.retain(|(id, _)| {
-                    let kept = !later.contains(id);
+                    let kept = !later(id);
                     if !kept {
                         superseded.insert(id.clone());
                     }
                     kept
                 });
-                Self::Register(registrations)
+                Self::Register(registrations, trimmed)
             }
             Self::Unregister(mut ids) => {
                 ids.retain(|id| {
-                    let kept = !later.contains(id);
+                    let kept = !later(id);
                     if !kept {
                         superseded.insert(id.clone());
                     }
@@ -605,6 +643,60 @@ impl Change {
             }
         };
         (kept, superseded)
+    }
+}
+
+/// Cuts a decoded registration request down to what applying it could keep, so
+/// a queued job holds little more than the compile's own limits. Reads
+/// [`RegistrationCoverage::Truncated`] when a watcher was cut.
+fn trimmed(mut registrations: Vec<(String, Vec<FileSystemWatcher>)>) -> Change {
+    let mut coverage = RegistrationCoverage::Complete;
+    let mut budget = MAX_PARSED_WATCHERS;
+    let mut text_room = MAX_TRIMMED_TEXT;
+    for (id, watchers) in &mut registrations {
+        shorten_id(id);
+        let received = watchers.len();
+        watchers.truncate(budget);
+        budget = budget.saturating_sub(watchers.len());
+        let mut bytes_room = MAX_TOTAL_GLOB_BYTES;
+        watchers.retain(|watcher| {
+            let (glob, base) = watcher_text_bytes(watcher);
+            let text = glob.saturating_add(base);
+            let kept = glob <= MAX_GLOB_BYTES
+                && glob <= bytes_room
+                && base <= MAX_QUEUED_BASE_BYTES
+                && text <= text_room;
+            if kept {
+                bytes_room = bytes_room.saturating_sub(glob);
+                text_room = text_room.saturating_sub(text);
+            }
+            kept
+        });
+        if watchers.len() < received {
+            coverage = RegistrationCoverage::Truncated;
+        }
+        watchers.shrink_to_fit();
+    }
+    Change::Register(registrations, coverage)
+}
+
+/// Cuts an over-long id to just past the limit, so it is still refused.
+fn shorten_id(id: &mut String) {
+    id.truncate(id.ceil_char_boundary(MAX_REGISTRATION_ID_BYTES.saturating_add(1)));
+    id.shrink_to_fit();
+}
+
+/// The bytes of a watcher's glob and of its base URI.
+fn watcher_text_bytes(watcher: &FileSystemWatcher) -> (usize, usize) {
+    match &watcher.glob_pattern {
+        GlobPattern::Pattern(glob) => (glob.len(), 0),
+        GlobPattern::RelativePattern(relative) => {
+            let base: &str = match &relative.base_uri {
+                BaseUri::WorkspaceFolder(folder) => folder.uri.as_ref(),
+                BaseUri::Uri(uri) => uri.as_ref(),
+            };
+            (relative.pattern.len(), base.len())
+        }
     }
 }
 
@@ -650,16 +742,54 @@ struct Waiting {
 struct Job {
     change: Change,
     reply: Option<Reply>,
+    /// Charged against [`MAX_QUEUED_COST`] while the job waits.
+    cost: usize,
 }
 
 /// Requests waiting to be applied, in arrival order.
 #[derive(Debug, Default)]
 struct Queue {
     jobs: VecDeque<Job>,
+    /// How many queued jobs name each id.
+    ids: HashMap<String, usize>,
+    /// The summed cost of `jobs`.
+    cost: usize,
     /// Requests with a reply still to be sent.
     owed: usize,
     /// Whether a worker is applying the queue.
     draining: bool,
+}
+
+impl Queue {
+    fn push(&mut self, job: Job) {
+        for id in job.change.ids() {
+            let count = self.ids.entry(id.to_owned()).or_default();
+            *count = count.saturating_add(1);
+        }
+        self.cost = self.cost.saturating_add(job.cost);
+        self.jobs.push_back(job);
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        let job = self.jobs.pop_front()?;
+        for id in job.change.ids() {
+            if let Some(count) = self.ids.get_mut(id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.ids.remove(id);
+                }
+            }
+        }
+        self.cost = self.cost.saturating_sub(job.cost);
+        Some(job)
+    }
+
+    fn clear(&mut self) {
+        self.jobs.clear();
+        self.ids.clear();
+        self.cost = 0;
+        self.owed = 0;
+    }
 }
 
 /// What a registry's readers, the reader loop and the worker share.
@@ -688,7 +818,10 @@ struct DrainGuard<'a>(&'a StdMutex<Queue>);
 
 impl Drop for DrainGuard<'_> {
     fn drop(&mut self) {
-        lock_std(self.0).draining = false;
+        // A normal exit already ended the turn; resetting again could clear a newer worker's.
+        if std::thread::panicking() {
+            lock_std(self.0).draining = false;
+        }
     }
 }
 
@@ -697,30 +830,22 @@ impl Shared {
         lock_std(&self.state).closed
     }
 
+    #[cfg(test)]
     fn next_job(&self) -> Option<Job> {
-        lock_std(&self.queue).jobs.pop_front()
+        lock_std(&self.queue).pop()
     }
 
     /// The next job, or `None` after ending the worker's turn atomically.
     fn next_job_or_finish(&self) -> Option<Job> {
         let mut queue = lock_std(&self.queue);
-        let job = queue.jobs.pop_front();
+        let job = queue.pop();
         if job.is_none() {
             queue.draining = false;
         }
         job
     }
 
-    /// The ids that requests still queued touch.
-    fn queued_ids(&self) -> HashSet<String> {
-        lock_std(&self.queue)
-            .jobs
-            .iter()
-            .flat_map(|job| job.change.ids())
-            .map(str::to_owned)
-            .collect()
-    }
-
+    #[cfg(test)]
     /// Applies every queued request, so a synchronous change keeps the order.
     fn apply_queued(&self, held: &MutexGuard<'_, ()>, joint: BuildSet) {
         let mut waiting = Vec::new();
@@ -755,8 +880,11 @@ impl Shared {
         job: Job,
         waiting: &mut Vec<Waiting>,
     ) {
-        let Job { change, reply } = job;
-        let (change, superseded) = change.split(&self.queued_ids());
+        let Job { change, reply, .. } = job;
+        let (change, superseded) = {
+            let queue = lock_std(&self.queue);
+            change.split(|id| queue.ids.contains_key(id))
+        };
         let installed: Vec<String> = change.ids().into_iter().map(str::to_owned).collect();
         let applied = if installed.is_empty() && !superseded.is_empty() {
             Applied::Done
@@ -794,7 +922,9 @@ impl Shared {
 
     fn apply(&self, _held: &MutexGuard<'_, ()>, joint: BuildSet, change: Change) -> Applied {
         match change {
-            Change::Register(registrations) => self.apply_register(joint, registrations),
+            Change::Register(registrations, trimmed) => {
+                self.apply_register(joint, registrations, trimmed)
+            }
             Change::Unregister(ids) => self.apply_unregister(ids),
         }
     }
@@ -803,6 +933,7 @@ impl Shared {
         &self,
         joint: BuildSet,
         registrations: Vec<(String, Vec<FileSystemWatcher>)>,
+        trimmed: RegistrationCoverage,
     ) -> Applied {
         if registrations.is_empty() {
             return Applied::Done;
@@ -840,7 +971,7 @@ impl Shared {
                 None => state.registrations.remove(&id),
             };
         }
-        if plan.coverage == RegistrationCoverage::Truncated {
+        if [plan.coverage, trimmed].contains(&RegistrationCoverage::Truncated) {
             state.coverage = RegistrationCoverage::Truncated;
         }
         state.note_lapse(had_watchers);
@@ -930,6 +1061,7 @@ impl WatchRegistry {
         }
     }
 
+    #[cfg(test)]
     /// Records the watched-file registrations of a `client/registerCapability`
     /// request; other methods are ignored. Past a bound the rest is dropped
     /// and the coverage reads [`RegistrationCoverage::Truncated`]; a glob that
@@ -944,11 +1076,12 @@ impl WatchRegistry {
     pub fn register(&self, params: Option<&Value>) -> Result<(), JsonRpcError> {
         let decoded = decode_registrations(params)?;
         if !decoded.is_empty() {
-            self.apply_now(Change::Register(decoded));
+            self.apply_now(Change::Register(decoded, RegistrationCoverage::Complete));
         }
         Ok(())
     }
 
+    #[cfg(test)]
     /// Drops the registrations a `client/unregisterCapability` request names;
     /// an unknown id changes nothing. Installs the result before returning.
     ///
@@ -960,15 +1093,16 @@ impl WatchRegistry {
         Ok(())
     }
 
-    /// Like [`Self::register`], but compiles on the blocking pool in request
+    /// Like the synchronous `register` tests use, but compiles on the blocking pool in request
     /// order, and answers request `id` through `commands` only after a
     /// snapshot holding its effect is installed.
     ///
     /// # Errors
     ///
     /// `-32602` when the params do not decode, and `-32603` when
-    /// [`MAX_OWED_REPLIES`] replies are already owed; the caller answers at
-    /// once then, and nothing is queued.
+    /// [`MAX_OWED_REPLIES`] replies are already owed or the queued requests
+    /// hold [`MAX_QUEUED_COST`] bytes; the caller answers at once then, and
+    /// nothing is queued.
     pub(crate) fn register_deferred(
         &self,
         params: Option<&Value>,
@@ -976,10 +1110,10 @@ impl WatchRegistry {
         commands: &mpsc::Sender<ClientCommand>,
     ) -> Result<(), JsonRpcError> {
         let decoded = decode_registrations(params)?;
-        self.defer(Change::Register(decoded), id, commands)
+        self.defer(trimmed(decoded), id, commands)
     }
 
-    /// The deferred form of [`Self::unregister`]; see [`Self::register_deferred`].
+    /// The deferred form of an unregistration; see [`Self::register_deferred`].
     ///
     /// # Errors
     ///
@@ -990,10 +1124,12 @@ impl WatchRegistry {
         id: RequestId,
         commands: &mpsc::Sender<ClientCommand>,
     ) -> Result<(), JsonRpcError> {
-        let ids = decode_unregistrations(params)?;
+        let mut ids = decode_unregistrations(params)?;
+        ids.iter_mut().for_each(shorten_id);
         self.defer(Change::Unregister(ids), id, commands)
     }
 
+    #[cfg(test)]
     fn apply_now(&self, change: Change) {
         let held = lock_std(&self.shared.changing);
         self.shared.apply_queued(&held, self.joint);
@@ -1006,21 +1142,23 @@ impl WatchRegistry {
         id: RequestId,
         commands: &mpsc::Sender<ClientCommand>,
     ) -> Result<(), JsonRpcError> {
+        let cost = change.cost();
         let start_worker = {
             let mut queue = lock_std(&self.shared.queue);
-            if queue.owed >= MAX_OWED_REPLIES {
+            if queue.owed >= MAX_OWED_REPLIES || queue.cost.saturating_add(cost) > MAX_QUEUED_COST {
                 return Err(JsonRpcError::new(
                     ErrorCodes::InternalError,
                     "too many registration requests are pending",
                 ));
             }
             queue.owed = queue.owed.saturating_add(1);
-            queue.jobs.push_back(Job {
+            queue.push(Job {
                 change,
                 reply: Some(Reply {
                     id,
                     commands: commands.clone(),
                 }),
+                cost,
             });
             !std::mem::replace(&mut queue.draining, true)
         };
@@ -1047,9 +1185,7 @@ impl WatchRegistry {
             state.publish();
         }
         {
-            let mut queue = lock_std(&self.shared.queue);
-            queue.jobs.clear();
-            queue.owed = 0;
+            lock_std(&self.shared.queue).clear();
         }
         self.shared.signal.raise();
     }
@@ -1957,5 +2093,167 @@ mod tests {
         }
         assert_eq!(COMPILES.load(Ordering::SeqCst), 1);
         assert!(!changed(&registry, "x.a1"));
+    }
+
+    #[tokio::test]
+    async fn requests_over_the_queue_budget_are_refused_and_the_budget_frees_up() {
+        let registry = registry();
+        let (commands, mut sent) = mpsc::channel(8);
+        let id = "i".repeat(MAX_REGISTRATION_ID_BYTES);
+        let entry = json!({"id": id, "method": DID_CHANGE_WATCHED_FILES});
+        let count = MAX_QUEUED_COST / MAX_REGISTRATION_ID_BYTES;
+        let huge = json!({"unregisterations": vec![entry; count]});
+
+        let refused = registry
+            .unregister_deferred(Some(&huge), RequestId::Number(1), &commands)
+            .unwrap_err();
+
+        assert_eq!(refused.code, -32603);
+        assert!(sent.try_recv().is_err());
+        assert_eq!(lock_std(&registry.shared.queue).cost, 0);
+        registry
+            .register_deferred(
+                Some(&registration("a", &[json!("**/*.go")])),
+                RequestId::Number(2),
+                &commands,
+            )
+            .unwrap();
+        assert!(sent.recv().await.is_some());
+        assert!(changed(&registry, "x.go"));
+    }
+
+    #[tokio::test]
+    async fn an_oversized_registration_is_trimmed_in_the_queue_and_reads_truncated() {
+        let registry = registry();
+        let (commands, mut sent) = mpsc::channel(8);
+        let mut globs = vec![json!("a".repeat(MAX_QUEUED_COST))];
+        globs.extend(vec![json!("**/*.go"); 4 * MAX_PARSED_WATCHERS]);
+        let blocked = lock_std(&registry.shared.changing);
+
+        registry
+            .register_deferred(
+                Some(&registration("a", &globs)),
+                RequestId::Number(1),
+                &commands,
+            )
+            .unwrap();
+        // The worker may already have popped the job, so read what it would cost.
+        let queued = trimmed(decode_registrations(Some(&registration("a", &globs))).unwrap());
+        drop(blocked);
+
+        assert!(queued.cost() <= MAX_PARSED_WATCHERS * ITEM_COST + MAX_TOTAL_GLOB_BYTES);
+        assert!(sent.recv().await.is_some());
+        assert_eq!(registry.coverage(), RegistrationCoverage::Truncated);
+        assert!(changed(&registry, "x.go"));
+    }
+
+    #[tokio::test]
+    async fn the_largest_trimmable_request_fits_an_empty_queue() {
+        let prefix = "file:///ws/";
+        let base = format!(
+            "{prefix}{}",
+            "b".repeat(MAX_QUEUED_BASE_BYTES - prefix.len())
+        );
+        let watchers = |pattern: String, count: usize| {
+            vec![json!({"baseUri": base, "pattern": pattern}); count]
+        };
+        let one = registration("a", &watchers("*".to_owned(), MAX_PARSED_WATCHERS));
+        let per_registration = MAX_TOTAL_GLOB_BYTES / MAX_GLOB_BYTES;
+        let many: Vec<Value> = (0..MAX_PARSED_WATCHERS / per_registration)
+            .map(|id| {
+                let globs = watchers("a".repeat(MAX_GLOB_BYTES), per_registration);
+                registration(&id.to_string(), &globs)["registrations"][0].clone()
+            })
+            .collect();
+
+        for params in [one, json!({ "registrations": many })] {
+            let cost = trimmed(decode_registrations(Some(&params)).unwrap()).cost();
+            let registry = registry();
+            let (commands, mut sent) = mpsc::channel(8);
+
+            registry
+                .register_deferred(Some(&params), RequestId::Number(1), &commands)
+                .unwrap();
+
+            assert!(cost <= MAX_QUEUED_COST, "{cost}");
+            assert!(sent.recv().await.is_some());
+            assert_eq!(registry.coverage(), RegistrationCoverage::Truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_deferred_path_reads_truncated_like_the_synchronous_one() {
+        let long = "a".repeat(MAX_GLOB_BYTES + 1);
+        let cases = [
+            registration("a", &[json!(long), json!("**/*.go")]),
+            registration(&"i".repeat(MAX_REGISTRATION_ID_BYTES + 9), &[json!("**/*")]),
+            registration("a", &vec![json!("**/*.go"); MAX_PARSED_WATCHERS + 1]),
+            registration("a", &[json!("**/*.go")]),
+        ];
+        for params in cases {
+            let immediate = registry();
+            immediate.register(Some(&params)).unwrap();
+            let deferred = registry();
+            let (commands, mut sent) = mpsc::channel(8);
+            deferred
+                .register_deferred(Some(&params), RequestId::Number(1), &commands)
+                .unwrap();
+
+            assert!(sent.recv().await.is_some());
+            assert_eq!(deferred.coverage(), immediate.coverage());
+            assert_eq!(changed(&deferred, "x.go"), changed(&immediate, "x.go"));
+        }
+    }
+
+    #[test]
+    fn the_drain_guard_ends_the_turn_only_on_unwind() {
+        let queue = StdMutex::new(Queue {
+            draining: true,
+            ..Queue::default()
+        });
+
+        drop(DrainGuard(&queue));
+        assert!(lock_std(&queue).draining);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _turn = DrainGuard(&queue);
+            panic!("compile failed");
+        }));
+        assert!(unwound.is_err());
+        assert!(!lock_std(&queue).draining);
+    }
+
+    #[tokio::test]
+    async fn queue_accounting_returns_to_zero_after_many_id_heavy_jobs() {
+        let registry = registry();
+        let (commands, mut sent) = mpsc::channel(MAX_OWED_REPLIES + 1);
+        let blocked = lock_std(&registry.shared.changing);
+        for number in 0..MAX_OWED_REPLIES {
+            let ids: Vec<String> = (0..16).map(|id| format!("{number}-{id}")).collect();
+            let unregister = json!({"unregisterations": ids
+                .iter()
+                .map(|id| json!({"id": id, "method": DID_CHANGE_WATCHED_FILES}))
+                .collect::<Vec<_>>()});
+            registry
+                .unregister_deferred(
+                    Some(&unregister),
+                    RequestId::Number(i64::try_from(number).unwrap()),
+                    &commands,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            lock_std(&registry.shared.queue).ids.len(),
+            MAX_OWED_REPLIES * 16
+        );
+        drop(blocked);
+
+        for _ in 0..MAX_OWED_REPLIES {
+            assert!(sent.recv().await.is_some());
+        }
+        let queue = lock_std(&registry.shared.queue);
+        assert!(queue.ids.is_empty());
+        assert_eq!(queue.cost, 0);
+        assert_eq!(queue.owed, 0);
     }
 }

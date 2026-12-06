@@ -7,7 +7,7 @@ use lsp_types::ProgressToken;
 use proptest::prelude::*;
 use tokio::time::Instant;
 
-use super::{Eviction, INDEXING_STALENESS_BOUND, LoadBook, TokenAge};
+use super::{Eviction, INDEXING_STALENESS_BOUND, LoadBook};
 use crate::lsp::types::{PROGRESS_OPEN_CAP, ProgressKind, ServerStatusReading};
 
 /// One frame of a connection: progress of one of a few tokens, or a status.
@@ -122,5 +122,5 @@ async fn at_cap_keeps_stale_tokens_below_the_cap_on_any_frame() {
     book.observe_progress(&ProgressToken::Int(2), ProgressKind::End, Instant::now());
 
     assert!(book.open_tokens().contains(&ProgressToken::Int(1)));
-    assert!(book.latest_live_token(TokenAge::Refreshed).is_none());
+    assert!(book.latest_live_token().is_none());
 }

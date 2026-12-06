@@ -460,6 +460,7 @@ fn directory_watches_leave_skipped_and_package_contents_out() {
     while let Ok(sent) = received.try_recv() {
         match sent {
             Enumerated::Directories(batch) => watched.extend(batch),
+            Enumerated::Unreadable(root) => panic!("unreadable: {}", root.display()),
             Enumerated::Finished(root) => finished.push(root),
         }
     }
@@ -1733,6 +1734,7 @@ mod acceptance_pending;
 #[cfg(target_os = "linux")]
 #[path = "linux_tests.rs"]
 mod linux_tests;
+mod review_fixes;
 mod state_machine;
 
 #[cfg(unix)]

@@ -1,7 +1,7 @@
 //! Coalescing of events per path, the bounded record of files already
 //! reported, and the classification of what an event left on disk.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
@@ -358,11 +358,59 @@ impl Reading {
     /// Whether an entry that failed with `error` leaves the reading short; an
     /// entry that vanished does not.
     fn after(self, error: Option<&std::io::Error>) -> Self {
-        if error.is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+        // `NotADirectory`: a directory swapped for a file while it was walked.
+        if error.is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        }) {
             self
         } else {
             Self::Unreadable
         }
+    }
+}
+
+/// Most unreadable directories remembered by name.
+pub const MAX_GAP_DIRS: usize = 1024;
+
+/// Where a walk could not read.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Gaps {
+    /// The directories, at most one past [`MAX_GAP_DIRS`].
+    pub dirs: BTreeSet<PathBuf>,
+    /// Whether a failure named no place.
+    pub unplaced: bool,
+}
+
+impl Gaps {
+    /// Notes a failure at `path`: the directory itself, or the one holding it.
+    fn note(&mut self, path: Option<&Path>) {
+        let directory = path.and_then(|path| {
+            if std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir()) {
+                Some(path)
+            } else {
+                path.parent()
+            }
+        });
+        match directory {
+            Some(directory) if self.dirs.len() <= MAX_GAP_DIRS => {
+                self.dirs.insert(directory.to_path_buf());
+            }
+            Some(_) => {}
+            None => self.unplaced = true,
+        }
+    }
+}
+
+fn failed_path(error: &ignore::Error) -> Option<&Path> {
+    match error {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            failed_path(err)
+        }
+        _ => None,
     }
 }
 
@@ -372,6 +420,16 @@ impl Reading {
 pub fn walk(
     root: &Path,
     start: &Path,
+    visit: impl FnMut(Found) -> std::ops::ControlFlow<()>,
+) -> Reading {
+    walk_noting(root, start, &mut Gaps::default(), visit)
+}
+
+/// [`walk`], noting in `gaps` what it could not read.
+pub fn walk_noting(
+    root: &Path,
+    start: &Path,
+    gaps: &mut Gaps,
     mut visit: impl FnMut(Found) -> std::ops::ControlFlow<()>,
 ) -> Reading {
     let mut reading = Reading::Whole;
@@ -393,7 +451,10 @@ pub fn walk(
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                reading = reading.after(error.io_error());
+                if Reading::Whole.after(error.io_error()) == Reading::Unreadable {
+                    reading = Reading::Unreadable;
+                    gaps.note(failed_path(&error));
+                }
                 continue;
             }
         };
@@ -409,7 +470,10 @@ pub fn walk(
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    reading = reading.after(error.io_error());
+                    if Reading::Whole.after(error.io_error()) == Reading::Unreadable {
+                        reading = Reading::Unreadable;
+                        gaps.note(Some(entry.path()));
+                    }
                     continue;
                 }
             };
@@ -434,6 +498,19 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    #[test]
+    fn a_directory_swapped_for_a_file_leaves_the_reading_whole() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::NotADirectory,
+        ] {
+            let error = std::io::Error::from(kind);
+            assert_eq!(Reading::Whole.after(Some(&error)), Reading::Whole);
+        }
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(Reading::Whole.after(Some(&denied)), Reading::Unreadable);
+    }
 
     const NOW: SystemTime = SystemTime::UNIX_EPOCH;
 

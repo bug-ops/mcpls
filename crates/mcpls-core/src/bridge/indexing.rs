@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::load_book::{Eviction, LoadBook, Observed, TokenAge};
+use super::load_book::{Eviction, LoadBook, Observed};
 use crate::config::ServerId;
 use crate::lsp::types::{ProgressKind, ServerStatusReading};
 
@@ -576,7 +576,7 @@ impl IndexingTracker {
         if entry.book.is_full() {
             return IndexingState::Unknown;
         }
-        if entry.book.latest_live_token(TokenAge::Began).is_some() {
+        if entry.book.latest_live_token().is_some() {
             return IndexingState::Loading;
         }
         if entry.book.is_empty() {

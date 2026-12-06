@@ -43,7 +43,9 @@ use crate::lsp::stderr::{EofWait, StderrCapture};
 use crate::lsp::transport::LspTransport;
 use crate::lsp::types::LspNotification;
 use crate::lsp::vetting::UntrustedVetting;
-use crate::lsp::watch_baseline::{BASELINE_SETTLE, BaselineSetup, WatchBaseline};
+use crate::lsp::watch_baseline::{
+    BASELINE_DEADLINE, BASELINE_SETTLE, BaselineSetup, WatchBaseline,
+};
 use crate::lsp::watched_files::{FileWatching, WatchRegistry, WatchSignal};
 use crate::lsp::{
     CONTENT_MODIFIED_RETRY_METHODS, ManagedEnvVar, NotificationInbox, NotificationSink, ParentEnv,
@@ -459,11 +461,16 @@ impl ServerInitConfig {
         }
         let probe = setup.probe();
         let roots = self.workspace_roots().clone();
-        let recorded = on_blocking_pool(BackgroundTask::FileWatch, move || probe(&roots)).await;
-        let baseline = match recorded {
-            Ok(Some(baseline)) if !baseline.is_empty() => baseline,
-            Ok(_) => return None,
-            Err(error) => {
+        let walk = on_blocking_pool(BackgroundTask::FileWatch, move || probe(&roots));
+        let baseline = match tokio::time::timeout(BASELINE_DEADLINE, walk).await {
+            Ok(Ok(Some(baseline))) if !baseline.is_empty() => baseline,
+            Ok(Ok(Some(_))) => return None,
+            Ok(Ok(None)) | Err(_) => {
+                setup.history().mark_too_large();
+                debug!("the workspace could not be recorded in time before the spawn");
+                return None;
+            }
+            Ok(Err(error)) => {
                 debug!(error = %ErrorChain(&error), "could not record the files before the spawn");
                 return None;
             }
@@ -2068,6 +2075,56 @@ mod tests {
 
             config.record_baseline().await;
             assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn test_a_workspace_over_the_bounds_is_not_probed_again() {
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+            fn probe(_: &WorkspaceRoots) -> Option<WatchBaseline> {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            let config = watched_config(probe);
+
+            assert!(config.record_baseline().await.is_none());
+            assert!(config.record_baseline().await.is_none());
+            assert_eq!(CALLS.load(Ordering::SeqCst), usize::from(cfg!(unix)));
+        }
+
+        #[cfg(unix)]
+        #[tokio::test(start_paused = true)]
+        async fn test_a_probe_stuck_past_the_deadline_gives_a_spawn_without_baseline() {
+            static RELEASE: AtomicUsize = AtomicUsize::new(0);
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+            #[expect(clippy::unnecessary_wraps, reason = "the signature of a BaselineProbe")]
+            fn probe(_: &WorkspaceRoots) -> Option<WatchBaseline> {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                // Bounded so that a failing test ends instead of hanging.
+                for _ in 0..2_000 {
+                    if RELEASE.load(Ordering::SeqCst) != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Some(WatchBaseline::default())
+            }
+            let config = watched_config(probe);
+
+            // A running blocking task stops the paused clock from advancing itself.
+            let (recorded, ()) = tokio::join!(config.record_baseline(), async {
+                // The probe's thread starts in real time, so wait for it first.
+                let begun = std::time::Instant::now();
+                while CALLS.load(Ordering::SeqCst) == 0 && begun.elapsed() < BASELINE_DEADLINE {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(BASELINE_DEADLINE + Duration::from_millis(1)).await;
+            });
+            assert!(recorded.is_none());
+            assert_eq!(RELEASE.swap(1, Ordering::SeqCst), 0);
+            assert!(config.record_baseline().await.is_none());
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
         }
 
         #[tokio::test]
