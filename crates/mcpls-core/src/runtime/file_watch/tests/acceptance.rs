@@ -144,12 +144,11 @@ struct RefusingSource {
 
 impl EventSource for RefusingSource {
     fn update(&mut self, ops: Vec<WatchOp>) -> std::result::Result<(), WatchError> {
-        let mut asked = lock_std(&self.asked);
         let mut failed = false;
         for op in ops {
             if let WatchOp::NonRecursive(dir) = op {
                 failed |= dir == self.refused;
-                asked.push(dir);
+                lock_std(&self.asked).push(dir);
             }
         }
         if failed {

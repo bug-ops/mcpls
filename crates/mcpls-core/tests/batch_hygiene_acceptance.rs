@@ -2,6 +2,12 @@
 //! (#1076), the `ring` ban (#1090) and the `assert_matches!` convention
 //! (#1086).
 
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code; a panic is the failure signal"
+)]
+
 use std::path::{Path, PathBuf};
 
 fn workspace_root() -> PathBuf {

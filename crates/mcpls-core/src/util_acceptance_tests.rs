@@ -35,7 +35,7 @@ fn earlier_by_subtracts_a_representable_span_exactly() {
 
     assert_eq!(
         earlier_by(time, Duration::from_secs(40)),
-        SystemTime::UNIX_EPOCH + Duration::from_secs(960)
+        SystemTime::UNIX_EPOCH + Duration::from_mins(16)
     );
 }
 
