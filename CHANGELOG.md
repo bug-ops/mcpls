@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool descriptions, error hints, the skill and the default instructions name only exposed tools, under the configured prefix (#1036, #PR).
 - Servers that register together share one walk of a root, and each hears of changes since its own registration (#1053, #PR).
 - A very large appearing directory is reported once, and all its subdirectories are watched before listing (#1054, #PR).
-- The `ServerStatus` schema description no longer suggests `restart_server` for an unavailable route (#PR).
+- The `ServerStatus` schema description no longer suggests `restart_server` for an unavailable route (#1075).
 
 ### Fixed
 
