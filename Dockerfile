@@ -2,7 +2,7 @@
 # Base images are pinned by multi-arch index digest (amd64 and arm64); Dependabot updates them
 
 # Build stage
-FROM rust:1.100-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS builder
+FROM rust:1.100-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
 
 WORKDIR /app
 
