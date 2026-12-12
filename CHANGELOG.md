@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Require `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. Refresh both lockfiles to replace the yanked Serde 1.0.229 packages with 1.0.230.
+
 ### Added
 
 - `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #1075).
