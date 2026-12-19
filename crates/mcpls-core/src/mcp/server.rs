@@ -6474,10 +6474,17 @@ sleep 0.3
             );
             if code == -32602 {
                 let message = response["error"]["message"].as_str().unwrap_or_default();
-                assert!(
-                    message.starts_with(&format!("invalid params for `{method}`: ")),
-                    "{message:.120}"
-                );
+                if method == "tools/call" {
+                    // rmcp 3.13+ rejects undecodable `tools/call` in
+                    // `RoleServer::validate_peer_request` before
+                    // `on_custom_request` runs.
+                    assert_eq!(message, "invalid parameters for tools/call");
+                } else {
+                    assert!(
+                        message.starts_with(&format!("invalid params for `{method}`: ")),
+                        "{message:.120}"
+                    );
+                }
             }
         }
     }
