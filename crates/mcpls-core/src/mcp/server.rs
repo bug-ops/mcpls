@@ -2090,6 +2090,10 @@ impl ServerHandler for McplsServer {
         })
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "tcc is moved into tool_router.call; clippy misreads rmcp's Peer internals as early-droppable"
+    )]
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
@@ -2114,6 +2118,10 @@ impl ServerHandler for McplsServer {
     /// client must demultiplex by request `id` rather than assume response-before-notification ordering.
     /// Over stdio the replay is flushed on the same stream as the response; over HTTP it goes
     /// to the session's standalone GET stream, not the POST response.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "session holds no lock (only a handle ref and rmcp Peer); clippy misreads Peer internals as early-droppable"
+    )]
     async fn subscribe(
         &self,
         request: SubscribeRequestParams,
@@ -2207,6 +2215,10 @@ impl ServerHandler for McplsServer {
         .await
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "session holds no lock (only a handle ref and rmcp Peer); clippy misreads Peer internals as early-droppable"
+    )]
     async fn unsubscribe(
         &self,
         request: UnsubscribeRequestParams,

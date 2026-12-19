@@ -461,6 +461,10 @@ async fn missing_tools(client: &Client, target: &Target, timeout: Duration) -> R
 }
 
 /// Runs one MCP session, recording its samples and memory readings.
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "client is consumed by close(client); clippy misreads rmcp's RunningService internals as early-droppable"
+)]
 async fn drive(
     transport: (tokio::process::ChildStdout, tokio::process::ChildStdin),
     env: &RunEnv<'_>,

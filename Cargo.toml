@@ -33,7 +33,7 @@ notify = "9.0"
 predicates = "3.1"
 process-wrap = { version = "11.0", default-features = false }
 proptest = "1.12"
-rmcp = { version = "3.12", default-features = false }
+rmcp = { version = "3.15", default-features = false }
 rstest = "0.29"
 rustix = { version = "1.1", features = ["process"] }
 schemars = "1.2"

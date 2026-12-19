@@ -51,6 +51,10 @@ pub async fn run_stdio(
 
 /// Serves `mcp_server` over `transport` until the transport closes or `signal`
 /// resolves; see [`run_stdio`].
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "service is consumed by service.waiting(); clippy misreads rmcp's RunningService internals as early-droppable"
+)]
 pub async fn serve_until<T, E, A>(
     mcp_server: crate::mcp::McplsServer,
     transport: T,
