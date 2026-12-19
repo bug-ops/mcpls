@@ -2055,6 +2055,10 @@ async fn test_http_listen_without_lease_is_not_ended() {
 /// would overflow the buffer), ends abruptly at the lease, and the
 /// re-listen replays them again.
 #[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "client is consumed by client.cancel() and subscription is read through the assertion; clippy misreads rmcp internals as early-droppable"
+)]
 async fn test_http_listen_lease_with_real_client_replays_cache_and_evictions() {
     use rmcp::ClientServiceExt as _;
     use rmcp::model::{ClientConfig, ProtocolVersion, ServerNotification, SubscriptionFilter};
