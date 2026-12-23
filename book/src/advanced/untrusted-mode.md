@@ -101,6 +101,7 @@ Configuring `workspace.roots` is advisable: with no roots, the working directory
 ## What it does not cover
 
 - **Code the allowed servers run.** Build scripts, procedural macros and tsconfig plugins are outside every check.
+- **Servers that require `rootUri`.** No server gets one in this mode, so a server that reads only `rootUri`, such as phpactor, does not start.
 - **Interpreter arguments that are not executable files.** `node <workspace>/cli.mjs` runs workspace code; only the `node` executable is checked, unless `cli.mjs` has an execute bit.
 - **Launchers that pick the real server from workspace files**, which are not on the launcher list: rustup honors a workspace `rust-toolchain.toml` whose `path` names a toolchain inside it; asdf, mise and Volta pick versions from workspace files (refused only for the TypeScript server); Go switches toolchains from `go.mod`.
 - **A restarted server runs the path resolved at startup.** If that path goes through a symlink inside the workspace, the symlink can be repointed later.

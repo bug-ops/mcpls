@@ -127,7 +127,7 @@ related:
   `UntrustedRefusal::UnpinnedTypescriptLauncher` refuses a TypeScript server whose launcher no tsserver
   can be pinned for (`PackageRunner` or `UnsupportedLauncher` resolution), also when the user set
   `tsserver.path`. An unresolved pin for another reason (no `typescript` next to the server) stays
-  admitted. `UntrustedRefusal::AutoSelectionTarget` refuses an auto-selected TypeScript command whose
+  admitted, because an untrusted workspace sends no `rootUri` (FR-017), so the server does not look up the workspace tsserver. `UntrustedRefusal::AutoSelectionTarget` refuses an auto-selected TypeScript command whose
   `PATH` entry resolves to another program (#697). The list is best-effort; the trusted configuration is the
   boundary (`SECURITY.md`).
 - **Wrapped programs (#710).** Each program a parsed wrapper or `env` starts (`WrappedProgram { index, program, starter }`
@@ -149,7 +149,7 @@ related:
   resolve into the checkout. The Windows behavior is verified only by a `cfg(windows)` test that starts a
   `.cmd` server and records `%CD%` and the variable.
 - **Inside the workspace.** A server installed inside the workspace is still pinned and a warning is
-  logged: skipping would let the server walk the `rootUri` ancestors and pick the workspace tsserver.
+  logged, so the tsserver checked against the workspace is the one the server uses.
 - **User options (FR-006).** A user `tsserver.path` wins. User options without `tsserver.path` skip
   the pin with a warning (no merge).
 - **Post-init check.** On `$/typescriptVersion` with a pinned `tsserver.path`, a `source` other than
@@ -174,7 +174,7 @@ analyzed workspace. mcpls's default server configs do nothing to prevent or disc
 compiler service (tsserver) in the order user setting, then workspace, then bundled, so a
 workspace-supplied compiler script runs inside the server process tree before any tool call. The
 scratch workspace was opened with the same `initialize` / `didOpen` sequence mcpls performs (cwd and
-`rootUri` set to the workspace). The upstream mitigation is pinning the compiler-service location
+`rootUri` set to the workspace by the reproduction itself; mcpls sent a null `rootUri` then). The upstream mitigation is pinning the compiler-service location
 through the server's initialization options.
 
 **mcpls adds no mitigation.** `LspServerConfig::typescript()` in
@@ -323,6 +323,7 @@ the committed minimum, the rest is gated on the open decisions.
 | FR-014 | WHERE untrusted mode exists THE SYSTEM SHALL resolve every program an exec wrapper or `env` starts on the same `PATH` as the server's executable, refuse one that lies inside the workspace (`WorkspaceExecutable`) or is not found (`UnresolvedWrappedProgram`), and spawn the rest by their vetted absolute paths (#710) | must |
 | FR-015 | WHERE untrusted mode exists THE SYSTEM SHALL refuse a listed shell or interpreter that would read its program from the LSP stdin (`LaunchTrigger::ProgramFromStdin`): no script or other program source (`NoProgram`), `-s` anywhere in a POSIX option cluster (`DashS`), a `-` operand (`DashOperand`), an operand under `/dev/` or `/proc/` compared as text, ASCII-case-insensitively with `\` read as `/` and `//`, `/./` collapsed (`DeviceOperand`), or an operand with a `..` component (`ParentTraversal`), or, where the server starts, a script operand that resolves, once symlinks are followed, to a device, FIFO or socket (`SpecialFile`); a missing path or a directory is left to the child, and `/dev/fd/N` is resolved in the mcpls process, so it is best-effort; and SHALL refuse a relative script operand that follows `env -C`, `env --chdir` or `pwsh -WorkingDirectory` (`UnanalyzableLaunch::RelativeOperandAfterChdir`). The operand walk uses a table per family, separate from the command-string tables; a long option a table does not list takes a value (#782) | must |
 | FR-016 | THE `PATH` of the Unix lifeline helpers SHALL be the system directories (`/usr/bin:/bin:/usr/sbin:/sbin`) followed by the `PATH` the server command is given, or mcpls's own when the command names none, so untrusted mode's sanitized `PATH` covers the programs the helpers run by name. In trusted mode a configured server `env.PATH` therefore applies to them too, system directories first (#1001) | must |
+| FR-017 | THE SYSTEM SHALL send `rootUri: null` to every server of an untrusted workspace, whatever its `root_uri`. The default `typescript` entry SHALL set `root_uri = "none"`, so a TypeScript server without an effective pin does not find the workspace's tsserver. The choice SHALL come from the entry's configuration, never from the server's command or `language_id` (#1131) | must |
 
 ## 4. Non-Functional Requirements
 
@@ -365,6 +366,7 @@ No persistent storage is introduced.
 | Untrusted mode and a Volta, asdf or mise shim for the TypeScript server | Refused as `UnpinnedTypescriptLauncher`, also with a user `tsserver.path` (FR-011); trusted mode starts it unpinned with a warning (#645) |
 | Untrusted mode, no directory outside the workspace for the server to start in | Refused as `NoSafeWorkingDirectory` (FR-012) |
 | Respawn of a TypeScript server whose pinned install was upgraded | The tsserver is resolved again; in untrusted mode a result inside the workspace is refused (FR-013) |
+| Trusted mode, a TypeScript or JavaScript entry without `root_uri = "none"` (user-written, or generated before the key existed) and no effective pin | It receives `rootUri` and may run the workspace tsserver; documented in `SECURITY.md` and `CHANGELOG.md` |
 
 ## 7. Success Criteria
 
@@ -375,6 +377,7 @@ No persistent storage is introduced.
 | SC-003 | Live repro (US-002) after the documented opt-in (US-003) | Marker file created, confirming the override is honored |
 | SC-004 | Default config containing a hard-coded absolute tool path | 0 |
 | SC-005 | Existence of a documented private reporting route | Present in repository root |
+| SC-006 | Marker file matrix over unpinned TypeScript launches, with the default entry and in untrusted mode | No marker file |
 
 ## 8. Agent Boundaries
 

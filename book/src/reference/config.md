@@ -75,7 +75,7 @@ location_format = "relative"
 
 Array of strings. Default `[]`, meaning the process working directory.
 
-Directories the servers analyze. Each must exist and is canonicalized before any server starts. An empty string is rejected. A relative root resolves against the directory of the config file when the file was named explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the process working directory when the file came from the user config directory. A file path is also accepted under a root-level system symlink spelling of a root (for example `/tmp/proj` for a root at `/private/tmp/proj` on macOS); links deeper in the tree are not admitted.
+Directories the servers analyze. A server without workspace folder support, such as phpactor, sees only the first one. Each must exist and is canonicalized before any server starts. An empty string is rejected. A relative root resolves against the directory of the config file when the file was named explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the process working directory when the file came from the user config directory. A file path is also accepted under a root-level system symlink spelling of a root (for example `/tmp/proj` for a root at `/private/tmp/proj` on macOS); links deeper in the tree are not admitted.
 
 ### `position_encodings`
 
@@ -185,6 +185,7 @@ One table per language server.
 | `start` | `"eager"` or `"on_demand"` | `"eager"` | When the server starts ([details](#start-and-idle_stop_seconds)) |
 | `idle_stop_seconds` | integer, 60 to 86400 | unset (never) | Stop an idle server ([details](#start-and-idle_stop_seconds)) |
 | `client_file_watching` | `"enabled"` or `"disabled"` | by server | Report file changes to the server ([details](#client_file_watching)) |
+| `root_uri` | `"workspace"` or `"none"` | `"workspace"` | Whether `initialize` carries `rootUri` ([details](#root_uri)) |
 
 ### `file_patterns`
 
@@ -307,6 +308,10 @@ Which calls start a server, and what a stop discards, is in [Start on demand and
 ### `client_file_watching`
 
 Whether mcpls offers the server `workspace/didChangeWatchedFiles` and reports on-disk changes to it. Unset, every server gets the offer except one whose program is `rust-analyzer`, which watches files itself. `"enabled"` or `"disabled"` overrides that. The key has no effect in an [untrusted workspace](../advanced/untrusted-mode.md), where file watching is always off, or on platforms other than Linux, macOS and Windows. See [File watching](../advanced/lifecycle.md#file-watching).
+
+### `root_uri`
+
+`"workspace"` sends the first workspace root as `rootUri`, which a server without workspace folder support needs; `"none"` sends null. `workspaceFolders` carries every root either way. The default `typescript` entry sets `"none"`, because `typescript-language-server` uses `rootUri` to look up the workspace's own `tsserver`; set it on your TypeScript and JavaScript entries too ([TypeScript](../advanced/typescript.md#rooturi)). In an [untrusted workspace](../advanced/untrusted-mode.md) no server gets `rootUri`.
 
 ## Complete examples
 

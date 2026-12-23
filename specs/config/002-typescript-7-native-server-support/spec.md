@@ -256,7 +256,7 @@ No persistent data. In-memory typed values only.
 | Scenario | Expected Behavior |
 |----------|-------------------|
 | Global `typescript` 7 next to `typescript-language-server`, no workspace TypeScript | Detected (FR-003); error and warning name TypeScript 7 (FR-004, FR-005); with automatic selection the native server starts (FR-007) |
-| Global `typescript` 7, workspace has its own `typescript` 5 with `tsserver.js` | Pin is not applied; the server selects the workspace tsserver and starts, which is the workspace-code exposure the pin normally prevents. The warning must say so; automatic selection (if adopted) prefers the out-of-workspace native server |
+| Global `typescript` 7, workspace has its own `typescript` 5 with `tsserver.js` | Pin is not applied. With `root_uri = "none"` (the default entry) or in an untrusted workspace the server does not look up the workspace tsserver and fails to start with the TypeScript 7 hint; otherwise it selects the workspace tsserver and starts, which is the workspace-code exposure the pin normally prevents. The warning must say so; automatic selection (if adopted) prefers the out-of-workspace native server |
 | Workspace has `typescript` 7 only, no global TypeScript | `typescript-language-server` fails; guidance applies, detected through the workspace root's manifest read. The workspace-local `tsc` is not auto-started (FR-011); the user may configure it explicitly (FR-006, US-005) |
 | `typescript` package present but `package.json` has no `version` | Existing behavior: pin skipped, reason "no valid typescript package" |
 | `typescript` 7 found in an ancestor `node_modules` after a nearer package without `tsserver.js` | Resolution follows the same node lookup order as the pin; the nearest valid install decides |
