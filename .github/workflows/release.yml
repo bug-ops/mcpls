@@ -170,7 +170,7 @@ jobs:
           tool: cross@0.2.5
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # Swatinem/rust-cache v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # Swatinem/rust-cache v2
         with:
           shared-key: "release-${{ matrix.target }}"
 
@@ -487,7 +487,7 @@ jobs:
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # dtolnay/rust-toolchain stable
 
       - name: Cache Cargo
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # Swatinem/rust-cache v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # Swatinem/rust-cache v2
 
       - name: Authenticate with crates.io
         id: crates-io-auth
