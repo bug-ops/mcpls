@@ -133,6 +133,7 @@ async fn spawn_rust_analyzer() -> SpawnedServer {
         start: mcpls_core::config::StartPolicy::Eager,
         idle_stop_seconds: None,
         client_file_watching: None,
+        root_uri: mcpls_core::config::RootUri::Workspace,
     };
 
     let server_init_config = ServerInitConfig::new(
@@ -1095,6 +1096,7 @@ async fn test_progress_notifications_arrive_on_lifecycle_lane() {
         start: mcpls_core::config::StartPolicy::Eager,
         idle_stop_seconds: None,
         client_file_watching: None,
+        root_uri: mcpls_core::config::RootUri::Workspace,
     };
 
     let server_init_config = ServerInitConfig::new(

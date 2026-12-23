@@ -1493,6 +1493,7 @@ sleep 1
                     start: crate::config::StartPolicy::Eager,
                     idle_stop_seconds: None,
                     client_file_watching: None,
+                    root_uri: crate::config::RootUri::Workspace,
                 },
                 LspServerConfig {
                     language_id: LanguageId::from_static("rust"),
@@ -1511,6 +1512,7 @@ sleep 1
                     start: crate::config::StartPolicy::Eager,
                     idle_stop_seconds: None,
                     client_file_watching: None,
+                    root_uri: crate::config::RootUri::Workspace,
                 },
             ];
             let router = ToolRouter::from_configs(configs.iter()).unwrap();

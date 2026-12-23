@@ -828,6 +828,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: crate::config::RootUri::Workspace,
         }
     }
 
@@ -926,6 +927,7 @@ mod tests {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: crate::config::RootUri::Workspace,
             },
             LspServerConfig {
                 language_id: LanguageId::from_static("rust"),
@@ -947,6 +949,7 @@ mod tests {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: crate::config::RootUri::Workspace,
             },
         ];
         let err = ToolRouter::from_configs(&configs).unwrap_err();

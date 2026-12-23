@@ -17,7 +17,7 @@ use lsp_types::{
     GeneralClientCapabilities, InitializeParams, InitializeRequest, InitializeResult,
     InitializedNotification, InitializedParams, PositionEncodingKind, Request,
     ResourceOperationKind, ServerCapabilities, ShutdownRequest, StaleRequestSupportOptions,
-    SymbolKind, WorkspaceFolder,
+    SymbolKind, Uri, WorkspaceFolder,
 };
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 
 use crate::bridge::{WorkspaceRoots, try_path_to_uri};
 use crate::config::{
-    CommandStem, InitializationOptions, LspServerConfig, LspSettings, PositionEncodings,
+    CommandStem, InitializationOptions, LspServerConfig, LspSettings, PositionEncodings, RootUri,
     ServerCommand, launch_defaults,
 };
 use crate::error::{
@@ -477,6 +477,15 @@ impl ServerInitConfig {
         };
         tokio::time::sleep(BASELINE_SETTLE).await;
         Some(baseline)
+    }
+
+    fn root_uri(&self, folders: &[WorkspaceFolder]) -> Option<Uri> {
+        match self.server_config.root_uri {
+            RootUri::Workspace if self.trust.vetting().is_none() => {
+                folders.first().map(|folder| folder.uri.clone())
+            }
+            RootUri::Workspace | RootUri::None => None,
+        }
     }
 
     /// Whether a connection of this server is offered
@@ -1360,7 +1369,7 @@ impl LspServer {
                 deprecated,
                 reason = "servers without workspace folder support, such as phpactor, only read `root_uri`"
             )]
-            root_uri: workspace_folders.first().map(|folder| folder.uri.clone()),
+            root_uri: config.root_uri(&workspace_folders),
             initialization_options: config
                 .server_config()
                 .initialization_options
@@ -2608,6 +2617,7 @@ mod tests {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: RootUri::Workspace,
             },
             WorkspaceRoots::for_test(vec![PathBuf::from("/workspace")], vec![]),
             PositionEncodings::DEFAULT,
@@ -3596,6 +3606,98 @@ sleep 5
             init_task.await.unwrap().unwrap();
         }
 
+        fn canonical_root(dir: &TempDir) -> PathBuf {
+            dunce::canonicalize(dir.path()).unwrap()
+        }
+
+        fn with_root_uri(root_uri: RootUri) -> LspServerConfig {
+            LspServerConfig {
+                root_uri,
+                ..LspServerConfig::rust_analyzer()
+            }
+        }
+
+        async fn sent_root_uri(
+            server_config: LspServerConfig,
+            roots: Vec<PathBuf>,
+            trust: SpawnTrust,
+        ) -> serde_json::Value {
+            let (client, mut server) = fake_lsp_client();
+            let config = ServerInitConfig::new(
+                server_config,
+                WorkspaceRoots::for_test(roots, vec![]),
+                PositionEncodings::DEFAULT,
+                std::sync::Arc::default(),
+            )
+            .with_trust(trust);
+
+            let init_task =
+                tokio::spawn(async move { LspServer::initialize(&client, &config).await });
+
+            let mut reader = BufReader::new(&mut server.write_stdout);
+            let request = read_framed_message(&mut reader).await;
+            write_success_response(
+                &mut server.read_half_stdin,
+                &request["id"].clone(),
+                serde_json::json!({ "capabilities": {} }),
+            )
+            .await;
+            init_task.await.unwrap().unwrap();
+
+            request["params"]["rootUri"].clone()
+        }
+
+        #[rstest::rstest]
+        #[case::workspace(with_root_uri(RootUri::Workspace), true)]
+        #[case::none(with_root_uri(RootUri::None), false)]
+        #[case::default_typescript(LspServerConfig::typescript(), false)]
+        #[tokio::test]
+        async fn test_root_uri_is_the_first_workspace_root_unless_withheld(
+            #[case] server_config: LspServerConfig,
+            #[case] sent: bool,
+        ) {
+            let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let roots = vec![canonical_root(&first), canonical_root(&second)];
+            let expected = if sent {
+                serde_json::json!(try_path_to_uri(&roots[0]).unwrap().as_ref())
+            } else {
+                serde_json::Value::Null
+            };
+
+            assert_eq!(
+                sent_root_uri(server_config, roots, SpawnTrust::Trusted).await,
+                expected
+            );
+        }
+
+        #[tokio::test]
+        async fn test_root_uri_is_null_without_a_workspace_root() {
+            assert_eq!(
+                sent_root_uri(
+                    with_root_uri(RootUri::Workspace),
+                    vec![],
+                    SpawnTrust::Trusted
+                )
+                .await,
+                serde_json::Value::Null
+            );
+        }
+
+        #[tokio::test]
+        async fn test_root_uri_is_null_in_an_untrusted_workspace() {
+            let dir = TempDir::new().unwrap();
+            let roots = vec![canonical_root(&dir)];
+            let trust = SpawnTrust::Untrusted(UntrustedVetting::new(
+                WorkspaceRoots::for_test(roots.clone(), vec![]),
+                ServerCommand::from_static("rust-analyzer"),
+            ));
+
+            assert_eq!(
+                sent_root_uri(with_root_uri(RootUri::Workspace), roots, trust).await,
+                serde_json::Value::Null
+            );
+        }
+
         #[tokio::test]
         async fn test_initialize_accepts_resolved_dot_workspace_root() {
             let temp_dir = TempDir::new().unwrap();
@@ -3684,6 +3786,7 @@ sleep 5
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: RootUri::Workspace,
         }
     }
 
@@ -4119,6 +4222,7 @@ settings = { "tool.apiToken" = "SETTINGSSECRET123" }
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: RootUri::Workspace,
             },
             LspServerConfig {
                 language_id: LanguageId::from_static("python"),
@@ -4137,6 +4241,7 @@ settings = { "tool.apiToken" = "SETTINGSSECRET123" }
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: RootUri::Workspace,
             },
         ];
         let router = ToolRouter::from_configs(&configs).unwrap();

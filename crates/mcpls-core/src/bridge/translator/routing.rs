@@ -1848,6 +1848,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: crate::config::RootUri::Workspace,
         }
     }
 
@@ -2433,6 +2434,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: crate::config::RootUri::Workspace,
         };
 
         let translator = Translator::builder()
@@ -2751,6 +2753,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: crate::config::RootUri::Workspace,
         };
         let translator = Translator::builder()
             .with_extensions(extension_map)
@@ -3450,6 +3453,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: crate::config::RootUri::Workspace,
         };
         let pylsp = LspServerConfig {
             command: ServerCommand::from_static("pylsp").into(),

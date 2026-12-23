@@ -1135,6 +1135,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: crate::config::RootUri::Workspace,
         }];
         let router = ToolRouter::from_configs(&configs).unwrap();
         let translator = Translator::builder().with_router(router).build();

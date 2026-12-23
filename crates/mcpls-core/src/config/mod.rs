@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) use server::MarkerScan;
 pub use server::{
     BuiltinServer, ClientFileWatching, InvalidAutoSelection, InvalidServerCommand, LaunchCommand,
-    LspServerConfig, ServerCommand, ServerHeuristics, ServerSelection, StartPolicy,
+    LspServerConfig, RootUri, ServerCommand, ServerHeuristics, ServerSelection, StartPolicy,
 };
 pub use server_args::{InvalidServerArgs, ServerArgs};
 pub use server_env::{
@@ -2597,6 +2597,7 @@ mod tests {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: RootUri::Workspace,
             }],
             project_config_status: ProjectConfigStatus::NotIgnored,
             workspace_trust: crate::config::WorkspaceTrust::default(),
@@ -2636,6 +2637,7 @@ mod tests {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: RootUri::Workspace,
             }],
             project_config_status: ProjectConfigStatus::NotIgnored,
             workspace_trust: crate::config::WorkspaceTrust::default(),
@@ -2671,6 +2673,7 @@ mod tests {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: RootUri::Workspace,
             }],
             project_config_status: ProjectConfigStatus::NotIgnored,
             workspace_trust: crate::config::WorkspaceTrust::default(),
