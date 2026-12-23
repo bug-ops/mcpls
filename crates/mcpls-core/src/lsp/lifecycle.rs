@@ -1358,9 +1358,9 @@ impl LspServer {
             process_id,
             #[expect(
                 deprecated,
-                reason = "`root_uri` is deprecated but the struct literal must still set it"
+                reason = "servers without workspace folder support, such as phpactor, only read `root_uri`"
             )]
-            root_uri: None,
+            root_uri: workspace_folders.first().map(|folder| folder.uri.clone()),
             initialization_options: config
                 .server_config()
                 .initialization_options
@@ -3627,6 +3627,7 @@ sleep 5
                 request["params"]["workspaceFolders"][0]["uri"],
                 expected_uri.as_ref()
             );
+            assert_eq!(request["params"]["rootUri"], expected_uri.as_ref());
 
             write_success_response(
                 &mut server.read_half_stdin,
