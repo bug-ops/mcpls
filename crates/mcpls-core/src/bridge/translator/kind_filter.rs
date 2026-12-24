@@ -206,8 +206,8 @@ impl<K: KindFilter> From<String> for KindFilterInput<K> {
         if text.len() > MAX_SYMBOL_NAME_BYTES {
             return Self::Rejected(Rejection::TooLong { len: text.len() });
         }
-        K::parse(&text).map_or_else(
-            || Self::Rejected(Rejection::Unknown(RejectedKindFilter(text))),
+        K::parse(&text).map_or(
+            Self::Rejected(Rejection::Unknown(RejectedKindFilter(text))),
             Self::Known,
         )
     }

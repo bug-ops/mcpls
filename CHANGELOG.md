@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP `skills/get` URI bounding leaves bodies that rmcp rejects unchanged (#1050, #1075).
 - Diagnostics with tags, rule links or related information keep the cheap cache size estimate (#1031, #1075).
 - Internal: respawn and restart use tokio time, hierarchy items share one conversion, and file-watching and lifecycle tests poll to a deadline (#966, #963, #1032, #1068, #1059, #1030, #1075).
+- `mcpls-core` passes clippy 1.101, which rejected two existing expressions (#1138, #1142).
 
 ## [0.11.0] - 2026-11-30
 
