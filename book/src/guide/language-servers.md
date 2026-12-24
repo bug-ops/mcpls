@@ -51,6 +51,21 @@ command = "/path/to/jdtls/bin/jdtls"
 file_patterns = ["**/*.java"]
 ```
 
+**PHP with phpactor:**
+
+```toml
+[[lsp_servers]]
+language_id = "php"
+command = "phpactor"
+args = ["language-server"]
+file_patterns = ["**/*.php"]
+
+[lsp_servers.heuristics]
+project_markers = ["composer.json"]
+```
+
+phpactor reads only the first workspace root and does not start in [untrusted-workspace mode](../advanced/untrusted-mode.md).
+
 **Shell scripts with bash-language-server:**
 
 ```toml
@@ -126,6 +141,7 @@ language_id = "typescript"
 command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx"]
+root_uri = "none"
 
 [lsp_servers.heuristics]
 project_markers = ["package.json"]

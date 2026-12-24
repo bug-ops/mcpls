@@ -530,6 +530,27 @@ pub enum ClientFileWatching {
     Disabled,
 }
 
+/// What `initialize` carries as `rootUri`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootUri {
+    /// The first workspace root; null without one.
+    #[default]
+    Workspace,
+    /// Null.
+    None,
+}
+
+impl RootUri {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's `skip_serializing_if` requires `fn(&T) -> bool`"
+    )]
+    const fn is_workspace(&self) -> bool {
+        matches!(self, Self::Workspace)
+    }
+}
+
 /// Configuration for a single LSP server.
 ///
 /// Serialization goes through a raw mirror of this struct, which reports an
@@ -633,6 +654,13 @@ pub struct LspServerConfig {
     /// `None` offers it to every server but rust-analyzer, which watches the
     /// files itself. Without effect in an untrusted workspace.
     pub client_file_watching: Option<ClientFileWatching>,
+
+    /// Whether `initialize` carries the first workspace root as `rootUri`,
+    /// which a server without workspace folder support needs.
+    /// typescript-language-server uses it to look up the workspace's own
+    /// tsserver, so [`Self::typescript`] sets [`RootUri::None`]. Without effect
+    /// in an untrusted workspace, where no server gets a `rootUri`.
+    pub root_uri: RootUri,
 }
 
 /// The deserialized form of [`LspServerConfig`], before the entry-level checks.
@@ -675,6 +703,8 @@ struct RawLspServerConfig {
     idle_stop_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_file_watching: Option<ClientFileWatching>,
+    #[serde(default, skip_serializing_if = "RootUri::is_workspace")]
+    root_uri: RootUri,
 }
 
 impl From<LspServerConfig> for RawLspServerConfig {
@@ -696,6 +726,7 @@ impl From<LspServerConfig> for RawLspServerConfig {
             start,
             idle_stop_seconds,
             client_file_watching,
+            root_uri,
         } = config;
         let (command, selection) = command.into_parts();
         Self {
@@ -716,6 +747,7 @@ impl From<LspServerConfig> for RawLspServerConfig {
             start,
             idle_stop_seconds: idle_stop_seconds.map(IdleStopSecs::get),
             client_file_watching,
+            root_uri,
         }
     }
 }
@@ -742,6 +774,7 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
             start,
             idle_stop_seconds,
             client_file_watching,
+            root_uri,
         } = raw;
         let entry = entry_id(name.as_ref(), &language_id);
         let command = LaunchCommand::new(command, selection).map_err(|InvalidAutoSelection| {
@@ -807,6 +840,7 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
             start,
             idle_stop_seconds,
             client_file_watching,
+            root_uri,
         })
     }
 }
@@ -976,6 +1010,7 @@ impl LspServerConfig {
             start: StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: RootUri::Workspace,
         }
     }
 
@@ -1019,6 +1054,7 @@ impl LspServerConfig {
     pub fn typescript() -> Self {
         Self {
             command: LaunchCommand::typescript(),
+            root_uri: RootUri::None,
             ..Self::builtin(
                 const { LanguageId::from_static("typescript") },
                 BuiltinServer::TypescriptLanguageServer,
@@ -1260,6 +1296,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: RootUri::Workspace,
         };
 
         assert_eq!(config.language_id, "custom");
@@ -1315,6 +1352,34 @@ mod tests {
             round_tripped.indexing,
             crate::bridge::IndexingPolicy::Disabled
         );
+    }
+
+    #[rstest::rstest]
+    #[case::omitted("", RootUri::Workspace)]
+    #[case::workspace("root_uri = \"workspace\"", RootUri::Workspace)]
+    #[case::none("root_uri = \"none\"", RootUri::None)]
+    fn test_root_uri_round_trips_through_toml(#[case] key: &str, #[case] expected: RootUri) {
+        let toml_str = format!("language_id = \"php\"\ncommand = \"phpactor\"\n{key}\n");
+        let config: LspServerConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(config.root_uri, expected);
+
+        let serialized = toml::to_string(&config).unwrap();
+        let round_tripped: LspServerConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped.root_uri, expected);
+    }
+
+    #[test]
+    fn test_only_the_typescript_default_withholds_the_root_uri() {
+        assert_eq!(LspServerConfig::typescript().root_uri, RootUri::None);
+        for config in [
+            LspServerConfig::rust_analyzer(),
+            LspServerConfig::pyright(),
+            LspServerConfig::gopls(),
+            LspServerConfig::clangd(),
+            LspServerConfig::zls(),
+        ] {
+            assert_eq!(config.root_uri, RootUri::Workspace, "{}", config.id());
+        }
     }
 
     /// #751: a NUL in an `env` value is rejected at load, naming the server and
@@ -1506,6 +1571,7 @@ mod tests {
             start: crate::config::StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
+            root_uri: RootUri::Workspace,
         };
 
         let tmp = TempDir::new().unwrap();

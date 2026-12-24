@@ -40,7 +40,7 @@ A tool call for a language whose server has not registered yet returns the retry
 For each server mcpls:
 
 1. Spawns the process with a cleared environment plus an allowlist of variables and the entry's `env` ([Security and Trust](security.md)).
-2. Sends `initialize` with the workspace folders, the position encodings it prefers, and the `initialization_options` from the entry. The request is bounded by `timeout_seconds` (default 30, at most 900).
+2. Sends `initialize` with the workspace folders (and the first of them as `rootUri`, unless [`root_uri`](../reference/config.md#root_uri) or untrusted mode withholds it), the position encodings it prefers, and the `initialization_options` from the entry. The request is bounded by `timeout_seconds` (default 30, at most 900).
 3. Reads the server's capabilities from the reply. Tool support is derived from these.
 4. Sends `initialized`, and then the entry's `settings` with `workspace/didChangeConfiguration`.
 

@@ -34,8 +34,12 @@ Trusting a project config also lets it write the agent-facing `title`, `descript
 | pyright, pylsp | The project's Python environment, plugins and interpreters named in config |
 | gopls | The Go toolchain, including toolchain downloads requested by `go.mod` |
 | clangd | Commands from `compile_commands.json` and `.clangd` configuration |
+| phpactor | PHP in `vendor/composer/autoload_*.php` of the first workspace root, unless your own `phpactor.json` sets `composer.enable` to `false` |
+| jdtls, elixir-ls, OmniSharp | Build files of the first workspace root |
 
-Only the typescript-language-server row has been verified live; the others describe the well-known behavior of those servers.
+Only the typescript-language-server and phpactor rows have been verified live; the others describe the well-known behavior of those servers.
+
+`initialize` carries the first workspace root as `rootUri` unless the entry sets [`root_uri = "none"`](../reference/config.md#root_uri), as the default `typescript` entry does, or the workspace is untrusted. Add it to any TypeScript or JavaScript entry of your own: an unpinned server that receives `rootUri` finds and runs the workspace's `tsserver`.
 
 Pointing mcpls at an untrusted checkout, such as a cloned third-party repository or a pull-request branch, can therefore run that checkout's code. Do it only in an environment you are willing to have that code execute in, such as a container or a disposable VM.
 

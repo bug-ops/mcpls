@@ -283,6 +283,7 @@ mod sh_servers {
                 start: crate::config::StartPolicy::Eager,
                 idle_stop_seconds: None,
                 client_file_watching: None,
+                root_uri: crate::config::RootUri::Workspace,
             },
             WorkspaceRoots::default(),
             PositionEncodings::DEFAULT,
