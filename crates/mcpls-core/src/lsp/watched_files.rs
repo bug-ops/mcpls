@@ -657,7 +657,8 @@ fn trimmed(mut registrations: Vec<(String, Vec<FileSystemWatcher>)>) -> Change {
         // `RegistrationPlan::new` refuses the id and spends nothing on it.
         if id.len() > MAX_REGISTRATION_ID_BYTES {
             shorten_id(id);
-            *watchers = Vec::new();
+            watchers.clear();
+            watchers.shrink_to_fit();
             coverage = RegistrationCoverage::Truncated;
             continue;
         }
