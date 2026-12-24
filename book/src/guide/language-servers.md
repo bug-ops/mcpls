@@ -141,6 +141,7 @@ language_id = "typescript"
 command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx"]
+root_uri = "none"
 
 [lsp_servers.heuristics]
 project_markers = ["package.json"]

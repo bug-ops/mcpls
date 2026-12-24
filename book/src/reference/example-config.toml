@@ -132,6 +132,7 @@ timeout_seconds = 30
 # args = ["--stdio"]
 # selection = "auto"
 # file_patterns = ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"]
+# root_uri = "none"
 # timeout_seconds = 30
 
 # Go - gopls

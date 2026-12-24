@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** servers get `rootUri` by default; add `root_uri = "none"` to a TypeScript or JavaScript entry in an existing config, or an unpinned server may run the workspace's tsserver (#1132).
 - Servers that take their project from `rootUri` (jdtls, elixir-ls, OmniSharp) load the first workspace root and may run its build files (#1132).
+- **Breaking:** the public `LspServerConfig` gains `root_uri` (#1132).
 - **Breaking:** `Translator::new()` is replaced by `Translator::builder().build()`, which returns `Arc<Translator>`; setters moved to `TranslatorBuilder`, and an unwired on-demand start fails with `OnDemandFailure::NotWired` (#1082, #1095).
 - **Breaking:** the public `Completion` gains `replace_range` (#1091, #1095).
 - **Breaking:** `IndentationRequest.insert_spaces` is replaced by `style: Option<IndentStyle>`; the MCP wire format is unchanged (#1085, #1095).

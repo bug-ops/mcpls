@@ -346,6 +346,7 @@ language_id = "typescript"
 command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"]
+root_uri = "none"
 
 [lsp_servers.initialization_options]
 preferences.quotePreference = "single"

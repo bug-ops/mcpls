@@ -60,6 +60,7 @@ language_id = "typescript"
 command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx"]
+root_uri = "none"
 
 [lsp_servers.initialization_options]
 tsserver.path = "/opt/typescript/lib/tsserver.js"
@@ -92,6 +93,7 @@ command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx"]
 selection = "auto"
+root_uri = "none"
 ```
 
 At startup mcpls then starts the native server, `tsc --lsp --stdio`, when TypeScript 7 is installed outside every workspace root and no JavaScript `tsserver` next to `typescript-language-server` can be pinned. Details:
@@ -113,6 +115,7 @@ language_id = "typescript"
 command = "/home/me/ts7/node_modules/.bin/tsc"
 args = ["--lsp", "--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx"]
+root_uri = "none"
 ```
 
 Use the absolute path of a TypeScript 7 install outside the workspace: `<npm prefix>/bin/tsc` (`<npm prefix>\tsc.cmd` on Windows). A `tsc` from the workspace's `node_modules`, or a bare `tsc` that `PATH` may resolve into the workspace, is workspace-supplied code that mcpls would run, and the pin does not apply to it.
