@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::bounded_secs::{IdleStopSecs, TimeoutSecs};
 use super::command_stem::CommandStem;
 use super::host_os::HostOs;
+use super::language::is_typescript_or_javascript;
 use super::language_id::LanguageId;
 #[cfg(test)]
 use super::limits::DEFAULT_HEURISTICS_MAX_DEPTH;
@@ -531,23 +532,43 @@ pub enum ClientFileWatching {
 }
 
 /// What `initialize` carries as `rootUri`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// An entry without the `root_uri` key gets [`Self::None`] when its
+/// `language_id` is `typescript`, `javascript`, `typescriptreact` or
+/// `javascriptreact` in any ASCII case, and [`Self::Workspace`] otherwise.
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::config::{LspServerConfig, RootUri};
+///
+/// let entry = |language: &str| {
+///     let text = format!("language_id = \"{language}\"\ncommand = \"some-lsp\"");
+///     toml::from_str::<LspServerConfig>(&text).unwrap().root_uri
+/// };
+/// assert_eq!(entry("typescript"), RootUri::None);
+/// assert_eq!(entry("php"), RootUri::Workspace);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RootUri {
     /// The first workspace root; null without one.
-    #[default]
     Workspace,
     /// Null.
     None,
 }
 
 impl RootUri {
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde's `skip_serializing_if` requires `fn(&T) -> bool`"
-    )]
-    const fn is_workspace(&self) -> bool {
-        matches!(self, Self::Workspace)
+    /// The value of an entry for `language` that does not set `root_uri`.
+    ///
+    /// TypeScript and JavaScript servers use `rootUri` to run the workspace's
+    /// own tsserver, so for them the root is opt-in (#1140).
+    pub(crate) fn default_for(language: &LanguageId) -> Self {
+        if is_typescript_or_javascript(language) {
+            Self::None
+        } else {
+            Self::Workspace
+        }
     }
 }
 
@@ -657,9 +678,11 @@ pub struct LspServerConfig {
 
     /// Whether `initialize` carries the first workspace root as `rootUri`,
     /// which a server without workspace folder support needs.
-    /// typescript-language-server uses it to look up the workspace's own
-    /// tsserver, so [`Self::typescript`] sets [`RootUri::None`]. Without effect
-    /// in an untrusted workspace, where no server gets a `rootUri`.
+    /// typescript-language-server uses it to run the workspace's own tsserver,
+    /// so an entry for a TypeScript or JavaScript `language_id` defaults to
+    /// [`RootUri::None`] and every other entry to [`RootUri::Workspace`].
+    /// Without effect in an untrusted workspace, where no server gets a
+    /// `rootUri`.
     pub root_uri: RootUri,
 }
 
@@ -703,8 +726,8 @@ struct RawLspServerConfig {
     idle_stop_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_file_watching: Option<ClientFileWatching>,
-    #[serde(default, skip_serializing_if = "RootUri::is_workspace")]
-    root_uri: RootUri,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_uri: Option<RootUri>,
 }
 
 impl From<LspServerConfig> for RawLspServerConfig {
@@ -729,6 +752,7 @@ impl From<LspServerConfig> for RawLspServerConfig {
             root_uri,
         } = config;
         let (command, selection) = command.into_parts();
+        let root_uri = (root_uri != RootUri::default_for(&language_id)).then_some(root_uri);
         Self {
             language_id,
             command,
@@ -823,6 +847,7 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let root_uri = root_uri.unwrap_or_else(|| RootUri::default_for(&language_id));
         Ok(Self {
             language_id,
             command,
@@ -988,6 +1013,7 @@ impl LspServerConfig {
         file_patterns: &[&'static str],
         markers: impl IntoIterator<Item = &'static str>,
     ) -> Self {
+        let root_uri = RootUri::default_for(&language_id);
         Self {
             language_id,
             command: ServerCommand::from_static(server.as_str()).into(),
@@ -1010,7 +1036,7 @@ impl LspServerConfig {
             start: StartPolicy::Eager,
             idle_stop_seconds: None,
             client_file_watching: None,
-            root_uri: RootUri::Workspace,
+            root_uri,
         }
     }
 
@@ -1054,7 +1080,6 @@ impl LspServerConfig {
     pub fn typescript() -> Self {
         Self {
             command: LaunchCommand::typescript(),
-            root_uri: RootUri::None,
             ..Self::builtin(
                 const { LanguageId::from_static("typescript") },
                 BuiltinServer::TypescriptLanguageServer,
@@ -1355,11 +1380,24 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::omitted("", RootUri::Workspace)]
-    #[case::workspace("root_uri = \"workspace\"", RootUri::Workspace)]
-    #[case::none("root_uri = \"none\"", RootUri::None)]
-    fn test_root_uri_round_trips_through_toml(#[case] key: &str, #[case] expected: RootUri) {
-        let toml_str = format!("language_id = \"php\"\ncommand = \"phpactor\"\n{key}\n");
+    #[case::omitted("php", "", RootUri::Workspace)]
+    #[case::workspace("php", "root_uri = \"workspace\"", RootUri::Workspace)]
+    #[case::none("php", "root_uri = \"none\"", RootUri::None)]
+    #[case::typescript_omitted("typescript", "", RootUri::None)]
+    #[case::typescript_react_omitted("typescriptreact", "", RootUri::None)]
+    #[case::javascript_omitted("javascript", "", RootUri::None)]
+    #[case::javascript_react_omitted("javascriptreact", "", RootUri::None)]
+    #[case::typescript_opt_in("typescript", "root_uri = \"workspace\"", RootUri::Workspace)]
+    #[case::javascript_opt_in("javascript", "root_uri = \"workspace\"", RootUri::Workspace)]
+    #[case::typescript_none("typescript", "root_uri = \"none\"", RootUri::None)]
+    #[case::mixed_case_omitted("TypeScript", "", RootUri::None)]
+    #[case::mixed_case_react_omitted("JavaScriptReact", "", RootUri::None)]
+    fn test_root_uri_round_trips_through_toml(
+        #[case] language: &str,
+        #[case] key: &str,
+        #[case] expected: RootUri,
+    ) {
+        let toml_str = format!("language_id = \"{language}\"\ncommand = \"some-lsp\"\n{key}\n");
         let config: LspServerConfig = toml::from_str(&toml_str).unwrap();
         assert_eq!(config.root_uri, expected);
 

@@ -212,9 +212,13 @@ impl fmt::Display for StderrSuffix<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InitFailureHint {
-    /// typescript-language-server found only TypeScript 7 or later, which
-    /// ships no `tsserver` for it to start.
+    /// typescript-language-server has no `tsserver` to start, and TypeScript 7
+    /// or later, which ships none, is installed next to it or in the
+    /// workspace.
     NativeTypescriptOnly,
+    /// The workspace is untrusted, so the server got no `rootUri`. A possible
+    /// cause of the failure: some servers require one to initialize.
+    RootUriWithheldUntrusted,
 }
 
 impl fmt::Display for InitFailureHint {
@@ -222,14 +226,19 @@ impl fmt::Display for InitFailureHint {
         match self {
             Self::NativeTypescriptOnly => write!(
                 f,
-                "typescript-language-server found only TypeScript 7 or later, which ships no \
-                 tsserver; install the TypeScript version the server supports next to it (for a \
+                "typescript-language-server has no tsserver to start, and TypeScript 7 or later, \
+                 which ships none, is installed next to it or in the workspace; install the TypeScript version the server supports next to it (for a \
                  global install: `{}`), or change the `command` of your existing `typescript` \
                  server entry to the absolute path of the `tsc` of a TypeScript 7 install \
                  outside the workspace, with `args = [\"--lsp\", \"--stdio\"]` (a `tsc` from the \
                  workspace, or a bare `tsc` that PATH may resolve into the workspace, is \
                  workspace-supplied code)",
                 BuiltinServer::TypescriptLanguageServer.install_hint()
+            ),
+            Self::RootUriWithheldUntrusted => f.write_str(
+                "mcpls sent no rootUri because the workspace is untrusted; if this server \
+                 requires one, as phpactor does, it cannot start in this mode. Run mcpls \
+                 without `--workspace-trust untrusted` only if you trust the workspace",
             ),
         }
     }

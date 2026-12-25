@@ -1,12 +1,13 @@
 //! #889: `workspace/didChangeWatchedFiles` for changes made outside mcpls.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{FakeServer, Mcp, Workspace, eventually};
+use crate::harness::{FakeServer, Mcp, Workspace, eventually, eventually_within};
 use crate::support::edit_config;
 
 const DID_CHANGE_WATCHED: &str = "workspace/didChangeWatchedFiles";
@@ -16,6 +17,14 @@ const DELETED: u64 = 3;
 
 /// Longer than the aggregation window and the sweep after a first registration.
 const SETTLE: Duration = Duration::from_millis(1500);
+
+/// Ceiling for a wait on the OS watcher, which can deliver minutes late (#1141).
+const DELIVERY_CEILING: Duration = Duration::from_mins(3);
+
+/// [`eventually`] for what the OS watcher has to deliver first.
+fn delivered<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
+    eventually_within(DELIVERY_CEILING, what, probe)
+}
 
 /// A wait for what cannot be observed: the first sweep finishing, or an event that must not come.
 fn settle() {
@@ -64,7 +73,7 @@ fn kinds_of(workspace: &Workspace, name: &str) -> Vec<u64> {
 }
 
 fn wait_event(workspace: &Workspace, name: &str, kinds: &[u64]) {
-    eventually(&format!("an event {kinds:?} for {name}"), || {
+    delivered(&format!("an event {kinds:?} for {name}"), || {
         kinds_of(workspace, name)
             .iter()
             .any(|kind| kinds.contains(kind))
@@ -75,7 +84,7 @@ fn wait_event(workspace: &Workspace, name: &str, kinds: &[u64]) {
 /// Blocks until changes are being reported, then lets the first sweep pass.
 fn wait_watching(workspace: &Workspace) {
     let mut probe = 0;
-    eventually("a probe change to be reported", || {
+    delivered("a probe change to be reported", || {
         workspace.write(&format!("probe{probe}.fk"), "probe\n");
         probe += 1;
         events(workspace, "fake")
@@ -118,7 +127,7 @@ fn test_created_changed_and_deleted_files_are_reported_to_the_registering_server
     let path = workspace.write("new.fk", "one\n");
     wait_event(&workspace, "new.fk", swappable(CREATED));
     let mut revision = 0;
-    eventually("the modification to be reported", || {
+    delivered("the modification to be reported", || {
         revision += 1;
         std::fs::write(&path, format!("one {revision}\n")).expect("modify");
         kinds_of(&workspace, "new.fk")
@@ -241,7 +250,7 @@ fn test_open_documents_are_synced_before_their_change_is_reported() {
 
     let before_change = workspace.log("fake").len();
     std::fs::write(&open, "one two\n").expect("modify");
-    let reported = eventually("the change to be reported", || {
+    let reported = delivered("the change to be reported", || {
         position(&workspace, before_change, |message| {
             reports(message, &uri, CHANGED)
         })
@@ -269,28 +278,68 @@ fn test_open_documents_are_synced_before_their_change_is_reported() {
     );
 }
 
+/// Attempts at a change that the request has to flush.
+const FLUSH_ATTEMPTS: usize = 5;
+
+/// How long a change is given to reach mcpls: a tree that stays busy holds it
+/// back for 1 s (FR-030), so only a flush sends it this soon.
+const EVENT_ALLOWANCE: Duration = Duration::from_millis(500);
+
+/// The ordering holds for an event the OS delivered before the request and a
+/// flush done within its budget (FR-028). A loaded machine promises neither,
+/// so one attempt in several has to show it.
 #[test]
 fn test_a_change_made_before_a_request_is_reported_before_that_request() {
     let (workspace, mut mcp, file) = start(&json!("**/*.fk"), |_| {});
 
-    workspace.write("fresh.fk", "x\n");
-    // Past the operating system's event latency, inside the aggregation window.
-    std::thread::sleep(Duration::from_millis(30));
-    mcp.ok(
-        "get_references",
-        &json!({"file_path": file, "line": 1, "character": 1}),
-    );
+    let missed = std::thread::scope(|scope| {
+        let (busy, stopped) = mpsc::channel::<()>();
+        let tree = &workspace;
+        // Keeps the quiet time from running out; ends when `busy` is dropped.
+        scope.spawn(move || {
+            let mut write = 0_usize;
+            while stopped.recv_timeout(Duration::from_millis(20)) == Err(RecvTimeoutError::Timeout)
+            {
+                tree.write(&format!("busy{}.fk", write % 8), &format!("{write}\n"));
+                write += 1;
+            }
+        });
 
-    let reported = position(&workspace, 0, |message| {
-        message["method"] == DID_CHANGE_WATCHED && message.to_string().contains("fresh.fk")
+        let mut missed = Vec::new();
+        for attempt in 0..FLUSH_ATTEMPTS {
+            let name = format!("fresh{attempt}.fk");
+            // Right after a notification the next one is furthest away.
+            let sent = workspace.received("fake", DID_CHANGE_WATCHED).len();
+            delivered("a busy window to be sent", || {
+                (workspace.received("fake", DID_CHANGE_WATCHED).len() > sent).then_some(())
+            });
+            let before = workspace.log("fake").len();
+            workspace.write(&name, "x\n");
+            std::thread::sleep(EVENT_ALLOWANCE);
+            mcp.ok(
+                "get_references",
+                &json!({"file_path": file, "line": 1, "character": 1}),
+            );
+
+            let uri = workspace.uri(&name);
+            let requested = position(&workspace, before, |message| {
+                message["method"] == "textDocument/references"
+            })
+            .expect("the request reached the server");
+            let reported = position(&workspace, before, |message| {
+                swappable(CREATED)
+                    .iter()
+                    .any(|kind| reports(message, &uri, *kind))
+            });
+            if reported.is_some_and(|reported| reported < requested) {
+                drop(busy);
+                return None;
+            }
+            missed.push((reported, requested));
+        }
+        Some(missed)
     });
-    let requested = position(&workspace, 0, |message| {
-        message["method"] == "textDocument/references"
-    });
-    assert!(
-        reported.is_some() && reported < requested,
-        "reported {reported:?}, requested {requested:?}"
-    );
+    assert_eq!(missed, None, "no change was reported before its request");
 }
 
 #[test]

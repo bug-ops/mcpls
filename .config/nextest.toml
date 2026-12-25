@@ -53,3 +53,16 @@ slow-timeout = { period = "60s", terminate-after = 8 }
 filter = 'test(test_hover_on_std_vec)'
 retries = 0
 slow-timeout = { period = "60s", terminate-after = 8 }
+
+# Tests of the OS watcher run first and alone (#1141, #1134): while the rest of
+# the suite churned the file system, macOS FSEvents delivered their events
+# minutes late or never. Their own deadlines are 3 min.
+[[profile.default.overrides]]
+filter = """
+test(a_write_inside_a_moved_directory_is_reported) \
+| test(the_native_source_reports_create_modify_delete_and_a_move) \
+| (package(mcpls) & binary(lifecycle_acceptance) & test(/^watching::/))
+"""
+priority = 100
+threads-required = "num-cpus"
+slow-timeout = { period = "60s", terminate-after = 10 }

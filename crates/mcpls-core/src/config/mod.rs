@@ -478,6 +478,9 @@ pub struct WorkspaceConfig {
     /// are rebased by [`ServerConfig::load_from`] but not canonicalized);
     /// [`crate::bridge::WorkspaceRoots::from_configured`] derives the
     /// canonical roots and the accepted alternative spellings from them.
+    ///
+    /// Order matters: a server that receives `rootUri` but has no workspace
+    /// folder support, such as phpactor, serves only the first root.
     #[serde(default)]
     pub roots: Vec<ConfiguredRoot>,
 

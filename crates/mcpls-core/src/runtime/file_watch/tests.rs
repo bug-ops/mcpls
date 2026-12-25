@@ -324,6 +324,25 @@ async fn a_file_created_and_deleted_between_flushes_is_not_reported() {
     assert_eq!(lock_std(&harness.source).running, 0);
 }
 
+/// FR-028 without a clock: what the source handed over is sent by the time the
+/// flush of a request returns, not by the quiet timer.
+#[tokio::test(start_paused = true)]
+async fn a_delivered_change_is_sent_before_the_flush_returns() {
+    let mut harness = Harness::new();
+    let mut connected = harness.watching(Takes::All).await;
+
+    harness.write("fresh");
+    harness.event("fresh", source::EventHint::of(source::EventFlag::Create));
+    let requested = Instant::now();
+    harness.flush(&connected).await;
+
+    assert_eq!(requested.elapsed(), Duration::ZERO);
+    let sent = connected.received.try_recv().expect("already sent");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].uri.as_ref().ends_with("/fresh"), "{sent:?}");
+    harness.stop().await;
+}
+
 /// An atomic save of a file never reported reaches a watcher that asked for
 /// changes and deletions only, and one that asked for creations hears of it as
 /// created.
@@ -711,7 +730,7 @@ async fn until_watching(root: &Path, events: &mut mpsc::UnboundedReceiver<Vec<Fi
         }
     };
     assert!(
-        timeout(Duration::from_secs(20), probed).await.is_ok(),
+        timeout(source::OS_DELIVERY_DEADLINE, probed).await.is_ok(),
         "the watcher never reported a probe"
     );
 }
@@ -728,7 +747,7 @@ async fn wait_for_uri(events: &mut mpsc::UnboundedReceiver<Vec<FileEvent>>, suff
         }
         false
     };
-    let found = timeout(Duration::from_secs(20), found).await;
+    let found = timeout(source::OS_DELIVERY_DEADLINE, found).await;
     assert_eq!(found, Ok(true), "no event for {suffix}");
 }
 

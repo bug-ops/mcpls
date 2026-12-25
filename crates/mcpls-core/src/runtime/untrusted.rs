@@ -508,7 +508,7 @@ fn admit(
     if let Some(refusal) = script_refusal(lsp_config, &working_dir) {
         return Err(configured(refusal));
     }
-    let (server_config, pinned) = plan.apply(roots);
+    let (server_config, pinned) = plan.apply(roots, &trust);
     let init = ServerInitConfig::new(
         server_config,
         roots.clone(),
