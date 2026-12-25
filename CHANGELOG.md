@@ -9,16 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- A phpactor entry starts one server per matching workspace root (up to 8) and runs the PHP code of each, where v0.11.0 sent no `rootUri` and phpactor did not start; `root_uri = "workspace"` keeps one server on the first root (#1144).
+- A phpactor entry starts one server per matching workspace root (up to 8) and runs the PHP code of each, where v0.11.0 sent no `rootUri` and phpactor did not start; `root_uri = "workspace"` keeps one server on the first root (#1144, #1156).
 - Require `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. Refresh both lockfiles to replace the yanked Serde 1.0.229 packages with 1.0.230.
 
 ### Added
 
-- `root_uri = "per_root"` runs one server per matching workspace root, at most 8, and is the default for phpactor entries (#1144).
-- `--allow-root-uri <id>` sends `rootUri` to an allowed server in an untrusted workspace; a TypeScript server needs a tsserver outside the workspace (#1145).
-- An auto-selected pyright entry, the default for Python, runs `ty server` when pyright is not installed and `ty` is on `PATH`, and `ty.toml` marks a Python project; untrusted mode sets `TY_UV=off` (#1077).
-- `get_workspace_diagnostics` reports per-file diagnostic counts for the whole workspace (#981).
-- `get_file_rename_edits` returns the server's edits for a file rename (#982).
+- `root_uri = "per_root"` runs one server per matching workspace root, at most 8, and is the default for phpactor entries (#1144, #1156).
+- `--allow-root-uri <id>` sends `rootUri` to an allowed server in an untrusted workspace; a TypeScript server needs a tsserver outside the workspace (#1145, #1156).
+- An auto-selected pyright entry, the default for Python, runs `ty server` when pyright is not installed and `ty` is on `PATH`, and `ty.toml` marks a Python project; untrusted mode sets `TY_UV=off` (#1077, #1156).
+- `get_workspace_diagnostics` reports per-file diagnostic counts for the whole workspace (#981, #1156).
+- `get_file_rename_edits` returns the server's edits for a file rename (#982, #1156).
 - An ignored test against the real typescript-language-server, run by the CI e2e job, checks that `workspaceFolders` alone do not run the workspace tsserver (#1139, #1147).
 - `[[lsp_servers]]` key `root_uri` (`"workspace"` or `"none"`); TypeScript and JavaScript entries default to `"none"` (#1132, #1147).
 - `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #1075).
@@ -27,10 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking:** `RootUri` gains the variant `PerRoot`, the new default for phpactor entries (#1144).
-- **Breaking:** `ServerAllowlist::as_slice` is replaced by `ServerAllowlist::ids`, an iterator (#1145).
-- **Breaking:** `InitFailureHint` is no longer `Copy`, and `RootUriWithheldUntrusted` names the server entry (#1145).
-- CI lints Linux, macOS and Windows targets, checks private intra-doc links, and tests the latest typescript-language-server weekly; a flaky log-capture test is fixed (#1096, #1097, #1099, #1146).
+- **Breaking:** `RootUri` gains the variant `PerRoot`, the new default for phpactor entries (#1144, #1156).
+- **Breaking:** `ServerAllowlist::as_slice` is replaced by `ServerAllowlist::ids`, an iterator (#1145, #1156).
+- **Breaking:** `InitFailureHint` is no longer `Copy`, and `RootUriWithheldUntrusted` names the server entry (#1145, #1156).
+- CI lints Linux, macOS and Windows targets, checks private intra-doc links, and tests the latest typescript-language-server weekly; a flaky log-capture test is fixed (#1096, #1097, #1099, #1146, #1156).
 - **Breaking:** servers get `rootUri` by default, except `typescript`, `javascript`, `typescriptreact` and `javascriptreact` entries (any letter case), which opt in with `root_uri = "workspace"`; set `root_uri = "none"` on a TypeScript server configured under another `language_id` (#1140, #1147).
 - mcpls warns when a server without workspace folder support is given more than one workspace root (#1133, #1147).
 - A failed `initialize` in an untrusted workspace says that `rootUri` was withheld (`InitFailureHint::RootUriWithheldUntrusted`) (#1135, #1147).
@@ -54,10 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Files that are not valid UTF-8 fail with an invalid-params error naming the limitation instead of an internal I/O error (#985).
-- On macOS a fully watched root is swept every 5 minutes, so a change that FSEvents loses silently still reaches language servers (#1143).
-- File watching keeps unreadable directories across a stop, so changes made in them are reported once readable (#1098).
-- Process-level file watching and on-demand start tests run on Windows (#1069).
+- Files that are not valid UTF-8 fail with an invalid-params error naming the limitation instead of an internal I/O error (#985, #1156).
+- On macOS a fully watched root is swept every 5 minutes, so a change that FSEvents loses silently still reaches language servers (#1143, #1156).
+- File watching keeps unreadable directories across a stop, so changes made in them are reported once readable (#1098, #1156).
+- Process-level file watching and on-demand start tests run on Windows (#1069, #1156).
 - tsserver pin warnings rule out a workspace tsserver only for a server installed outside the workspace that gets no `rootUri`, and name `root_uri = "none"` when it gets one (#1137, #1147).
 - File watching tests run first and alone under nextest and wait longer for late OS events, and the spec states that the ordering covers only delivered events (#1141, #1134, #1147).
 - `initialize` sends the first workspace root as `rootUri`, so servers without workspace folder support, such as phpactor, start; untrusted workspaces send none (#1132).
