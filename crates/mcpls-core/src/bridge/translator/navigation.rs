@@ -377,6 +377,14 @@ trait GotoResponse {
     /// Reduce the response enum down to the two variants shared by every
     /// go-to-X LSP response.
     fn into_kind(self) -> GotoKind;
+
+    /// Whether the response names no location, without consuming it.
+    fn names_nothing(&self) -> bool;
+}
+
+/// Whether a `Definition` lists no location.
+const fn lists_nothing(definition: &lsp_types::Definition) -> bool {
+    matches!(definition, lsp_types::Definition::LocationList(locations) if locations.is_empty())
 }
 
 impl GotoResponse for lsp_types::DefinitionResponse {
@@ -384,6 +392,13 @@ impl GotoResponse for lsp_types::DefinitionResponse {
         match self {
             Self::Definition(def) => GotoKind::Locations(definition_to_locations(def)),
             Self::DefinitionLinkList(links) => GotoKind::Links(links),
+        }
+    }
+
+    fn names_nothing(&self) -> bool {
+        match self {
+            Self::Definition(def) => lists_nothing(def),
+            Self::DefinitionLinkList(links) => links.is_empty(),
         }
     }
 }
@@ -395,6 +410,13 @@ impl GotoResponse for lsp_types::ImplementationResponse {
             Self::DefinitionLinkList(links) => GotoKind::Links(links),
         }
     }
+
+    fn names_nothing(&self) -> bool {
+        match self {
+            Self::Definition(def) => lists_nothing(def),
+            Self::DefinitionLinkList(links) => links.is_empty(),
+        }
+    }
 }
 
 impl GotoResponse for lsp_types::TypeDefinitionResponse {
@@ -402,6 +424,13 @@ impl GotoResponse for lsp_types::TypeDefinitionResponse {
         match self {
             Self::Definition(def) => GotoKind::Locations(definition_to_locations(def)),
             Self::DefinitionLinkList(links) => GotoKind::Links(links),
+        }
+    }
+
+    fn names_nothing(&self) -> bool {
+        match self {
+            Self::Definition(def) => lists_nothing(def),
+            Self::DefinitionLinkList(links) => links.is_empty(),
         }
     }
 }
@@ -418,11 +447,45 @@ impl GotoResponse for lsp_types::DeclarationResponse {
             Self::DeclarationLinkList(links) => GotoKind::Links(links),
         }
     }
+
+    fn names_nothing(&self) -> bool {
+        match self {
+            Self::Declaration(lsp_types::Declaration::Location(_)) => false,
+            Self::Declaration(lsp_types::Declaration::LocationList(locs)) => locs.is_empty(),
+            Self::DeclarationLinkList(links) => links.is_empty(),
+        }
+    }
 }
 
-/// A definition answer is partial during a load like a references answer, and
-/// is asked alongside one.
-impl SettledRequest for lsp_types::DefinitionRequest {
+/// A go-to answer is partial during a load like a references answer: a server
+/// that begins loading on `didOpen` answers the request before it has read the
+/// project. A definition answer is also asked alongside a references one.
+macro_rules! settled_goto {
+    ($($request:ty),+ $(,)?) => {$(
+        impl SettledRequest for $request {
+            const UNSETTLED: Unsettled = Unsettled::Answer;
+
+            fn work_done(
+                params: &mut Self::Params,
+            ) -> Option<&mut lsp_types::WorkDoneProgressParams> {
+                Some(&mut params.work_done_progress_params)
+            }
+
+            fn is_empty(result: &Self::Result) -> bool {
+                result.as_ref().is_none_or(GotoResponse::names_nothing)
+            }
+        }
+    )+};
+}
+
+settled_goto!(
+    lsp_types::DefinitionRequest,
+    lsp_types::ImplementationRequest,
+    lsp_types::TypeDefinitionRequest,
+    lsp_types::DeclarationRequest,
+);
+
+impl SettledRequest for lsp_types::HoverRequest {
     const UNSETTLED: Unsettled = Unsettled::Answer;
 
     fn work_done(params: &mut Self::Params) -> Option<&mut lsp_types::WorkDoneProgressParams> {
@@ -430,16 +493,7 @@ impl SettledRequest for lsp_types::DefinitionRequest {
     }
 
     fn is_empty(result: &Self::Result) -> bool {
-        match result {
-            None => true,
-            Some(lsp_types::DefinitionResponse::Definition(
-                lsp_types::Definition::LocationList(locations),
-            )) => locations.is_empty(),
-            Some(lsp_types::DefinitionResponse::DefinitionLinkList(links)) => links.is_empty(),
-            Some(lsp_types::DefinitionResponse::Definition(lsp_types::Definition::Location(_))) => {
-                false
-            }
-        }
+        result.is_none()
     }
 }
 
@@ -603,7 +657,7 @@ impl Translator {
             ctx,
             doc,
         } = self
-            .position_request::<lsp_types::HoverRequest>(
+            .position_request_vouched::<lsp_types::HoverRequest>(
                 &file_path,
                 position,
                 IndexingGate::Required(Capability::Hover),
@@ -683,8 +737,8 @@ impl Translator {
         targets: TargetRanges,
     ) -> Result<NormalizedLocations>
     where
-        R: GotoRequest + lsp_types::Request<Result = Option<T>>,
-        R::Params: FromPosition<Extra = ()>,
+        R: GotoRequest + SettledRequest + lsp_types::Request<Result = Option<T>>,
+        R::Params: FromPosition<Extra = ()> + Clone,
         T: GotoResponse,
     {
         let Positioned {
@@ -692,7 +746,7 @@ impl Translator {
             ctx,
             doc: _doc,
         } = self
-            .position_request::<R>(
+            .position_request_vouched::<R>(
                 file_path,
                 position,
                 IndexingGate::Required(R::CAPABILITY),
@@ -990,6 +1044,33 @@ mod tests {
     use crate::config::{IndexingReadyTimeoutSecs, ServerId, ToolKind};
     use crate::test_lsp::{client_path, write_error_response};
     use crate::util::lock_std;
+
+    /// An answer that names nothing is asked for again, so emptiness has to
+    /// agree with the locations the answer is turned into.
+    #[test]
+    fn test_goto_response_emptiness_matches_its_targets() {
+        use serde_json::json;
+
+        let location = json!({
+            "uri": "file:///a.rs",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+        });
+
+        for (answer, empty) in [
+            (json!([]), true),
+            (location.clone(), false),
+            (json!([location]), false),
+        ] {
+            let definition: lsp_types::DefinitionResponse =
+                serde_json::from_value(answer.clone()).unwrap();
+            let declared: lsp_types::DeclarationResponse = serde_json::from_value(answer).unwrap();
+
+            assert_eq!(definition.names_nothing(), empty);
+            assert_eq!(declared.names_nothing(), empty);
+            assert_eq!(goto_targets(definition).is_empty(), empty);
+            assert_eq!(goto_targets(declared).is_empty(), empty);
+        }
+    }
 
     // -----------------------------------------------------------------
     // Indexing readiness gate (`Translator::wait_for_indexing_ready`)

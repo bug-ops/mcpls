@@ -351,7 +351,7 @@ async fn a_cut_sweep_records_the_partial_watermark_or_its_own_start() {
         dirs: std::iter::once(locked.clone()).collect(),
         unplaced: false,
     };
-    let cut = SweepPlan::cut(root.clone(), CutAudience::All, BTreeMap::new());
+    let cut = SweepPlan::cut(root.clone(), Recipient::Every, BTreeMap::new());
     let began = SystemTime::now();
 
     for sweep in [began, began + Duration::from_secs(10)] {

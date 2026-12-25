@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `FileDiagnosticCounts` gains `stale`, `ToolKind::ALL` is an array, `ToolKind::as_str` takes `self`, and `Translator::handle_server_messages` no longer returns a `Result` (#1162, #1159, #1160).
+- **Breaking:** hover and go-to tools wait for a loading server and can fail with `-32050` (#1151).
+- **Breaking:** `rename_symbol`, `get_code_actions` and `get_file_rename_edits` can fail with the retryable `-32056` when a changed open document cannot be resynced (#1161).
+- The Docker image builds and runs on Debian trixie (#1165).
+- CI runs a TypeScript 7 native server and typescript-language-server 6, and the release and book tools are updated (#1164, #1166).
+- Internal cleanups: typed planning and registration states, shared definitions, and `tokio-util` `AbortOnDrop` (#1158, #1159, #1160, #1167).
 - **Breaking:** `RootUri` gains the variant `PerRoot`, the new default for phpactor entries (#1144, #1156).
 - **Breaking:** `ServerAllowlist::as_slice` is replaced by `ServerAllowlist::ids`, an iterator (#1145, #1156).
 - **Breaking:** `InitFailureHint` is no longer `Copy`, and `RootUriWithheldUntrusted` names the server entry (#1145, #1156).
@@ -54,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `get_references` without the declaration keeps imports, re-exports and implementations on TypeScript 7.1 (#1163).
+- Open documents edited on disk are resynced before requests that depend on them, so renames and references no longer use old content (#1161).
+- `get_workspace_diagnostics` resyncs changed documents and marks outdated entries `stale` (#1162).
+- `workspace_symbol_search` waits for a just-started server to enumerate its project (#1169).
+- Hover and go-to right after startup no longer return a premature answer (#1151).
+- The first request after `restart_server` no longer waits about 30 s (#1152).
+- A failed file sweep is queued again (#1157).
 - Files that are not valid UTF-8 fail with an invalid-params error naming the limitation instead of an internal I/O error (#985, #1156).
 - On macOS a fully watched root is swept every 5 minutes, so a change that FSEvents loses silently still reaches language servers (#1143, #1156).
 - File watching keeps unreadable directories across a stop, so changes made in them are reported once readable (#1098, #1156).

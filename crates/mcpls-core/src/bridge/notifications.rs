@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use jiff::Timestamp;
 use lsp_types::{Diagnostic as LspDiagnostic, Uri};
@@ -463,6 +464,9 @@ struct CachedEntry {
     owner: ServerId,
     /// Position in `owner`'s write order.
     seq: u64,
+    /// When the server's answer was stored, to tell whether the file was
+    /// written since.
+    received: SystemTime,
     origin: Origin,
 }
 
@@ -1510,6 +1514,7 @@ impl NotificationCache {
                 diagnostics,
                 owner: server_id.clone(),
                 seq,
+                received: SystemTime::now(),
                 origin: Origin::Pushed {
                     spelling,
                     version,
@@ -1749,6 +1754,7 @@ impl NotificationCache {
                 diagnostics: items.into_vec(),
                 owner: server_id.clone(),
                 seq,
+                received: SystemTime::now(),
                 origin: Origin::Pulled {
                     ticket: stamp.ticket,
                     state,
@@ -2431,6 +2437,16 @@ impl NotificationCache {
                     .map_or_else(|| Uri::from(file.0.clone()), |entry| entry.uri.clone())
             })
             .collect()
+    }
+
+    /// When the oldest non-empty report of the file `uri` names was stored.
+    pub(crate) fn oldest_report(&self, uri: &Uri) -> Option<SystemTime> {
+        self.source_keys(&DiagnosticsKey::of(uri))
+            .into_iter()
+            .filter_map(|key| self.entries.get(&key))
+            .filter(|entry| !entry.diagnostics.is_empty())
+            .map(|entry| entry.received)
+            .min()
     }
 
     /// Whether capacity eviction dropped diagnostics that are still unknown.

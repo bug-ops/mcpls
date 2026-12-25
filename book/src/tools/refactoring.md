@@ -79,6 +79,8 @@ mcpls does not return a rename that it can tell may be partial. It waits for the
 
 An ambiguous `symbol_name` never produces edits; mcpls returns the candidates instead.
 
+Before asking for edits mcpls sends the server every open file that changed on disk. If it cannot, for example because a file became a link out of the workspace, `rename_symbol`, `get_code_actions` and `get_file_rename_edits` fail with the retryable `-32056`, naming one such file.
+
 ## get_file_rename_edits
 
 Returns the edits a server wants applied when a file is renamed or moved, such as updated imports. mcpls sends `workspace/willRenameFiles` and writes nothing: it neither applies the edits nor renames the file.

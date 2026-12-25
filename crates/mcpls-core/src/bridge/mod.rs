@@ -22,6 +22,8 @@ mod workspace_roots;
 
 pub use client_path::{ClientPath, InvalidClientPath};
 pub use encoding::{InvalidPositionEncoding, LspLine, OffsetError, PositionEncoding, Utf16Column};
+#[cfg(test)]
+pub(crate) use indexing::COLD_WINDOW;
 // Not part of the crate's public API surface (unlike `IndexingPolicy`/`IndexingState`
 // above, both referenced from public signatures) -- these three exist only
 // for `config`'s default-value/validation wiring, so `pub(crate)` avoids

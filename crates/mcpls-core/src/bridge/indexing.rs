@@ -239,6 +239,15 @@ impl ProgressEntry {
 /// this, `INDEXING_READY_TIMEOUT`, and the two constants below.
 pub const INDEXING_STALENESS_BOUND: Duration = Duration::from_mins(1);
 
+/// How long after `initialized` a server may still be enumerating its project
+/// without saying so, so the first settled request is held back (#1016). Also
+/// the longest a replaced server that reports by `$/progress` is waited for
+/// before it was asked anything (#1152).
+///
+/// Measured through mcpls: pyright sends no `$/progress` and finishes
+/// enumeration at most 0.75 s after `initialized` (warm file system cache).
+pub const COLD_WINDOW: Duration = Duration::from_secs(2);
+
 /// Default maximum time, in seconds, `Translator::wait_for_indexing_ready`
 /// waits for a routed LSP server to report indexing readiness.
 ///
@@ -603,9 +612,16 @@ impl IndexingTracker {
         let IndexingReset::AwaitReplacement { within } = reset else {
             return;
         };
-        if server.is_disabled() || server.seen.is_none() {
+        let Some(source) = server.seen.filter(|_| !server.is_disabled()) else {
             return;
-        }
+        };
+        // A progress server begins its load on the first `didOpen`, which this
+        // wait holds back, so it is only waited for as long as one may still
+        // be starting by itself.
+        let within = match source {
+            IndexingSignalSource::Progress => within.min(COLD_WINDOW),
+            IndexingSignalSource::ServerStatus => within,
+        };
         tracing::debug!(%server_id, ?within, "replacement awaits its first indexing signal");
         server.tracked = Some(TrackedIndexing::AwaitingFirstSignal {
             since: Instant::now(),
@@ -1255,6 +1271,21 @@ mod tests {
             IndexingState::Loading,
             "settle window of the fresh progress entry"
         );
+    }
+
+    /// #1152: a progress server signals nothing before a `didOpen`, so waiting
+    /// the whole gate timeout for it before opening anything only stalls.
+    #[tokio::test(start_paused = true)]
+    async fn test_await_replacement_of_a_progress_server_ends_with_the_cold_window() {
+        let mut tracker = IndexingTracker::new();
+        let server = test_server();
+        tracker.observe_progress(&server, &progress("begin", 1));
+        tracker.observe_progress(&server, &progress("end", 1));
+        await_replacement(&mut tracker, &server);
+
+        tokio::time::advance(COLD_WINDOW.saturating_add(Duration::from_millis(1))).await;
+
+        assert_eq!(tracker.state(&server), IndexingState::Unknown);
     }
 
     #[test]

@@ -46,7 +46,7 @@ For each server mcpls:
 
 ## 4. Steady state
 
-- **Documents.** `textDocument/didOpen` is sent on first use of a file. Beyond `workspace.max_documents`, the least recently used unlocked document is closed with `didClose`. Edits on disk are detected on the next call and the server is resynchronized; for a file a client subscribes to, also by a sweep every two seconds ([Diagnostics and Resources](diagnostics.md#subscriptions)).
+- **Documents.** `textDocument/didOpen` is sent on first use of a file. Beyond `workspace.max_documents`, the least recently used unlocked document is closed with `didClose`. Edits on disk are detected on the next call and the server is resynchronized; before a cross-file, code action, hover, completion, signature help, inlay hint, go-to or `get_diagnostics` request, and before `get_workspace_diagnostics`, every open document is checked, not only the one named. A file that can no longer be read as text is closed. If the server cannot be brought up to date (the file became a link out of the workspace, or the server does not take the change), `rename_symbol`, `get_code_actions` and `get_file_rename_edits` fail with the retryable `-32056` instead of computing edits from old content. For a file a client subscribes to, a sweep every two seconds detects edits too ([Diagnostics and Resources](diagnostics.md#subscriptions)).
 - **Requests.** Each is bounded by `request_timeout_seconds`. A "content modified" answer (`-32802`) is retried with exponential backoff, up to 4 attempts. Completions are capped at 10 seconds.
 - **Cancellation.** When an MCP client cancels a tool call, or its connection closes, the call stops and every request it has outstanding is cancelled on the server with `$/cancelRequest`, and no retry follows. A connection that closed is noticed within 5.25 seconds (rmcp's 5 second drain plus a 250 ms check). A request that hits `request_timeout_seconds` is cancelled the same way, and the server's late reply is ignored. A cancelled `restart_server` still finishes the restarts it began. A call that mcpls itself stops because it is shutting down is reported as a shutdown, not as a cancellation, and neither writes a warning to the log.
 - **Indexing readiness.** mcpls watches the server's readiness signals (rust-analyzer's `experimental/serverStatus`, or generic `$/progress`). Whole-workspace queries wait for a server that is still indexing, up to `indexing_ready_timeout_seconds`, and then fail with a "still indexing" error instead of answering from a partial index. Signals sent during startup, a restart or a respawn are applied before the first request reaches the server. This gate never delays a server that reports no signal, and `indexing = "disabled"` opts a server out.
@@ -54,7 +54,7 @@ For each server mcpls:
 
 ### Requests that wait for the load to settle
 
-`rename_symbol`, `get_references` and the hierarchy walks (`get_incoming_calls`, `get_outgoing_calls`, `get_supertypes`, `get_subtypes`) answer from the whole project, so a half-loaded server gives half an answer. A rename built from it would change the definition and leave callers on the old name. These calls therefore take more care than the gate above:
+`rename_symbol`, `get_references`, the hierarchy walks (`get_incoming_calls`, `get_outgoing_calls`, `get_supertypes`, `get_subtypes`), `get_hover` and the go-to tools answer from the whole project, so a half-loaded server gives half an answer. A rename built from it would change the definition and leave callers on the old name. These calls therefore take more care than the gate above:
 
 1. **Cold window.** Until 2 seconds have passed since the handshake, the call is held back, because some servers read the project without announcing it. A server that already reported `quiescent: true` is not held. For a silent server the window is fixed, so one that needs longer can still answer partially. pyright does better than this, as described below.
 2. **Load while answering.** If the server was loading when the request was sent, or began loading after the file was opened, mcpls waits for the load to end and asks once more (for references and the walks, only within the limit described below). An empty second answer never replaces a non-empty first one.
@@ -68,6 +68,7 @@ All waiting ends `indexing_ready_timeout_seconds` after the call started. What y
 |------|--------|
 | `rename_symbol` | The retryable "still indexing" error (`-32050`) instead of an edit mcpls cannot vouch for |
 | `get_references` and the walks | The best answer so far, with `indexing_in_progress: true` |
+| `get_hover` and the go-to tools | `-32050`, since their results cannot say that they are partial |
 | Any of them, when the server keeps rejecting the request during a load | `-32050`, since there is no answer to return |
 
 A server counts as loading while its `experimental/serverStatus` says `quiescent: false`, or, if it sends no status, while work-done progress is open. A load that keeps sending progress stays open however long it takes; 60 seconds of silence ends it.
@@ -75,15 +76,17 @@ A server counts as loading while its `experimental/serverStatus` says `quiescent
 The calls differ in how long they wait for such a long load:
 
 - `rename_symbol` waits as long as the load keeps reporting, up to the timeout.
-- `get_references` and the walks wait only for work that started less than 60 seconds ago. For an older load that still reports, they answer at once, with `indexing_in_progress: true`.
+- `get_hover`, the go-to tools, `get_references` and the walks wait only for work that started less than 60 seconds ago. For an older load that still reports, `get_references` and the walks answer at once, with `indexing_in_progress: true`, and `get_hover` and the go-to tools fail at once with `-32050`.
 
 These checks cannot see everything. A server that loads without announcing it for longer than the cold window, or stays silent for more than 60 seconds while still loading, can give a partial answer that carries no flag.
+
+`workspace_symbol_search` waits the same way before it asks a server. If that server is the only one asked and is still enumerating its project at the timeout, the call fails with `-32050`; a search of several servers asks anyway and sets `indexing_in_progress: true`.
 
 `indexing = "disabled"` on a server skips all of this, the cold window included, and its answers are never flagged.
 
 ## 5. Failure and recovery
 
-If a server process dies, the next call that needs it respawns it, with a backoff that grows from 1 second up to 30 seconds. Documents are reopened on the new process, and the call is gated on the new server's readiness. After a crash, push-only diagnostics are lost, so results carry `push_notifications_degraded: true`.
+If a server process dies, the next call that needs it respawns it, with a backoff that grows from 1 second up to 30 seconds. Documents are reopened on the new process, and the call is gated on the new server's readiness. A server that reports its load by `$/progress` begins it only when a file is opened, so it is waited for only for the 2 second cold window before the call proceeds. After a crash, push-only diagnostics are lost, so results carry `push_notifications_degraded: true`.
 
 `restart_server` does the same on demand. It has a 5 second cooldown per server, which a restart refused before the old process stopped does not start, and requests in flight on the old process fail with the retryable `-32054`. A failed restart reports `refused`, `spawn_failed`, `initialize_failed` or `shutting_down` ([Server Monitoring and Control](../tools/server-control.md#why-a-restart-fails)).
 

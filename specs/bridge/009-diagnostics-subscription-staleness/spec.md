@@ -39,7 +39,8 @@ to each subscribed session. Nothing else in mcpls produces a notification. Three
 source dry for a server such as rust-analyzer once the document has been published once:
 
 1. **mcpls never tells the server a file was saved.** `textDocument/didSave` was never sent when
-   this spec was written (shipped since #781, sweep only: FR-009, FR-023). rust-analyzer runs its
+   this spec was written (shipped since #781 from the sweep, FR-009, FR-023, and since #1162 also from
+   `get_workspace_diagnostics`). rust-analyzer runs its
    flycheck (`cargo check`) on `didSave`, and does not re-push a changed document's diagnostics
    after the first publishes.
 2. **mcpls does not watch the disk.** The older `file_watcher` is gone. A tracked file is
@@ -81,9 +82,9 @@ report the same state.
 > not act on `workspace/diagnostic/refresh`. Option E (#648, FR-017..FR-021) adds a
 > subscription-driven sweep that resyncs and re-pulls tracked, subscribed files every 2 s, so an
 > on-disk edit that no tool call observes also notifies. #781 extends the sweep (FR-009, FR-022,
-> FR-023): it sends `didSave` to servers that advertise it, from the sweep only, and re-pulls a
-> subscribed file when another tracked file of its server changed. Push behavior is unchanged
-> (FR-007).
+> FR-023): it sends `didSave` to servers that advertise it and re-pulls a subscribed file when
+> another tracked file of its server changed. Since #1162 `get_workspace_diagnostics` sends
+> `didSave` too (FR-023). Push behavior is unchanged (FR-007).
 
 ### Out of Scope
 
@@ -98,8 +99,9 @@ report the same state.
 - A file watcher (Option C): left open in the follow-up to #648.
 - Dynamic `textDocument/didSave` registration (`client/registerCapability`): not tracked, so a
   server that asks for save notifications only that way receives none.
-- `didSave` outside the sweep: tool calls never send it.
-- `didSave` in an untrusted workspace (`WorkspaceTrust::Untrusted`): the sweep never sends it, since a
+- `didSave` from anywhere but the sweep and `get_workspace_diagnostics`: no other tool call sends
+  it, and neither does the resync before a request.
+- `didSave` in an untrusted workspace (`WorkspaceTrust::Untrusted`): it is never sent, since a
   save makes servers such as rust-analyzer run build scripts and proc macros.
 - Edits to untracked files: they never bump the sweep epoch, so they re-pull no subscribed file.
 - Notification payload changes: `notifications/resources/updated` stays URI-only; the client
@@ -204,7 +206,7 @@ The triggers in the issue are not mutually exclusive. Each option is scored on w
 | **E. Subscription-driven re-pull** | While a file has subscribers, mcpls resyncs it with the disk every 2 s and pulls it when the resync produced a state the cache holds no pulled report for; publishes on change | works with no watcher; bounded by windows over subscribed and companion files; an on-disk edit of the file itself, flycheck-only diagnostics (with B) and cross-file staleness (FR-022) | latency equals the sweep interval | One sweep task, one job per server, a per-state attempt memo, a per-server epoch | shipped (#648, #781) |
 
 > [!success] Decisions
-> - **Option set**: A, E and B from the sweep only. Triggers: a tool call that pulled (US-001, US-003) and the sweep (US-005, US-006). Options C and D are not shipped.
+> - **Option set**: A, E and B from the sweep, and B from `get_workspace_diagnostics` since #1162 (FR-023). Triggers: a tool call that pulled (US-001, US-003) and the sweep (US-005, US-006). Options C and D are not shipped.
 > - **FR-002 and pushes**: change detection applies to pull writes only. Every accepted push still notifies as before (FR-007).
 > - **Freshness bound**: the notification is enqueued before the pull's tool call returns (FR-008).
 
@@ -222,7 +224,7 @@ The EARS requirements below hold for any chosen option. Option-specific requirem
 | FR-006 | WHEN a pull request fails (timeout, `-32601`, `ContentModified`) or answers with an `unchanged` or partial report, THE SYSTEM SHALL leave the cache and subscribers unchanged | must |
 | FR-007 | WHILE a server pushes after every change, THE SYSTEM SHALL behave as before for that server: one `resources/updated` per accepted publish, including re-publishes with identical content. FR-002 applies to pull writes only; a push is never suppressed and never changes which URIs are notified for the pushed file itself; an eviction the push causes adds one notification for the evicted file (FR-013) | must |
 | FR-008 | WHEN a pull changes the merged view of a subscribed file, THE SYSTEM SHALL enqueue the notification before the pull's tool call returns | must |
-| FR-009 | Option B (`didSave` after resync) | shipped as sweep-only, see FR-023 |
+| FR-009 | Option B (`didSave` after resync) | shipped from the sweep and, since #1162, `get_workspace_diagnostics`, see FR-023 |
 | FR-010 | Option C (file watcher) | not shipped |
 | FR-011 | Option D (`workspace/diagnostic/refresh`) | not shipped |
 | FR-012 | THE SYSTEM SHALL store pull-sourced entries under the same global budgets as pushed ones (`MAX_DIAGNOSTIC_ENTRIES`, `MAX_DIAGNOSTICS_ENTRY_BYTES`, per-owner fair-share eviction, #266, #276, #284). The pulled slot (one per file, canonical URI) is not counted toward `MAX_SOURCES_PER_FILE`, so a file holds at most 8 pushed slots plus one pulled slot; a pull write never evicts a slot of the file it writes | must |
@@ -235,7 +237,7 @@ The EARS requirements below hold for any chosen option. Option-specific requirem
 | FR-020 | THE SYSTEM SHALL run the sweep of one server's files as one job at a time, so a server that stops answering stalls only its own files, and SHALL stop every job when the server shuts down | must |
 | FR-021 | THE SYSTEM SHALL read the stamp of a state from the cache's pulled slot (not from sweeper-local first-sighting state), so an edit made before the first tick, while nobody was subscribed, or across a re-subscription is still pulled once | must |
 | FR-022 | WHILE at least one session or stream subscribes to a tracked file routed to a server, THE SYSTEM SHALL also resync, without pulling, the tracked unsubscribed files routed to that server (companions): the 256 most recently used, visited at most 32 per tick in path order resuming after the last path visited, after the tick's subscribed files. A companion resync SHALL NOT change the file's LRU position and SHALL NOT open a file the tracker no longer holds. WHEN a visit finds a file's text changed (by the sweep's own resync or by a tool call's; opening an evicted file again with the same text is no change), THE SYSTEM SHALL send `didSave` per FR-023 and advance the epoch of the file's server, comparing with what the sweep last saw of the file, which it keeps for the 256 most recently visited files it no longer visits (bridge/016), and a subscribed file SHALL be pulled again when its server's epoch moved since its last pull attempt, under FR-017's retry cap and at most 8 such epoch-driven pulls per server per 2 s window (the rest wait for a later tick), except that a file whose own state moved and whose pulled slot already answers it is not pulled | must |
-| FR-023 | WHEN a sweep visit finds a file's content changed, within one opening or by the file being opened again, THE SYSTEM SHALL, outside `WorkspaceTrust::Untrusted`, send `textDocument/didSave` for it, before any pull, only if the server's `textDocumentSync.save` advertises it: `save: true` or `SaveOptions`, with the text only when `includeText` is true. The bare `TextDocumentSyncKind` form, an absent capability and `save: false` advertise nothing. THE SYSTEM SHALL advertise `textDocument.synchronization.didSave` without dynamic registration, SHALL track no dynamic `didSave` registration and SHALL NOT send `didSave` from a tool call. The subscriber condition holds because the sweep visits only servers with a subscribed file | must |
+| FR-023 | WHEN a sweep visit finds a file's content changed, within one opening or by the file being opened again, THE SYSTEM SHALL, outside `WorkspaceTrust::Untrusted`, send `textDocument/didSave` for it, before any pull, only if the server's `textDocumentSync.save` advertises it: `save: true` or `SaveOptions`, with the text only when `includeText` is true. The bare `TextDocumentSyncKind` form, an absent capability and `save: false` advertise nothing. THE SYSTEM SHALL advertise `textDocument.synchronization.didSave` without dynamic registration, SHALL track no dynamic `didSave` registration and SHALL NOT send `didSave` from a tool call other than `get_workspace_diagnostics`. For the sweep, the subscriber condition holds because it visits only servers with a subscribed file. WHEN `get_workspace_diagnostics` resyncs the open documents (mcp/001 FR-017), THE SYSTEM SHALL, under the same trust and capability gates and whether or not anything is subscribed, send `didSave` for each document whose new content the server got by `didChange` and has not been told is saved, including one resynced by an earlier tool call. The two paths keep separate records, so a change that both observe can be announced twice | must |
 | FR-016 | WHEN the routed diagnostics server for a file has failed to start, is initializing, or has been marked `push_degraded` and no pull is possible, THE SYSTEM SHALL keep the existing mcp/002 FR-009..FR-012 behavior and SHALL NOT fabricate notifications | must |
 
 ### Files on network shares (#1034)
@@ -263,7 +265,7 @@ mapped drive), while the server and the cache name it `file://host/share/...`.
 | NFR-004 | Cache budget | Pull-sourced entries never raise the cache above its existing global bounds (1,000 entries, 1 MiB per entry, 8 sources per file). A pull-only server (one that never pushes) must not be able to evict another server's entries beyond its fair share. |
 | NFR-005 | Lock discipline | Cache writes follow the pump's rule: the cache lock is never held across an LSP round trip, and a pull-sourced write takes it only for the store (as `handle_diagnostics` already does for its read). |
 | NFR-006 | LSP load | The feature adds at most one answered pull per subscribed tracked file per (opening, document version, server epoch), up to 3 more for failed ones, plus the `didChange` of a resync and at most one `didSave` per changed file visited; it adds none for a file that has not changed, however many ticks pass. Without a subscriber it adds no traffic. (Option D, not shipped, would add at most one re-pull per tracked file per refresh.) |
-| NFR-007 | Cost containment | `didSave` makes servers re-run their on-save checks (rust-analyzer: `cargo check`, build scripts, procedural macros) after each edit while a file of that server is subscribed; the frequency, not the risk class, is new. It is bounded by the two windows and sent only to a server that advertises it. The sweep does nothing while nothing is subscribed, and its memo is bounded by the subscribed files and the companion set. |
+| NFR-007 | Cost containment | `didSave` makes servers re-run their on-save checks (rust-analyzer: `cargo check`, build scripts, procedural macros) after each edit while a file of that server is subscribed; the frequency, not the risk class, is new. It is bounded by the two windows and sent only to a server that advertises it. The sweep does nothing while nothing is subscribed, and its memo is bounded by the subscribed files and the companion set. `get_workspace_diagnostics` starts the same checks for documents changed since their last save, without any subscription; the call does not wait for them, but a later request that waits for the server to finish its work can. |
 | NFR-008 | Type safety | Pull-versus-push provenance is a closed typed enum on the cache entry, not a string or boolean flag; the changed/unchanged decision returns a typed outcome the pump and the tool path consume exhaustively. |
 | NFR-009 | Compatibility | `notifications/resources/updated` payload, `resources/read` schema, `get_cached_diagnostics` and `get_diagnostics` tool schemas are unchanged (no `tool_surface.json` change). |
 | NFR-010 | Merge cost | Merging a file's sources costs a lookup per pushed diagnostic (comparison grouped by normalized `(severity, code)`), not a scan of the pulled ones; a file at the entry cap merges in well under a second, since every read path runs the merge on a runtime worker |
@@ -298,7 +300,7 @@ mapped drive), while the server and the cache name it `file://host/share/...`.
 | `didSave` sent to a server that closes the document on save semantics | Not applicable: sent only per FR-023's capability gate |
 | An edit to a file the tracker does not hold | No `didSave`: it is sent only for a content change a visit observes (FR-023); the first visit of a file is a baseline |
 | A file opened again (evicted and reopened, so its server receives `didOpen`) | `didSave` is sent when a visit observes the new opening, as for an edit (FR-023); under `WorkspaceTrust::Untrusted` none is sent |
-| A file resynced by a tool call while outside the companion set (memo trimmed, tracker state already current) | Known limitation: the next visit sees no change, so no `didSave` is sent |
+| A file resynced by a tool call while outside the companion set (memo trimmed, tracker state already current) | Known limitation: the next visit sees no change, so the sweep sends no `didSave`; the next `get_workspace_diagnostics` does (FR-023) |
 | A server that registers `textDocument/didSave` dynamically | Receives none: only the static `textDocumentSync.save` is read (FR-023) |
 | A tracked companion evicted between selection and visit | The probe finds it untracked and skips it; it is not opened again (FR-022) |
 | `git checkout` rewrites 300 tracked files | Visited through the windows over several ticks; each changed file is saved once and its server's epoch advances; subscribed files are pulled again when visited |
@@ -328,7 +330,7 @@ Compared with merging the cache into the pull at read time, results differ in fo
 | SC-007 | Writing pull-sourced entries for 1,100 distinct files stays within `MAX_DIAGNOSTIC_ENTRIES` and does not evict another server's entries below its fair share | Unit test on `NotificationCache` |
 | SC-008 | A flycheck-sourced pushed warning survives a clean pull and a later pull-sourced error survives a push | Unit test |
 | SC-009 | A stalled session does not delay another session's notification (mcp/002 FR-006 test shape extended to pull-triggered publishes) | Integration test |
-| SC-010 | `didSave` is sent exactly once after the `didChange` of a changed file, with the text only when `includeText` is true, and never to a server that did not advertise it (Kind form, absent, `false`) | `diagnostics::sweep_tests` and `translator::save_support` unit tests |
+| SC-010 | The sweep sends `didSave` exactly once after the `didChange` of a changed file, with the text only when `includeText` is true, and never to a server that did not advertise it (Kind form, absent, `false`) | `diagnostics::sweep_tests` and `translator::save_support` unit tests |
 | SC-011 | An edit made before the first tick, while nobody was subscribed, or across a re-subscription notifies once; 100 idle ticks pull nothing; a state whose report is not stored is pulled once | `runtime::disk_sweep` and `diagnostics::sweep_tests` unit tests |
 | SC-012 | A server that never answers stalls only its own files; a dead server is neither respawned nor sent anything | `runtime::disk_sweep` and `diagnostics::sweep_tests` unit tests |
 | SC-013 | A pull dropped right after its report was stored still delivers the notification | `diagnostics::sweep_tests` unit test |
@@ -345,7 +347,7 @@ Compared with merging the cache into the pull at read time, results differ in fo
 
 ### Ask first
 - Adding a dependency (`notify` for Option C) or a new CLI/config option (e.g. `--diagnostics-didsave`, watcher ignore list).
-- Sending `didSave` from anywhere but the sweep, or without the FR-023 gate: it triggers real `cargo check` runs in the user's workspace.
+- Sending `didSave` from anywhere but the sweep and `get_workspace_diagnostics`, or without the FR-023 gate: it triggers real `cargo check` runs in the user's workspace.
 - Changing the notify-on-every-publish behavior for push servers (FR-007), which alters mcp/002 FR-004 and its test expectations.
 - Changing `Translator`'s constructor or ownership to reach the session registry.
 
@@ -370,7 +372,7 @@ All questions of the draft are resolved:
 - Eviction of a subscribed entry is announced for pull-triggered and push-triggered evictions alike (#649); protecting subscribed entries from eviction was rejected because it breaks the fair-share and aggregate bounds.
 - `previous_result_id` stays `None`.
 - Sweep extension (#781): subscribed files are swept first with the 64-file window and cursor, so a file's own edit keeps its latency; companions have their own window and a path-keyed cursor, and are resynced with a probe that never touches the LRU order and never re-tracks. A per-server epoch, advanced by any observed change, makes subscribed files due for a pull; pulls never advance it, so there is no feedback loop.
-- `didSave` is sent only from the sweep, once per changed file visited (the flycheck of the earlier save of a file is cancelled by rust-analyzer), and only when the static capability asks for it; the client advertises `synchronization.didSave` without dynamic registration.
+- `didSave` is sent from the sweep, once per changed file visited (the flycheck of the earlier save of a file is cancelled by rust-analyzer), and from `get_workspace_diagnostics` for open documents changed since their last save (#1162), in both cases only when the static capability asks for it; the client advertises `synchronization.didSave` without dynamic registration.
 - Cache representation (#693): a cached entry carries one `Origin`, either pushed (with its URI spelling) or pulled (with ticket, tracked opening and the document version it was requested at), so pull bookkeeping cannot outlive its slot and a pulled report is always versioned. Document versions and openings are the `DocumentVersion` and `Opening` types, never bare integers. Push and pull writes share one eviction routine (`make_room`): a write that finds nothing to evict is dropped and leaves the server's eviction overflow as it was.
 - Severity (#693): `ReportedSeverity` is the single severity order for the report and the size cap; a diagnostic without a (recognized) severity counts as information in both, so the cap no longer drops it before hints.
 

@@ -33,6 +33,8 @@ pub use bounded_secs::{
 };
 pub use command_stem::CommandStem;
 pub use host_os::HostOs;
+#[cfg(test)]
+pub(crate) use instances::RootIndex;
 pub(crate) use instances::{InstanceScope, MAX_INSTANCES_PER_ENTRY, RootAssignment};
 pub(crate) use language::is_typescript_or_javascript;
 pub use language::{base_language_id, react_variant_language_id};

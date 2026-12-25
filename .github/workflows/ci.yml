@@ -276,10 +276,19 @@ jobs:
         run: chmod +x target/debug/mcpls
       - name: Install rust-analyzer
         run: rustup component add rust-analyzer rust-src
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
       - name: Install TypeScript toolchain
-        run: npm install --global typescript-language-server@5.1.3 typescript@5.9.3
+        run: npm install --global --ignore-scripts typescript-language-server@6.1.0 typescript@6.0.3
       - name: Run e2e tests
-        run: cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --run-ignored ignored-only -E 'kind(test)'
+        run: cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --run-ignored ignored-only -E 'kind(test) and not binary(typescript_native_e2e)'
+      # Replaces the global TypeScript 6, so mcpls selects the native tsc
+      - name: Install TypeScript 7
+        run: npm install --global --ignore-scripts typescript@7.1.2
+      - name: Run native TypeScript e2e tests
+        run: cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --run-ignored ignored-only -E 'binary(typescript_native_e2e)'
 
   msrv:
     name: MSRV check (1.100)

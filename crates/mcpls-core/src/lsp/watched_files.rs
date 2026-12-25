@@ -152,7 +152,7 @@ impl From<FileChangeKind> for FileChangeType {
 
 impl Flag for FileChangeKind {
     /// The bit values of the LSP `WatchKind`.
-    fn bit(self) -> u8 {
+    fn bit(self) -> u32 {
         match self {
             Self::Created => 0b001,
             Self::Changed => 0b010,
@@ -181,7 +181,7 @@ fn watch_kinds(kind: Option<WatchKind>) -> Option<WatchKinds> {
     let wanted = kind.map_or(u32::MAX, u32::from);
     let kinds = ALL_KINDS
         .into_iter()
-        .filter(|kind| wanted & u32::from(kind.bit()) != 0)
+        .filter(|kind| wanted & kind.bit() != 0)
         .fold(WatchKinds::empty(), WatchKinds::with);
     (!kinds.is_empty()).then_some(kinds)
 }
@@ -440,13 +440,29 @@ impl WatchSnapshot {
 }
 
 /// A registration id within [`MAX_REGISTRATION_ID_BYTES`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct RegistrationId(String);
 
 impl RegistrationId {
     fn new(id: String) -> Option<Self> {
         (id.len() <= MAX_REGISTRATION_ID_BYTES).then_some(Self(id))
     }
+}
+
+/// One registration of watched-file watchers, as decoded from a request.
+#[derive(Debug)]
+struct WatcherRegistration {
+    id: RegistrationId,
+    watchers: Vec<FileSystemWatcher>,
+}
+
+/// The registrations of one request; reads
+/// [`RegistrationCoverage::Truncated`] when one with an over-long id was
+/// dropped.
+#[derive(Debug)]
+struct Decoded {
+    registrations: Vec<WatcherRegistration>,
+    coverage: RegistrationCoverage,
 }
 
 /// Whether every registration was recorded.
@@ -529,17 +545,13 @@ impl RegistrationPlan {
     /// most [`MAX_PARSED_WATCHERS`] of them.
     fn new(
         mut usage: BTreeMap<RegistrationId, Usage>,
-        registrations: Vec<(String, Vec<FileSystemWatcher>)>,
+        registrations: Vec<WatcherRegistration>,
         parse: impl Fn(FileSystemWatcher) -> Result<Option<ParsedWatcher>, OverLong>,
     ) -> Self {
         let mut changes = BTreeMap::new();
         let mut coverage = RegistrationCoverage::Complete;
         let mut budget = MAX_PARSED_WATCHERS;
-        for (id, watchers) in registrations {
-            let Some(id) = RegistrationId::new(id) else {
-                coverage = RegistrationCoverage::Truncated;
-                continue;
-            };
+        for WatcherRegistration { id, watchers } in registrations {
             usage.remove(&id);
             changes.insert(id.clone(), None);
             if usage.len() >= MAX_REGISTRATIONS {
@@ -590,17 +602,17 @@ impl RegistrationPlan {
 /// A request's change, decoded and not applied yet.
 #[derive(Debug)]
 enum Change {
-    Register(Vec<(String, Vec<FileSystemWatcher>)>, RegistrationCoverage),
-    Unregister(Vec<String>),
+    Register(Vec<WatcherRegistration>, RegistrationCoverage),
+    Unregister(Vec<RegistrationId>),
 }
 
 impl Change {
-    fn ids(&self) -> Vec<&str> {
+    fn ids(&self) -> Vec<&RegistrationId> {
         match self {
             Self::Register(registrations, _) => {
-                registrations.iter().map(|(id, _)| id.as_str()).collect()
+                registrations.iter().map(|entry| &entry.id).collect()
             }
-            Self::Unregister(ids) => ids.iter().map(String::as_str).collect(),
+            Self::Unregister(ids) => ids.iter().collect(),
         }
     }
 
@@ -609,10 +621,10 @@ impl Change {
         match self {
             Self::Register(registrations, _) => registrations
                 .iter()
-                .map(|(id, watchers)| {
+                .map(|WatcherRegistration { id, watchers }| {
                     watchers
                         .iter()
-                        .fold(ITEM_COST.saturating_add(id.len()), |total, watcher| {
+                        .fold(ITEM_COST.saturating_add(id.0.len()), |total, watcher| {
                             let (glob, base) = watcher_text_bytes(watcher);
                             total
                                 .saturating_add(ITEM_COST)
@@ -623,20 +635,20 @@ impl Change {
                 .fold(0, usize::saturating_add),
             Self::Unregister(ids) => ids
                 .iter()
-                .map(|id| ITEM_COST.saturating_add(id.len()))
+                .map(|id| ITEM_COST.saturating_add(id.0.len()))
                 .fold(0, usize::saturating_add),
         }
     }
 
     /// The change without the ids `later` names, and those ids.
-    fn split(self, later: impl Fn(&str) -> bool) -> (Self, HashSet<String>) {
+    fn split(self, later: impl Fn(&RegistrationId) -> bool) -> (Self, HashSet<RegistrationId>) {
         let mut superseded = HashSet::new();
         let kept = match self {
             Self::Register(mut registrations, trimmed) => {
-                registrations.retain(|(id, _)| {
-                    let kept = !later(id);
+                registrations.retain(|entry| {
+                    let kept = !later(&entry.id);
                     if !kept {
-                        superseded.insert(id.clone());
+                        superseded.insert(entry.id.clone());
                     }
                     kept
                 });
@@ -660,19 +672,14 @@ impl Change {
 /// Cuts a decoded registration request down to what applying it could keep, so
 /// a queued job holds little more than the compile's own limits. Reads
 /// [`RegistrationCoverage::Truncated`] when a watcher was cut.
-fn trimmed(mut registrations: Vec<(String, Vec<FileSystemWatcher>)>) -> Change {
-    let mut coverage = RegistrationCoverage::Complete;
+fn trimmed(decoded: Decoded) -> Change {
+    let Decoded {
+        mut registrations,
+        mut coverage,
+    } = decoded;
     let mut budget = MAX_PARSED_WATCHERS;
     let mut text_room = MAX_TRIMMED_TEXT;
-    for (id, watchers) in &mut registrations {
-        // `RegistrationPlan::new` refuses the id and spends nothing on it.
-        if id.len() > MAX_REGISTRATION_ID_BYTES {
-            shorten_id(id);
-            watchers.clear();
-            watchers.shrink_to_fit();
-            coverage = RegistrationCoverage::Truncated;
-            continue;
-        }
+    for WatcherRegistration { watchers, .. } in &mut registrations {
         let received = watchers.len();
         // One past the limit, so the plan still sees the registration as cut.
         watchers.truncate(budget.min(MAX_WATCHERS.saturating_add(1)));
@@ -697,12 +704,6 @@ fn trimmed(mut registrations: Vec<(String, Vec<FileSystemWatcher>)>) -> Change {
         watchers.shrink_to_fit();
     }
     Change::Register(registrations, coverage)
-}
-
-/// Cuts an over-long id to just past the limit, so it is still refused.
-fn shorten_id(id: &mut String) {
-    id.truncate(id.ceil_char_boundary(MAX_REGISTRATION_ID_BYTES.saturating_add(1)));
-    id.shrink_to_fit();
 }
 
 /// The bytes of a watcher's glob and of its base URI.
@@ -754,7 +755,7 @@ impl Reply {
 #[derive(Debug)]
 struct Waiting {
     reply: Reply,
-    ids: HashSet<String>,
+    ids: HashSet<RegistrationId>,
 }
 
 #[derive(Debug)]
@@ -770,7 +771,7 @@ struct Job {
 struct Queue {
     jobs: VecDeque<Job>,
     /// How many queued jobs name each id.
-    ids: HashMap<String, usize>,
+    ids: HashMap<RegistrationId, usize>,
     /// The summed cost of `jobs`.
     cost: usize,
     /// Requests with a reply still to be sent.
@@ -782,7 +783,7 @@ struct Queue {
 impl Queue {
     fn push(&mut self, job: Job) {
         for id in job.change.ids() {
-            let count = self.ids.entry(id.to_owned()).or_default();
+            let count = self.ids.entry(id.clone()).or_default();
             *count = count.saturating_add(1);
         }
         self.cost = self.cost.saturating_add(job.cost);
@@ -904,7 +905,7 @@ impl Shared {
             let queue = lock_std(&self.queue);
             change.split(|id| queue.ids.contains_key(id))
         };
-        let installed: Vec<String> = change.ids().into_iter().map(str::to_owned).collect();
+        let installed: Vec<RegistrationId> = change.ids().into_iter().cloned().collect();
         let applied = if installed.is_empty() && !superseded.is_empty() {
             Applied::Done
         } else {
@@ -951,10 +952,10 @@ impl Shared {
     fn apply_register(
         &self,
         joint: BuildSet,
-        registrations: Vec<(String, Vec<FileSystemWatcher>)>,
+        registrations: Vec<WatcherRegistration>,
         trimmed: RegistrationCoverage,
     ) -> Applied {
-        if registrations.is_empty() {
+        if registrations.is_empty() && trimmed == RegistrationCoverage::Complete {
             return Applied::Done;
         }
         let (usage, existing) = {
@@ -1007,15 +1008,13 @@ impl Shared {
         Applied::Done
     }
 
-    fn apply_unregister(&self, ids: Vec<String>) -> Applied {
+    fn apply_unregister(&self, ids: Vec<RegistrationId>) -> Applied {
         let removed = {
             let mut state = lock_std(&self.state);
             let had_watchers = !state.registrations.is_empty();
             let mut removed = false;
             for id in ids {
-                if let Some(id) = RegistrationId::new(id) {
-                    removed |= state.registrations.remove(&id).is_some();
-                }
+                removed |= state.registrations.remove(&id).is_some();
             }
             state.note_lapse(had_watchers);
             if removed {
@@ -1093,10 +1092,11 @@ impl WatchRegistry {
     /// `-32602` when the params or the options of a watched-file registration
     /// do not decode; nothing is recorded then.
     pub fn register(&self, params: Option<&Value>) -> Result<(), JsonRpcError> {
-        let decoded = decode_registrations(params)?;
-        if !decoded.is_empty() {
-            self.apply_now(Change::Register(decoded, RegistrationCoverage::Complete));
-        }
+        let Decoded {
+            registrations,
+            coverage,
+        } = decode_registrations(params)?;
+        self.apply_now(Change::Register(registrations, coverage));
         Ok(())
     }
 
@@ -1144,8 +1144,7 @@ impl WatchRegistry {
         id: RequestId,
         commands: &mpsc::Sender<ClientCommand>,
     ) -> Result<(), JsonRpcError> {
-        let mut ids = decode_unregistrations(params)?;
-        ids.iter_mut().for_each(shorten_id);
+        let ids = decode_unregistrations(params)?;
         self.defer(Change::Unregister(ids), id, commands)
     }
 
@@ -1315,31 +1314,45 @@ fn decode<T: serde::de::DeserializeOwned>(params: Option<&Value>) -> Result<T, J
         .ok_or_else(invalid_params)
 }
 
-fn decode_registrations(
-    params: Option<&Value>,
-) -> Result<Vec<(String, Vec<FileSystemWatcher>)>, JsonRpcError> {
+fn decode_registrations(params: Option<&Value>) -> Result<Decoded, JsonRpcError> {
     let RegistrationParams { registrations } = decode(params)?;
-    registrations
+    let mut decoded = Decoded {
+        registrations: Vec::new(),
+        coverage: RegistrationCoverage::Complete,
+    };
+    for registration in registrations
         .into_iter()
         .filter(|registration| registration.method == DID_CHANGE_WATCHED_FILES)
-        .map(decode_options)
-        .collect()
+    {
+        let options = decode_options(&registration)?;
+        match RegistrationId::new(registration.id) {
+            Some(id) => decoded.registrations.push(WatcherRegistration {
+                id,
+                watchers: options.watchers,
+            }),
+            None => decoded.coverage = RegistrationCoverage::Truncated,
+        }
+    }
+    Ok(decoded)
 }
 
-fn decode_unregistrations(params: Option<&Value>) -> Result<Vec<String>, JsonRpcError> {
+/// The ids a request unregisters; an over-long one was never recorded.
+fn decode_unregistrations(params: Option<&Value>) -> Result<Vec<RegistrationId>, JsonRpcError> {
     let UnregistrationParams { unregisterations } = decode(params)?;
-    Ok(unregisterations.into_iter().map(|entry| entry.id).collect())
+    Ok(unregisterations
+        .into_iter()
+        .filter_map(|entry| RegistrationId::new(entry.id))
+        .collect())
 }
 
 fn decode_options(
-    registration: Registration,
-) -> Result<(String, Vec<FileSystemWatcher>), JsonRpcError> {
-    let options = registration
+    registration: &Registration,
+) -> Result<DidChangeWatchedFilesRegistrationOptions, JsonRpcError> {
+    registration
         .register_options
         .as_ref()
         .and_then(|options| DidChangeWatchedFilesRegistrationOptions::deserialize(options).ok())
-        .ok_or_else(invalid_params)?;
-    Ok((registration.id, options.watchers))
+        .ok_or_else(invalid_params)
 }
 
 #[cfg(test)]
@@ -1705,7 +1718,8 @@ mod tests {
                     return false;
                 }
             }
-            self.kinds & kind.bit() != 0 && matcher.is_match(slashed(rest.as_path()).as_ref())
+            u32::from(self.kinds) & kind.bit() != 0
+                && matcher.is_match(slashed(rest.as_path()).as_ref())
         }
     }
 

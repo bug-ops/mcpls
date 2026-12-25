@@ -158,18 +158,19 @@ Analyzing a workspace is not a safe operation for an untrusted workspace, and
   On Windows a directory below a root that is a junction or a volume
   mounted in a folder is a reparse point and is refused.
 
-- **Save notifications.** While a file of a server is subscribed, mcpls sends
-  `textDocument/didSave` to that server, from the diagnostics sweep only, for
-  each tracked file it sees changed on disk (at most 64 subscribed and 32
-  unsubscribed files per 2 s tick), when the server advertises
-  `textDocumentSync.save` (the client capabilities declare
-  `synchronization.didSave`). Servers then re-run
-  their on-save checks, such as rust-analyzer's build scripts and procedural
-  macros, after each edit. The risk class (workspace code the server runs)
-  already existed; the frequency is new. Dynamic `didSave` registration is not
-  tracked. In untrusted-workspace mode the sweep never sends `didSave`. A
-  `didSave` follows a content digest, so only a file whose text changed sends
-  one.
+- **Save notifications.** mcpls sends `textDocument/didSave` from two places,
+  and only to a server that advertises `textDocumentSync.save` (the client
+  capabilities declare `synchronization.didSave`). While a file of a server is
+  subscribed, the diagnostics sweep sends it for each tracked file it sees
+  changed on disk (at most 64 subscribed and 32 unsubscribed files per 2 s
+  tick). A `get_workspace_diagnostics` call sends it, with or without a
+  subscription, for each open file of a running server whose content changed
+  since the server was last told of a save. Servers then re-run their on-save
+  checks, such as rust-analyzer's build scripts and procedural macros. The risk
+  class (workspace code the server runs) already existed; the frequency is new.
+  Dynamic `didSave` registration is not tracked. In untrusted-workspace mode
+  mcpls never sends `didSave`. A `didSave` follows a content digest, so only a
+  file whose text changed sends one.
 
 - **Explicitly configured workspace binaries.** A server `command` you configure,
   for example a TypeScript 7 `tsc` for the native server (`tsc --lsp --stdio`),

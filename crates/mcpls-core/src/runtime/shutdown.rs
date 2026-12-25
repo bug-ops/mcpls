@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDrop;
 use tracing::{error, info, warn};
 
 use crate::bridge::Translator;
 use crate::transport::ShutdownSignal;
-use crate::util::AbortOnDrop;
 
 /// Bounds how long [`shutdown`] waits for the background LSP init task
 /// (see [`spawn_lsp_servers_background`](super::startup::spawn_lsp_servers_background)) to finish after cancellation is
@@ -140,7 +140,7 @@ pub async fn shutdown(
     // an unwind out of `shutdown_servers().await` below — otherwise that path
     // would merely detach the task instead of stopping it, unlike the
     // equivalent abort-on-timeout handling in `await_lsp_init_handle`.
-    let _abort_force_exit_on_signal = AbortOnDrop(&force_exit_on_signal);
+    let _abort_force_exit_on_signal = AbortOnDrop::new(force_exit_on_signal.abort_handle());
 
     info!("Shutting down LSP servers...");
     translator.shutdown_servers().await;

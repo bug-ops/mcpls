@@ -27,7 +27,7 @@ use super::servers::IdleState;
 use crate::bridge::ClientPath;
 use crate::config::{LanguageId, LanguageMap, RouteTable, ServerId, ToolKind, ToolRouter};
 use crate::error::{Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure};
-use crate::util::lock_std;
+use crate::util::{Flag, FlagSet, lock_std};
 
 /// Whether one route of a tool would be dispatched to a capable server.
 ///
@@ -167,7 +167,7 @@ enum Readiness {
 /// Computed once per snapshot through [`Capability::is_supported`], so the
 /// snapshot never clones a server's full `ServerCapabilities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CapabilitySet(u32);
+pub struct CapabilitySet(FlagSet<Capability>);
 
 impl CapabilitySet {
     /// The capabilities `caps` advertises.
@@ -176,13 +176,19 @@ impl CapabilitySet {
             .into_iter()
             .filter(|capability| capability.is_supported(caps))
             .fold(Self::default(), |set, capability| {
-                Self(set.0 | 1 << capability as u32)
+                Self(set.0.with(capability))
             })
     }
 
     /// Whether `capability` is in the set.
-    pub const fn contains(self, capability: Capability) -> bool {
-        self.0 & (1 << capability as u32) != 0
+    pub fn contains(self, capability: Capability) -> bool {
+        self.0.contains(capability)
+    }
+}
+
+impl Flag for Capability {
+    fn bit(self) -> u32 {
+        1 << self as u32
     }
 }
 
@@ -644,7 +650,7 @@ mod tests {
     use super::super::testing::translator_with_capabilities;
     use super::*;
     use crate::config::{
-        FileExtension, InstanceScope, LspServerConfig, RootAssignment, ServerCommand,
+        FileExtension, InstanceScope, LspServerConfig, RootAssignment, RootIndex, ServerCommand,
         ServerSettlement,
     };
     use crate::error::UntrustedRefusal;
@@ -716,11 +722,11 @@ mod tests {
         }
         assert_eq!(Capability::for_tool(ToolKind::Diagnostics), None);
         for tool in ToolKind::ALL {
-            let expected = usize::from(*tool != ToolKind::Diagnostics);
+            let expected = usize::from(tool != ToolKind::Diagnostics);
             assert_eq!(
                 Capability::ALL
                     .iter()
-                    .filter(|c| c.tool_kind() == *tool && c.is_primary())
+                    .filter(|c| c.tool_kind() == tool && c.is_primary())
                     .count(),
                 expected,
                 "{tool}"
@@ -739,7 +745,7 @@ mod tests {
             config.name = Some(ServerId::new(id).unwrap());
             config
         });
-        let assignment = RootAssignment::new(&roots, &[0, 1]).unwrap();
+        let assignment = RootAssignment::new(&roots, &[RootIndex(0), RootIndex(1)]).unwrap();
         let scopes: Vec<InstanceScope> = InstanceScope::all(assignment).collect();
         let instances = configs.iter().zip(scopes.iter().map(Some));
         let router = Arc::new(ToolRouter::from_instances(instances, &roots).unwrap());

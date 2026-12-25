@@ -41,7 +41,7 @@ use self::source::{
     WatchOp, event_channel, is_package_dir,
 };
 use self::sweep::{
-    CutAudience, MAX_SWEPT_ENTRIES, SweepCause, SweepCoverage, SweepOutcome, SweepPlan, sweep,
+    MAX_SWEPT_ENTRIES, Recipient, SweepCause, SweepCoverage, SweepOutcome, SweepPlan, sweep,
 };
 use crate::bridge::{ChangeFlush, FileWatchWiring, Translator, try_path_to_uri};
 use crate::config::ServerId;
@@ -778,6 +778,24 @@ struct SweepDone {
     took: Duration,
 }
 
+/// What became of one directory watched on its own.
+enum SingleWatch {
+    Watched,
+    /// It is gone, so there is nothing to watch.
+    Vanished,
+    /// It is there and could not be watched.
+    Refused,
+}
+
+/// The sweep on the blocking pool and what is left to settle should it not
+/// finish.
+struct RunningSweep {
+    task: JoinHandle<Result<SweepDone>>,
+    plan: SweepPlan,
+    /// Set once watching stopped under it, which records its debts.
+    stop: Arc<AtomicBool>,
+}
+
 struct Engine {
     setup: Setup,
     sink: EventSink,
@@ -795,11 +813,7 @@ struct Engine {
     /// sweep when it registers again.
     lapse_deletions: HashMap<ConnectionId, Vec<PathBuf>>,
     plans: Vec<(Instant, SweepPlan)>,
-    running: Option<JoinHandle<Result<SweepDone>>>,
-    /// What the running registration sweep owes each connection it serves.
-    running_owed: Vec<(ConnectionId, PathBuf, SystemTime)>,
-    /// The running sweep as it is queued again if it fails, when periodic.
-    running_periodic: Option<SweepPlan>,
+    running: Option<RunningSweep>,
     stop_sweeps: Arc<AtomicBool>,
     not_before: HashMap<PathBuf, Instant>,
     last_flush: SystemTime,
@@ -813,11 +827,13 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
-async fn finished<T>(
-    task: &mut Option<JoinHandle<T>>,
-) -> std::result::Result<T, tokio::task::JoinError> {
-    match task {
-        Some(task) => task.await,
+/// Resolves when the running sweep ends, never without one; the sweep stays in
+/// place for [`Engine::finish_sweep`] to take.
+async fn finished(
+    running: &mut Option<RunningSweep>,
+) -> std::result::Result<Result<SweepDone>, tokio::task::JoinError> {
+    match running {
+        Some(running) => (&mut running.task).await,
         None => std::future::pending().await,
     }
 }
@@ -1017,8 +1033,6 @@ impl Engine {
             lapse_deletions: HashMap::new(),
             plans: Vec::new(),
             running: None,
-            running_owed: Vec::new(),
-            running_periodic: None,
             stop_sweeps: Arc::default(),
             not_before: HashMap::new(),
             last_flush: SystemTime::now(),
@@ -1039,10 +1053,7 @@ impl Engine {
                 () = signal.raised() => self.reconcile().await,
                 Some(event) = self.queue.events.recv() => self.ingest(event),
                 () = until(flush_at) => self.flush(None).await,
-                done = finished(&mut self.running) => {
-                    self.running = None;
-                    self.finish_sweep(done).await;
-                }
+                done = finished(&mut self.running) => self.finish_sweep(done).await,
                 () = until(sweep_at), if idle => self.start_sweep(),
                 batch = next_batch(self.watching.batches()) => self.watch_batch(batch).await,
                 Some(loss) = self.lost.recv() => self.record_loss(&loss),
@@ -1160,9 +1171,7 @@ impl Engine {
         // A recursive watch already covers what a cut listing left out.
         if self.watching.per_directory().is_some() {
             for dir in &scanned.truncated_dirs {
-                if let Some(root) = self.root_of(dir).cloned() {
-                    self.mark_partial(&root);
-                }
+                self.mark_partial_around(dir);
             }
         }
         for dir in scanned
@@ -1171,7 +1180,7 @@ impl Engine {
             .chain(scanned.truncated_dirs)
         {
             let already = scanned.reported.remove(&dir).unwrap_or_default();
-            let plan = SweepPlan::cut(dir, CutAudience::All, already);
+            let plan = SweepPlan::cut(dir, Recipient::Every, already);
             self.plan_sweep(Instant::now(), plan);
         }
         scanned
@@ -1222,9 +1231,7 @@ impl Engine {
                     "new directories kept appearing while watched; the roots are swept"
                 );
                 for dir in &fresh {
-                    if let Some(root) = self.root_of(dir).cloned() {
-                        self.mark_partial(&root);
-                    }
+                    self.mark_partial_around(dir);
                 }
                 return;
             }
@@ -1410,7 +1417,7 @@ impl Engine {
                     deadline_after(now, SWEEP_SPACING),
                     SweepPlan::cut(
                         dir.clone(),
-                        CutAudience::One(loss.connection),
+                        Recipient::One(loss.connection),
                         BTreeMap::new(),
                     ),
                 );
@@ -1444,18 +1451,17 @@ impl Engine {
     }
 
     /// Queues a sweep, merging it into one already waiting for the same work.
-    fn plan_sweep(&mut self, due: Instant, plan: SweepPlan) {
-        match self
-            .plans
-            .iter_mut()
-            .find(|(_, queued)| queued.absorbs(&plan))
-        {
-            Some((queued_due, queued)) => {
-                *queued_due = (*queued_due).min(due);
-                queued.absorb(plan);
+    fn plan_sweep(&mut self, due: Instant, mut plan: SweepPlan) {
+        for (queued_due, queued) in &mut self.plans {
+            match queued.absorb(plan) {
+                Ok(()) => {
+                    *queued_due = (*queued_due).min(due);
+                    return;
+                }
+                Err(unmerged) => plan = unmerged,
             }
-            None => self.plans.push((due, plan)),
         }
+        self.plans.push((due, plan));
     }
 
     /// When the queued sweep that may start soonest may start.
@@ -1490,28 +1496,30 @@ impl Engine {
         };
         let known = self.known.snapshot();
         let stop = Arc::clone(&self.stop_sweeps);
-        self.running_owed = self.owed_if_stopped(&plan);
-        self.running_periodic = plan.periodic_again();
-        self.running = Some(tokio::spawn(on_blocking_pool(
-            BackgroundTask::FileWatch,
-            move || {
-                let began = SystemTime::now();
-                let started = std::time::Instant::now();
-                let outcome = sweep(&plan, &within, &known, &stop);
-                SweepDone {
-                    plan,
-                    outcome,
-                    began,
-                    took: started.elapsed(),
-                }
-            },
-        )));
+        let unfinished = plan.clone();
+        let task = tokio::spawn(on_blocking_pool(BackgroundTask::FileWatch, move || {
+            let began = SystemTime::now();
+            let started = std::time::Instant::now();
+            let outcome = sweep(&plan, &within, &known, &stop);
+            SweepDone {
+                plan,
+                outcome,
+                began,
+                took: started.elapsed(),
+            }
+        }));
+        self.running = Some(RunningSweep {
+            task,
+            plan: unfinished,
+            stop: Arc::clone(&self.stop_sweeps),
+        });
     }
 
     async fn finish_sweep(
         &mut self,
         done: std::result::Result<Result<SweepDone>, tokio::task::JoinError>,
     ) {
+        let running = self.running.take();
         let SweepDone {
             mut plan,
             outcome,
@@ -1521,14 +1529,14 @@ impl Engine {
             Ok(Ok(done)) => done,
             Ok(Err(error)) => {
                 debug!(error = %ErrorChain(&error), "a file sweep did not finish");
-                self.retry_periodic();
+                self.retry_sweep(running);
                 return;
             }
             Err(failed) => {
                 if let Some(panic) = PanicMessage::from_join_error(failed) {
                     error!(%panic, "a file sweep panicked");
                 }
-                self.retry_periodic();
+                self.retry_sweep(running);
                 return;
             }
         };
@@ -1550,7 +1558,6 @@ impl Engine {
         for path in &outcome.vanished {
             self.known.remove(path);
         }
-        self.running_owed.clear();
         if plan.cause() == SweepCause::Backstop
             && !(outcome.present.is_empty() && outcome.vanished.is_empty())
         {
@@ -1632,10 +1639,23 @@ impl Engine {
         self.plan_periodic(plan.cause(), root, since);
     }
 
-    /// Queues a failed periodic sweep again, from where it looked back to.
-    fn retry_periodic(&mut self) {
-        if let Some(plan) = self.running_periodic.take() {
-            self.plan_periodic(plan.cause(), plan.root(), plan.since());
+    /// Queues a failed sweep again, so what it owed is not lost. The retry is
+    /// spaced, as a walk may fail every time.
+    fn retry_sweep(&mut self, failed: Option<RunningSweep>) {
+        let Some(RunningSweep { mut plan, stop, .. }) = failed else {
+            return;
+        };
+        if stop.load(Ordering::Relaxed) {
+            self.keep_suspects(&mut plan);
+            return;
+        }
+        match plan.cause() {
+            cause @ (SweepCause::Partial | SweepCause::Backstop) => {
+                self.plan_periodic(cause, plan.root(), plan.since());
+            }
+            SweepCause::Rescan | SweepCause::Lost | SweepCause::Registered | SweepCause::Cut => {
+                self.plan_sweep(deadline_after(Instant::now(), SWEEP_SPACING), plan);
+            }
         }
     }
 
@@ -1838,6 +1858,13 @@ impl Engine {
         self.mark_partial_since_unless_partial(root, self.mark());
     }
 
+    /// Marks partial the root that `dir` lies below.
+    fn mark_partial_around(&mut self, dir: &Path) {
+        if let Some(root) = self.root_of(dir).cloned() {
+            self.mark_partial(&root);
+        }
+    }
+
     /// Leaves the look-back of a root already partial as it is.
     fn mark_partial_since_unless_partial(&mut self, root: &Path, since: SystemTime) {
         if self
@@ -1976,9 +2003,7 @@ impl Engine {
             .saturating_sub(per_directory.watched.len());
         if fresh.len() > room {
             for dir in fresh.split_off(room) {
-                if let Some(root) = self.root_of(&dir).cloned() {
-                    self.mark_partial(&root);
-                }
+                self.mark_partial_around(&dir);
             }
         }
         for chunk in fresh.chunks(WATCH_BATCH) {
@@ -1999,9 +2024,7 @@ impl Engine {
             };
             if limit {
                 for dir in chunk {
-                    if let Some(root) = self.root_of(dir).cloned() {
-                        self.mark_partial(&root);
-                    }
+                    self.mark_partial_around(dir);
                 }
                 // Abandoning the enumeration leaves every root short of watches.
                 if let Some(enumeration) = self.watching.take_enumeration() {
@@ -2033,8 +2056,14 @@ impl Engine {
                         source.update(vec![WatchOp::NonRecursive(dir.clone())])
                     };
                     let limit = matches!(result, Err(WatchError::Limit));
-                    let vanished = std::fs::symlink_metadata(&dir).is_err();
-                    outcomes.push((dir, result.is_ok(), vanished));
+                    let watch = if result.is_ok() {
+                        SingleWatch::Watched
+                    } else if std::fs::symlink_metadata(&dir).is_err() {
+                        SingleWatch::Vanished
+                    } else {
+                        SingleWatch::Refused
+                    };
+                    outcomes.push((dir, watch));
                     if limit {
                         return (outcomes, true);
                     }
@@ -2045,12 +2074,14 @@ impl Engine {
         let Ok(Some((outcomes, limit))) = tried else {
             return false;
         };
-        for (dir, watched, vanished) in outcomes {
-            if watched {
-                self.record_watched([dir]);
-            } else if !vanished && let Some(root) = self.root_of(&dir).cloned() {
-                debug!("a directory could not be watched; its root is swept instead");
-                self.mark_partial(&root);
+        for (dir, watch) in outcomes {
+            match watch {
+                SingleWatch::Watched => self.record_watched([dir]),
+                SingleWatch::Vanished => {}
+                SingleWatch::Refused => {
+                    debug!("a directory could not be watched; its root is swept instead");
+                    self.mark_partial_around(&dir);
+                }
             }
         }
         limit
@@ -2218,6 +2249,12 @@ impl Engine {
     }
 
     async fn stop_watching(&mut self) {
+        // A sweep that was already stopped has its debts recorded.
+        let mut owed = self
+            .running
+            .as_ref()
+            .filter(|running| !running.stop.load(Ordering::Relaxed))
+            .map_or_default(|running| self.owed_if_stopped(&running.plan));
         self.setup.active.store(false, Ordering::Release);
         self.stop_sweeps.store(true, Ordering::Relaxed);
         let unreadable = match std::mem::replace(&mut self.watching, Watching::stopped()) {
@@ -2232,7 +2269,6 @@ impl Engine {
         self.watching = Watching::Stopped { unreadable };
         // A registration or lapse sweep that did not finish runs again when
         // the connection comes back, or is owed to its next sweep.
-        let mut owed = std::mem::take(&mut self.running_owed);
         for (_, mut plan) in std::mem::take(&mut self.plans) {
             self.keep_suspects(&mut plan);
             owed.extend(self.owed_if_stopped(&plan));
@@ -2309,7 +2345,7 @@ impl Engine {
     async fn shutdown(mut self) {
         self.stop_watching().await;
         if let Some(running) = self.running.take()
-            && let Err(failed) = running.await
+            && let Err(failed) = running.task.await
             && let Some(panic) = PanicMessage::from_join_error(failed)
         {
             error!(%panic, "a file sweep panicked");

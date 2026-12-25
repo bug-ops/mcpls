@@ -91,7 +91,7 @@ fn is_within(path: &Path, root: &Path, rule: CaseRule) -> bool {
 /// Whether two paths name one file by spelling alone, with the platform's
 /// lenient case rule. No filesystem access, so links are not followed.
 pub fn same_file_lexical(a: &Path, b: &Path) -> bool {
-    strip_root(a, b, CaseRule::LEXICAL).is_some_and(|rest| rest.as_os_str().is_empty())
+    strip_root(a, b, CaseRule::LEXICAL).is_some_and(Path::is_empty)
 }
 
 /// Resolves `.` and `..` without touching the filesystem; `..` never rises

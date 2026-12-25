@@ -1186,13 +1186,20 @@ mod tests {
         })
     }
 
-    /// Drains `stream`, answering every probe in `answer_in` when `answering`;
+    /// What a drained stream does with the probes it carries.
+    #[derive(Clone, Copy)]
+    enum Probes {
+        Answer,
+        Ignore,
+    }
+
+    /// Drains `stream`, treating its probes as `probes` says, in `answer_in`;
     /// finishes when the stream ends.
     fn spawn_drain<S>(
         manager: &std::sync::Arc<CappedSessionManager>,
         answer_in: &rmcp::transport::streamable_http_server::session::SessionId,
         stream: S,
-        answering: bool,
+        probes: Probes,
     ) -> tokio::task::JoinHandle<()>
     where
         S: futures::Stream<
@@ -1207,7 +1214,9 @@ mod tests {
         tokio::spawn(async move {
             let mut stream = Box::pin(stream);
             while let Some(message) = stream.next().await {
-                if let Some(reply) = probe_reply(&message).filter(|_| answering) {
+                if matches!(probes, Probes::Answer)
+                    && let Some(reply) = probe_reply(&message)
+                {
                     manager.accept_message(&answer_in, reply).await.unwrap();
                 }
             }
@@ -1234,7 +1243,7 @@ mod tests {
     async fn test_answering_get_listener_outlives_rmcp_keep_alive() {
         let (manager, id, serving) = probed_session().await;
         let stream = manager.create_standalone_stream(&id).await.unwrap();
-        let listener = spawn_drain(&manager, &id, stream, true);
+        let listener = spawn_drain(&manager, &id, stream, Probes::Answer);
 
         tokio::time::sleep(rmcp::transport::streamable_http_server::session::local::SessionConfig::DEFAULT_KEEP_ALIVE * 2).await;
 
@@ -1332,7 +1341,7 @@ mod tests {
         let silent = manager.create_standalone_stream(&id).await.unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            spawn_drain(&manager, &id, silent, false),
+            spawn_drain(&manager, &id, silent, Probes::Ignore),
         )
         .await
         .unwrap_or_else(|_| panic!("a silent stream must end"))
@@ -1401,7 +1410,7 @@ mod tests {
         let (probed, serving_a) = initialized_session(&manager).await;
         let (other, serving_b) = initialized_session(&manager).await;
         let stream = manager.create_standalone_stream(&probed).await.unwrap();
-        let task = spawn_drain(&manager, &other, stream, true);
+        let task = spawn_drain(&manager, &other, stream, Probes::Answer);
 
         tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await

@@ -159,7 +159,7 @@ THEN it is answered without a fixed delay beyond what a cold start of that serve
 
 | ID | Requirement | Priority |
 |----|-------------|----------|
-| FR-001 | WHEN a server is replaced by `restart_server` or by an automatic respawn THE SYSTEM SHALL treat the replacement as loading until it reports readiness or the bounded gate timeout elapses, for servers that report readiness signals | must |
+| FR-001 | WHEN a server is replaced by `restart_server` or by an automatic respawn THE SYSTEM SHALL treat the replacement as loading until it reports readiness or the bounded gate timeout elapses, for servers that report readiness signals. A server that reports by `$/progress` starts its load on the first `didOpen`, which this wait holds back, so it is waited for only for the cold window ([[bridge/006-lsp-indexing-readiness-gate/spec\|bridge/006]] FR-017) (#1152) | must |
 | FR-002 | WHEN a whole-workspace read tool (`IndexingGate::Required`) is called while the replacement is in that state THE SYSTEM SHALL wait within the gate's bounded timeout, or return the retryable `WorkspaceIndexing` error, and SHALL NOT return an unqualified empty result | must |
 | FR-003 | WHEN the replacement reports readiness THE SYSTEM SHALL stop gating without further delay (no added latency in the ready case) | must |
 | FR-004 | WHEN the bounded timeout elapses without a readiness signal THE SYSTEM SHALL end the gate, so a server that stops reporting is never blocked indefinitely | must |

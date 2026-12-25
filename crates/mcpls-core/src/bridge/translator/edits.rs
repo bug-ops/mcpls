@@ -650,7 +650,8 @@ impl Translator {
     /// does not advertise `renameProvider` support, or the server is still
     /// indexing the workspace (see `Translator::wait_for_indexing_ready`) --
     /// a rename needs the same whole-workspace reference index as
-    /// `get_references`.
+    /// `get_references`. Returns [`Error::DocumentsOutOfSync`] when the server
+    /// may still hold old content of an open file.
     pub async fn handle_rename(
         &self,
         file_path: ClientPath,
@@ -676,12 +677,22 @@ impl Translator {
             )
             .await?;
 
+        Ok(self.rename_result(response, &ctx, "rename edit").await)
+    }
+
+    /// The result of a rename whose server answered `response`.
+    async fn rename_result(
+        &self,
+        response: Option<lsp_types::WorkspaceEdit>,
+        ctx: &EncodingCtx,
+        edit_kind: &str,
+    ) -> RenameResult {
         let (changes, dropped) = if let Some(edit) = response {
             convert_workspace_edit(
                 edit,
-                &ctx,
+                ctx,
                 &self.workspace_roots,
-                "rename edit",
+                edit_kind,
                 &mut ItemBudget::new(),
             )
             .await
@@ -689,11 +700,11 @@ impl Translator {
             (vec![], DroppedEdits::default())
         };
 
-        Ok(RenameResult {
+        RenameResult {
             changes,
             dropped,
             positions_degraded: ctx.positions_degraded(),
-        })
+        }
     }
 
     /// Handle a request for the edits the server wants applied when the file
@@ -705,7 +716,8 @@ impl Translator {
     /// workspace, `new_path` is outside it, protected or a directory, the
     /// routed server does not support `workspace/willRenameFiles` or
     /// registered no filter covering `old_path`, no settled answer can be had
-    /// while the server loads, or the request fails.
+    /// while the server loads, the server may still hold old content of an
+    /// open file ([`Error::DocumentsOutOfSync`]), or the request fails.
     pub(crate) async fn handle_file_rename_edits(
         &self,
         old_path: ClientPath,
@@ -739,24 +751,7 @@ impl Translator {
             .result;
 
         let ctx = self.encoding_ctx(doc.server_id());
-        let (changes, dropped) = if let Some(edit) = response {
-            convert_workspace_edit(
-                edit,
-                &ctx,
-                &self.workspace_roots,
-                "file rename edit",
-                &mut ItemBudget::new(),
-            )
-            .await
-        } else {
-            (vec![], DroppedEdits::default())
-        };
-
-        Ok(RenameResult {
-            changes,
-            dropped,
-            positions_degraded: ctx.positions_degraded(),
-        })
+        Ok(self.rename_result(response, &ctx, "file rename edit").await)
     }
 
     /// The URI of `new_path`, which need not exist: inside the roots, not
@@ -1035,7 +1030,8 @@ impl Translator {
     /// Returns an error if the LSP request fails, the file cannot be opened,
     /// the routed server does not advertise `codeActionProvider` support, or
     /// the server is still indexing the workspace (see
-    /// `wait_for_indexing_ready`).
+    /// `wait_for_indexing_ready`). Returns [`Error::DocumentsOutOfSync`] when
+    /// the server may still hold old content of an open file.
     pub async fn handle_code_actions(
         &self,
         file_path: ClientPath,

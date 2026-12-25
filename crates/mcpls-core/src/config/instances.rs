@@ -9,71 +9,78 @@ use std::sync::Arc;
 /// Most servers one `per_root` entry starts.
 pub const MAX_INSTANCES_PER_ENTRY: usize = 8;
 
-/// The position in `roots` of the innermost root containing `path`.
-pub fn innermost_root<P: AsRef<Path>>(
-    roots: impl IntoIterator<Item = P>,
+/// The position of a workspace root in the configured list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RootIndex(pub usize);
+
+/// The position of an instance among those of one `per_root` entry, the first
+/// being the one for paths outside every root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InstanceIndex(usize);
+
+/// The key of the innermost of `roots` containing `path`.
+pub fn innermost_root<K, P: AsRef<Path>>(
+    roots: impl IntoIterator<Item = (K, P)>,
     path: &Path,
-) -> Option<usize> {
+) -> Option<K> {
     roots
         .into_iter()
-        .enumerate()
         .filter(|(_, root)| path.starts_with(root))
         .max_by_key(|(_, root)| root.as_ref().components().count())
-        .map(|(position, _)| position)
+        .map(|(key, _)| key)
 }
 
 /// Every workspace root assigned to exactly one instance of a `per_root` entry.
 #[derive(Debug)]
 pub struct RootAssignment {
-    roots: Vec<PathBuf>,
-    /// The root position of each instance, in configured order.
-    instance_roots: Vec<usize>,
-    /// The instance of each root.
-    owners: Vec<usize>,
+    /// Each workspace root, in configured order, with the instance serving it.
+    roots: Vec<(PathBuf, InstanceIndex)>,
+    /// The root of each instance, in instance order.
+    instance_roots: Vec<RootIndex>,
 }
 
 impl RootAssignment {
-    /// Assigns the canonical `roots` to one instance per root position in
-    /// `matched`, up to [`MAX_INSTANCES_PER_ENTRY`]; `None` without any.
+    /// Assigns the canonical `roots` to one instance per root in `matched`, up
+    /// to [`MAX_INSTANCES_PER_ENTRY`]; `None` without any.
     ///
     /// A root goes to the innermost instance root containing it, else to the
     /// first instance.
-    pub fn new(roots: &[PathBuf], matched: &[usize]) -> Option<Self> {
-        let instance_roots: Vec<usize> = matched
+    pub fn new(roots: &[PathBuf], matched: &[RootIndex]) -> Option<Self> {
+        let (instance_roots, instance_paths): (Vec<RootIndex>, Vec<&PathBuf>) = matched
             .iter()
-            .copied()
-            .filter(|&position| position < roots.len())
+            .filter_map(|&index| Some((index, roots.get(index.0)?)))
             .take(MAX_INSTANCES_PER_ENTRY)
-            .collect();
+            .unzip();
         if instance_roots.is_empty() {
             return None;
         }
-        let instance_paths: Vec<&PathBuf> = instance_roots
+        let roots = roots
             .iter()
-            .filter_map(|&position| roots.get(position))
-            .collect();
-        let owners = roots
-            .iter()
-            .map(|root| innermost_root(&instance_paths, root).unwrap_or(0))
+            .map(|root| {
+                let instances = instance_paths
+                    .iter()
+                    .enumerate()
+                    .map(|(position, path)| (InstanceIndex(position), path));
+                let owner = innermost_root(instances, root).unwrap_or_default();
+                (root.clone(), owner)
+            })
             .collect();
         Some(Self {
-            roots: roots.to_vec(),
+            roots,
             instance_roots,
-            owners,
         })
     }
 
     /// The number of instances.
-    pub const fn instance_count(&self) -> usize {
+    const fn instance_count(&self) -> usize {
         self.instance_roots.len()
     }
 
     /// The instance serving `path`: that of the innermost workspace root
     /// containing it, else the first.
-    pub fn owner_of(&self, path: &Path) -> usize {
-        innermost_root(&self.roots, path)
-            .and_then(|position| self.owners.get(position).copied())
-            .unwrap_or(0)
+    fn owner_of(&self, path: &Path) -> InstanceIndex {
+        let owners = self.roots.iter().map(|(root, owner)| (*owner, root));
+        innermost_root(owners, path).unwrap_or_default()
     }
 }
 
@@ -81,7 +88,7 @@ impl RootAssignment {
 #[derive(Debug, Clone)]
 pub struct InstanceScope {
     assignment: Arc<RootAssignment>,
-    instance: usize,
+    instance: InstanceIndex,
 }
 
 impl InstanceScope {
@@ -89,9 +96,9 @@ impl InstanceScope {
     pub fn all(assignment: RootAssignment) -> impl Iterator<Item = Self> {
         let count = assignment.instance_count();
         let assignment = Arc::new(assignment);
-        (0..count).map(move |instance| Self {
+        (0..count).map(move |position| Self {
             assignment: Arc::clone(&assignment),
-            instance,
+            instance: InstanceIndex(position),
         })
     }
 
@@ -108,16 +115,20 @@ impl InstanceScope {
     /// The instance's own root first, then every other root assigned to it.
     pub fn folders(&self) -> Vec<PathBuf> {
         let assignment = &self.assignment;
-        let own = assignment.instance_roots.get(self.instance).copied();
+        let own = assignment.instance_roots.get(self.instance.0).copied();
         let others = assignment
-            .owners
+            .roots
             .iter()
             .enumerate()
-            .filter(|&(position, &owner)| owner == self.instance && own != Some(position))
-            .map(|(position, _)| position);
-        own.into_iter()
+            .filter(|&(position, &(_, owner))| {
+                owner == self.instance && own != Some(RootIndex(position))
+            })
+            .map(|(_, (root, _))| root);
+        own.and_then(|index| assignment.roots.get(index.0))
+            .map(|(root, _)| root)
+            .into_iter()
             .chain(others)
-            .filter_map(|position| assignment.roots.get(position).cloned())
+            .cloned()
             .collect()
     }
 }
@@ -131,7 +142,8 @@ mod tests {
     }
 
     fn scopes(roots: &[&str], matched: &[usize]) -> Vec<InstanceScope> {
-        InstanceScope::all(RootAssignment::new(&paths(roots), matched).unwrap()).collect()
+        let matched: Vec<RootIndex> = matched.iter().copied().map(RootIndex).collect();
+        InstanceScope::all(RootAssignment::new(&paths(roots), &matched).unwrap()).collect()
     }
 
     #[test]

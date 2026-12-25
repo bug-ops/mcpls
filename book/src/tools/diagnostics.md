@@ -68,7 +68,9 @@ While the file's server is still starting it returns the retryable `ServerInitia
 
 ## get_workspace_diagnostics
 
-Counts the diagnostics mcpls holds for the whole workspace, so an assistant can see which files have problems without asking about each one. It reads the same cache as `get_cached_diagnostics`, sends nothing to a server and starts none.
+Counts the diagnostics mcpls holds for the whole workspace, so an assistant can see which files have problems without asking about each one. It reads the same cache as `get_cached_diagnostics`, sends no request and starts no server. Before reading, it sends each running server the open documents that changed on disk, waiting at most 2 seconds.
+
+For those documents it also sends `textDocument/didSave` to servers that advertise it, which starts their on-save checks, such as rust-analyzer's `cargo check` with the workspace's build scripts and procedural macros. The call does not wait for the results, so call again to read them. A hover or go-to request made while the checks run may wait for them, or fail with `-32050`. In an [untrusted workspace](../advanced/untrusted-mode.md) mcpls sends no `didSave`.
 
 Arguments, both optional: `min_severity` (`error`, `warning`, `information` or `hint`, the default, which counts everything) and `limit` (default 50, at most 200 files).
 
@@ -88,7 +90,7 @@ Arguments, both optional: `min_severity` (`error`, `warning`, `information` or `
 }
 ```
 
-Files with the most errors come first, then by path. `totals` and `total_files` cover every matching file, and `truncated: true` means some are not listed. The counts for a file are those of `get_cached_diagnostics`, which also gives the messages. Only published diagnostics are covered, so a file that is missing is not proven clean: the server may not have analyzed it. `evicted: true` means the cache dropped diagnostics to make room.
+Files with the most errors come first, then by path. `totals` and `total_files` cover every matching file, and `truncated: true` means some are not listed. The counts for a file are those of `get_cached_diagnostics`, which also gives the messages. Only published diagnostics are covered, so a file that is missing is not proven clean: the server may not have analyzed it. A file written after its report arrived, or removed since, carries `stale: true`: its counts may be out of date. A file mcpls has open is marked only when its content changed. The mark goes away once the server publishes the file again, so ask again shortly. Some servers publish only when the diagnostics change, as rust-analyzer does with `checkOnSave = false`: after an edit that changes none, the mark stays. `get_diagnostics` does not replace published reports: `cargo check` errors in its answer can describe the old content until the server is sent `didSave`, for example by `get_workspace_diagnostics`. The mark stays while an older published report is counted. `evicted: true` means the cache dropped diagnostics to make room.
 
 ## format_document
 

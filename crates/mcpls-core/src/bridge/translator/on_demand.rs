@@ -787,7 +787,7 @@ mod tests {
         let roots: Vec<PathBuf> = (0..configs.len())
             .map(|number| PathBuf::from(format!("/instance/{number}")))
             .collect();
-        let matched: Vec<usize> = (0..configs.len()).collect();
+        let matched: Vec<_> = (0..configs.len()).map(crate::config::RootIndex).collect();
         let assignment = RootAssignment::new(&roots, &matched).unwrap();
         let scopes: Vec<InstanceScope> = InstanceScope::all(assignment).collect();
         let router = ToolRouter::from_instances(

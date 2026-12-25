@@ -5936,7 +5936,7 @@
   {
     "name": "get_workspace_diagnostics",
     "title": "Workspace Diagnostics",
-    "description": "Error, warning, information and hint counts per file over the whole workspace, most errors first. Starts no server; only published diagnostics count, so a missing file is not proven clean and `evicted: true` means some were dropped. `get_cached_diagnostics` gives a file's messages.",
+    "description": "Error, warning, information and hint counts per file over the whole workspace, most errors first. Starts no server; only published diagnostics count, so a missing file is not proven clean, `stale: true` marks old counts and `evicted: true` means some were dropped. `get_cached_diagnostics` gives a file's messages.",
     "inputSchema": {
       "$defs": {
         "DiagnosticSeverity": {
@@ -6009,6 +6009,10 @@
               "format": "uint",
               "minimum": 0,
               "type": "integer"
+            },
+            "stale": {
+              "description": "File changed or gone since its oldest counted report.",
+              "type": "boolean"
             },
             "warning": {
               "description": "Warnings.",

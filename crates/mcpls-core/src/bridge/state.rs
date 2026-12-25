@@ -411,6 +411,10 @@ pub(super) struct DocumentState {
     text: DocumentText,
     disk: Option<DiskSync>,
     synced: HashMap<ServerId, DocumentVersion>,
+    /// The servers sent a `didChange` and no `didSave` since.
+    unsaved: HashSet<ServerId>,
+    /// When `text` was taken from the file.
+    text_since: SystemTime,
     opened: Opening,
     /// When this document was last accessed via `ensure_open`
     /// (`Self::touch`), used to pick the least-recently-used entry when
@@ -432,6 +436,8 @@ impl PartialEq for DocumentState {
             text,
             disk,
             synced,
+            unsaved: _,
+            text_since: _,
             opened: _,
             last_accessed: _,
         } = self;
@@ -457,6 +463,8 @@ impl DocumentState {
             text,
             disk: None,
             synced: HashMap::new(),
+            unsaved: HashSet::new(),
+            text_since: SystemTime::now(),
             opened,
             last_accessed: Instant::now(),
         }
@@ -539,6 +547,7 @@ impl DocumentState {
         );
         self.version = version;
         self.text = text;
+        self.text_since = SystemTime::now();
         self.disk = snap;
     }
 
@@ -555,6 +564,7 @@ impl DocumentState {
     /// Forgets `server`'s sync history for this document.
     fn forget_server(&mut self, server: &ServerId) {
         self.synced.remove(server);
+        self.unsaved.remove(server);
     }
 }
 
@@ -689,6 +699,62 @@ pub(super) enum Forget {
     Busy,
     /// The path is not tracked.
     Absent,
+}
+
+/// Whether a resync also tells a server that the files it was sent new
+/// content of were saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Saves {
+    /// Send `didSave`, so a server that checks on save reports on the change.
+    Announce,
+    /// Send `didChange` only: a save can start a build that the request the
+    /// resync precedes would then wait for.
+    Withhold,
+}
+
+/// How the tracked text of a document relates to its file.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TextStamp {
+    /// When the text was taken from the file.
+    pub(super) since: SystemTime,
+    /// The file as it was when last found to hold the text.
+    pub(super) disk: Option<DiskSync>,
+}
+
+/// A document a server was told about, with what is needed to tell whether the
+/// server still has its current content.
+#[derive(Debug)]
+pub(super) struct SyncCandidate {
+    path: PathBuf,
+    disk: Option<DiskSync>,
+    /// Whether the server was told an older version than the tracked one.
+    lagging: bool,
+    /// Whether the server was sent a `didChange` and no `didSave` since.
+    unsaved: bool,
+}
+
+impl SyncCandidate {
+    /// The file the server was told about.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The path, when the server may hold other content than the file does,
+    /// or is owed a `didSave` that `saves` says to send.
+    ///
+    /// Stats the file, so it runs on the blocking pool.
+    pub(super) fn into_stale_path(self, saves: Saves) -> Option<PathBuf> {
+        let save_owed = saves == Saves::Announce && self.unsaved;
+        let unchanged = !save_owed
+            && !self.lagging
+            && self.disk.is_some_and(|disk| {
+                disk.mtime_settled
+                    && std::fs::metadata(&self.path).is_ok_and(|meta| {
+                        meta.modified().ok() == disk.mtime && meta.len() == disk.size
+                    })
+            });
+        (!unchanged).then_some(self.path)
+    }
 }
 
 /// How many times a server's sync history was forgotten, so a sync that began
@@ -1228,6 +1294,45 @@ impl DocumentTracker {
             pending.servers.remove(server);
             !pending.servers.is_empty()
         });
+    }
+
+    /// Whether `server` was sent a `didChange` for `path` and no `didSave`
+    /// since.
+    pub(super) fn is_unsaved(&self, path: &Path, server: &ServerId) -> bool {
+        lock_std(&self.documents)
+            .get(path)
+            .is_some_and(|state| state.unsaved.contains(server))
+    }
+
+    /// Records that `server` has been told `path` was saved.
+    pub(super) fn mark_saved(&self, path: &Path, server: &ServerId) {
+        if let Some(state) = lock_std(&self.documents).get_mut(path) {
+            state.unsaved.remove(server);
+        }
+    }
+
+    /// The [`TextStamp`] of `path`; `None` when it is not tracked.
+    pub(super) fn text_stamp(&self, path: &Path) -> Option<TextStamp> {
+        lock_std(&self.documents).get(path).map(|state| TextStamp {
+            since: state.text_since,
+            disk: state.disk(),
+        })
+    }
+
+    /// Every tracked document `server` was told about.
+    pub(super) fn sync_candidates(&self, server: &ServerId) -> Vec<SyncCandidate> {
+        lock_std(&self.documents)
+            .iter()
+            .filter_map(|(path, state)| {
+                let synced = state.synced_version(server)?;
+                Some(SyncCandidate {
+                    path: path.clone(),
+                    disk: state.disk(),
+                    lagging: synced < state.version,
+                    unsaved: state.unsaved.contains(server),
+                })
+            })
+            .collect()
     }
 
     /// How many tracked documents `server`'s current process has been sent.
@@ -1950,6 +2055,9 @@ impl DocumentTracker {
         // clearing yet and will correctly clear the entry this commits.
         if self.generation(server) == generation {
             st.mark_synced(server.clone(), target_version);
+            if !is_first_open {
+                st.unsaved.insert(server.clone());
+            }
         }
         drop(documents);
 
@@ -2632,6 +2740,33 @@ mod tests {
         assert!(tracker.is_empty());
     }
 
+    /// A server told an older version is resynced although the file on disk
+    /// matches the tracked text.
+    #[test]
+    fn test_a_lagging_server_is_stale_on_an_unchanged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, "fn a() {}").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let candidate = |lagging| SyncCandidate {
+            path: path.clone(),
+            disk: Some(DiskSync {
+                mtime: meta.modified().ok(),
+                size: meta.len(),
+                mtime_settled: true,
+                content_checked_at: Instant::now(),
+            }),
+            lagging,
+            unsaved: false,
+        };
+
+        assert_eq!(candidate(false).into_stale_path(Saves::Withhold), None);
+        assert_eq!(
+            candidate(true).into_stale_path(Saves::Withhold),
+            Some(path.clone())
+        );
+    }
+
     /// The pair a sweep reads is one state of one opening: reopening a path
     /// changes the opening in the same read, and a document the server was not
     /// told the latest version of is `Lagging`.
@@ -3278,6 +3413,8 @@ mod tests {
             text: DocumentText::new("fn main() {}".to_string()),
             disk: None,
             synced: HashMap::new(),
+            unsaved: HashSet::new(),
+            text_since: SystemTime::now(),
             opened: Opening(0),
             last_accessed: Instant::now(),
         };

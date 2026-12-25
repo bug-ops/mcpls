@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::bounded_secs::{IdleStopSecs, TimeoutSecs};
 use super::command_stem::CommandStem;
 use super::host_os::HostOs;
+use super::instances::RootIndex;
 use super::language::is_typescript_or_javascript;
 use super::language_id::LanguageId;
 #[cfg(test)]
@@ -221,13 +222,13 @@ impl MarkerScan {
     /// The positions, ascending, of the scanned roots that hold a marker of the
     /// `per_root` entry `server`; every root for an entry without markers.
     #[must_use]
-    pub(crate) fn matching_roots(&self, server: &LspServerConfig) -> Vec<usize> {
+    pub(crate) fn matching_roots(&self, server: &LspServerConfig) -> Vec<RootIndex> {
         let markers = server
             .heuristics
             .as_ref()
             .map_or_default(|heuristics| heuristics.project_markers.as_slice());
         if markers.is_empty() {
-            return (0..self.root_count).collect();
+            return (0..self.root_count).map(RootIndex).collect();
         }
         let mut roots: Vec<usize> = self
             .matched
@@ -237,7 +238,7 @@ impl MarkerScan {
             .collect();
         roots.sort_unstable();
         roots.dedup();
-        roots
+        roots.into_iter().map(RootIndex).collect()
     }
 }
 

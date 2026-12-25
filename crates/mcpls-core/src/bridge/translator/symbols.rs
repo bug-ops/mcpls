@@ -224,18 +224,18 @@ impl Translator {
     /// server is reported, never respawned. With fewer, the single-server
     /// path below applies unchanged.
     ///
-    /// Deliberately not gated on indexing readiness, unlike other
-    /// whole-workspace queries (e.g. `references`, call hierarchy
-    /// incoming/outgoing calls): it resolves via `resolve_any` rather than a
-    /// per-file route, so it never goes through `prepare_gated_document`
-    /// (the only chokepoint `IndexingGate` applies to) at all. Whether/how to
-    /// gate it was deferred as a separate open question (spec FR-008) and
-    /// remains a known limitation (#423).
+    /// Not gated on indexing readiness, unlike other whole-workspace queries:
+    /// it resolves via `resolve_any` rather than a per-file route, so it never
+    /// goes through `prepare_gated_document` (spec FR-008, #423). A server
+    /// that was just started is still waited for until its cold window passed
+    /// and its file enumeration ended, or it would answer with no symbols.
     ///
     /// # Errors
     ///
     /// Returns an error if the LSP request fails, no server is configured, or
     /// the routed server does not advertise `workspaceSymbolProvider` support.
+    /// With one eligible server, returns [`Error::WorkspaceIndexing`] when it
+    /// still may not know its files by the deadline.
     pub async fn handle_workspace_symbol(
         &self,
         query: WorkspaceQuery,
@@ -250,8 +250,9 @@ impl Translator {
         }
 
         let server_id = self.workspace_symbol_server()?;
+        let started = Instant::now();
+        let deadline = self.on_demand_deadline();
         if lock_std(&self.servers).idle_state(&server_id).is_some() {
-            let deadline = self.on_demand_deadline();
             self.start_on_demand(&server_id, deadline, BackoffPolicy::Honor)
                 .await?;
         }
@@ -270,6 +271,16 @@ impl Translator {
             }
         })?;
         self.require_capability(&server_id, Capability::WorkspaceSymbols)?;
+        if !self
+            .wait_for_enumeration(&server_id, &client, deadline)
+            .await
+        {
+            return Err(Error::WorkspaceIndexing {
+                server_id,
+                elapsed_secs: started.elapsed().as_secs(),
+            });
+        }
+        self.refresh_for_request(&server_id, &client).await;
         self.flush_changes(&client).await;
 
         let response =
@@ -487,13 +498,16 @@ impl Translator {
         if let Err(error) = self.require_capability(id, Capability::WorkspaceSymbols) {
             return Err(MemberFailure::CapabilityNotAdvertised(error));
         }
+        let warm = self.wait_for_enumeration(id, &client, deadline).await;
+        self.refresh_for_request(id, &client).await;
         self.flush_changes(&client).await;
-        let (response, indexing) = disclosing::<IndexingSignal, _>(
+        let (response, mut indexing) = disclosing::<IndexingSignal, _>(
             self.notification_cache.as_deref(),
             Some(id),
             budgeted::<lsp_types::WorkspaceSymbolRequest>(&client, params),
         )
         .await;
+        indexing.indexing_in_progress |= !warm;
         Ok(Indexed::new(
             response.map_err(MemberFailure::from_request_error)?,
             indexing,
@@ -1854,13 +1868,13 @@ mod fan_out_tests {
     use url::Url;
 
     use super::*;
-    use crate::bridge::WorkspaceRoots;
     use crate::bridge::translator::dto::IndexCoverage;
     use crate::bridge::translator::kind_filter::KindFilter as _;
     use crate::bridge::translator::testing::*;
+    use crate::bridge::{Access, WorkspaceRoots};
     use crate::config::{LanguageId, ToolKind, ToolRouter, ToolSet};
     use crate::error::{ServerSpawnFailure, StartupFailure, UntrustedRefusal};
-    use crate::lsp::LspServer;
+    use crate::lsp::{LspClient, LspNotification, LspServer};
     use crate::test_lsp::next_framed_message;
 
     enum Member {
@@ -1893,6 +1907,7 @@ mod fan_out_tests {
                 .with_workspace_roots(
                     WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap(),
                 )
+                .with_cold_window(Duration::ZERO)
                 .build();
             let mut servers = HashMap::new();
             let mut expected = HashSet::new();
@@ -2124,6 +2139,224 @@ mod fan_out_tests {
             bytes.push(value.to_string());
         }
         assert_eq!(bytes[0], bytes[1]);
+    }
+
+    /// #1169: pyright answers empty until it has enumerated the project, so a
+    /// search waits for the end of the enumeration a server announced.
+    #[tokio::test(start_paused = true)]
+    async fn a_search_waits_for_a_pending_enumeration() {
+        let mut p = Polyglot::new(&[
+            ("a", Member::Live { capable: true }),
+            ("b", Member::Live { capable: true }),
+        ]);
+        let window = |id: &str| {
+            let server_id = ServerId::new(id).unwrap();
+            lock_std(&p.translator.servers).client(&server_id).unwrap()
+        };
+        let enumerating = window("a");
+        let log = |message: &str| {
+            LspNotification::LogMessage(lsp_types::LogMessageParams {
+                kind: lsp_types::MessageType::Info,
+                message: message.to_owned(),
+            })
+        };
+        enumerating
+            .load_window()
+            .observe(&log("Starting service instance \"ws\""));
+        enumerating
+            .load_window()
+            .observe(&log("Loading configuration file at /ws/pyrightconfig.json"));
+        let handles: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| answer(p.take(id), Duration::ZERO, json!([])))
+            .collect();
+
+        let started = tokio::time::Instant::now();
+        let enumeration = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            enumerating
+                .load_window()
+                .observe(&log("Found 3 source files"));
+        });
+        let result = p.search(None, 100).await.unwrap();
+
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        assert!(
+            result.servers.iter().all(|outcome| matches!(
+                outcome.status,
+                ServerStatus::Answered {
+                    indexing_in_progress: false,
+                    ..
+                }
+            )),
+            "{:?}",
+            result.servers
+        );
+        enumeration.await.unwrap();
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+
+    /// Announces an enumeration on `server`'s connection that has not ended.
+    fn begin_enumeration(p: &Polyglot, server: &str) -> LspClient {
+        let server_id = ServerId::new(server).unwrap();
+        let client = lock_std(&p.translator.servers).client(&server_id).unwrap();
+        for message in [
+            "Starting service instance \"ws\"",
+            "Loading configuration file at /ws/pyrightconfig.json",
+        ] {
+            client.load_window().observe(&info_log(message));
+        }
+        client
+    }
+
+    fn info_log(message: &str) -> LspNotification {
+        LspNotification::LogMessage(lsp_types::LogMessageParams {
+            kind: lsp_types::MessageType::Info,
+            message: message.to_owned(),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_server_search_waits_for_the_enumeration_to_end() {
+        let mut p = Polyglot::new(&[("a", Member::Live { capable: true })]);
+        let enumerating = begin_enumeration(&p, "a");
+        let server = answer(p.take("a"), Duration::ZERO, json!([]));
+        let started = tokio::time::Instant::now();
+        let enumeration = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            enumerating
+                .load_window()
+                .observe(&info_log("Found 3 source files"));
+        });
+
+        p.search(None, 100).await.unwrap();
+
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        enumeration.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_does_not_wait_for_a_server_with_indexing_disabled() {
+        let mut p = Polyglot::new(&[("a", Member::Live { capable: true })]);
+        let mut cache = crate::bridge::NotificationCache::new();
+        cache.set_indexing_policy(
+            ServerId::from_static("a"),
+            crate::bridge::IndexingPolicy::Disabled,
+        );
+        p.translator = p.translator.reconfigured(|builder| {
+            builder.with_notification_cache(Arc::new(tokio::sync::Mutex::new(cache)))
+        });
+        let _enumerating = begin_enumeration(&p, "a");
+        let server = answer(p.take("a"), Duration::ZERO, json!([]));
+
+        p.search(None, 100).await.unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_server_still_enumerating_at_the_deadline_is_an_error() {
+        let mut p = Polyglot::new(&[("a", Member::Live { capable: true })]);
+        let _enumerating = begin_enumeration(&p, "a");
+
+        let result = p.search(None, 100).await;
+
+        assert_matches!(result, Err(Error::WorkspaceIndexing { .. }));
+        assert_no_traffic(&mut p.take("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_member_still_enumerating_at_the_deadline_is_flagged() {
+        let mut p = Polyglot::new(&[
+            ("a", Member::Live { capable: true }),
+            ("b", Member::Live { capable: true }),
+        ]);
+        let _enumerating = begin_enumeration(&p, "a");
+        let handles: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| answer(p.take(id), Duration::ZERO, json!([])))
+            .collect();
+
+        let result = p.search(None, 100).await.unwrap();
+
+        for (id, flagged) in [("a", true), ("b", false)] {
+            assert_matches!(
+                status_of(&result, id),
+                ServerStatus::Answered { indexing_in_progress, .. }
+                    if *indexing_in_progress == flagged,
+                "{id}"
+            );
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+
+    /// #1161: a symbol search reads every open document, asked of one server
+    /// or of several.
+    #[tokio::test]
+    async fn a_search_resyncs_edited_documents_first() {
+        for members in [&["a"][..], &["a", "b"]] {
+            let members: Vec<_> = members
+                .iter()
+                .map(|id| (*id, Member::Live { capable: true }))
+                .collect();
+            let mut p = Polyglot::new(&members);
+            let path = p.dir.path().canonicalize().unwrap().join("open.a");
+            std::fs::write(&path, "content").unwrap();
+            let validated = p
+                .translator
+                .validate_path(&crate::test_lsp::client_path(
+                    path.to_string_lossy().into_owned(),
+                ))
+                .await
+                .unwrap();
+            let server_id = ServerId::new("a").unwrap();
+            let client = lock_std(&p.translator.servers).client(&server_id).unwrap();
+            drop(
+                p.translator
+                    .open_prepared(server_id, client, &validated, Access::Use, None)
+                    .await
+                    .unwrap(),
+            );
+            std::fs::write(&path, "edited content").unwrap();
+            let mut server = p.take("a");
+            let other = p
+                .servers
+                .contains_key("b")
+                .then(|| answer(p.take("b"), Duration::ZERO, json!([])));
+            let traffic = tokio::spawn(async move {
+                let mut wire = BufReader::new(&mut server.write_stdout);
+                let mut methods = Vec::new();
+                loop {
+                    let message = next_framed_message(&mut wire).await;
+                    let method = message["method"].as_str().unwrap().to_owned();
+                    methods.push(method.clone());
+                    if method == "workspace/symbol" {
+                        write_response(&mut server.read_half_stdin, &message["id"], json!([]))
+                            .await;
+                        return methods;
+                    }
+                }
+            });
+
+            p.search(None, 100).await.unwrap();
+
+            assert_eq!(
+                traffic.await.unwrap(),
+                [
+                    "textDocument/didOpen",
+                    "textDocument/didChange",
+                    "workspace/symbol"
+                ]
+            );
+            if let Some(other) = other {
+                other.await.unwrap();
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

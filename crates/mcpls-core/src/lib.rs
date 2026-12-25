@@ -217,7 +217,7 @@ async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
             .chain(
                 refused
                     .iter()
-                    .map(|(config, scope)| (config, scope.as_ref())),
+                    .map(|refused| (&refused.config, refused.scope.as_ref())),
             ),
         workspace_roots.canonical(),
     )?;

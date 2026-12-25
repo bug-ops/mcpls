@@ -269,6 +269,7 @@ impl RestartFailure {
             | Error::AllServersFailedToInit { .. }
             | Error::CapabilityNotSupported { .. }
             | Error::RenameNotCovered { .. }
+            | Error::DocumentsOutOfSync { .. }
             | Error::WorkspaceIndexing { .. } => Self::InitializeFailed { message },
         }
     }
@@ -614,6 +615,16 @@ impl Drop for Deregistered<'_> {
     }
 }
 
+/// How a restart request chose its servers, which decides what a dormant one
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartScope {
+    /// Listed by id.
+    Named,
+    /// Every configured server.
+    All,
+}
+
 impl Translator {
     /// Restart the servers named by `target`, each independently.
     ///
@@ -647,7 +658,10 @@ impl Translator {
     /// ```
     pub async fn restart_servers(&self, target: RestartTarget) -> Result<RestartServerResult> {
         let known = self.known_server_ids();
-        let named = matches!(target, RestartTarget::Servers(_));
+        let scope = match &target {
+            RestartTarget::All => RestartScope::All,
+            RestartTarget::Servers(_) => RestartScope::Named,
+        };
         let ids = match target {
             RestartTarget::All => known,
             RestartTarget::Servers(requested) => self.resolve_restart_ids(requested, known)?,
@@ -664,7 +678,7 @@ impl Translator {
             .collect();
         let mut servers: Vec<ServerRestartEntry> = futures::stream::iter(requests)
             .map(|(id, generation)| async move {
-                let outcome = Box::pin(self.restart_one(&id, generation, named)).await;
+                let outcome = Box::pin(self.restart_one(&id, generation, scope)).await;
                 ServerRestartEntry {
                     server_id: id,
                     outcome,
@@ -713,8 +727,8 @@ impl Translator {
 
     /// A restart of a server that is not running: naming it starts it,
     /// restarting all leaves it alone.
-    async fn restart_dormant(&self, id: &ServerId, named: bool) -> RestartOutcome {
-        if !named {
+    async fn restart_dormant(&self, id: &ServerId, scope: RestartScope) -> RestartOutcome {
+        if scope == RestartScope::All {
             return RestartOutcome::NotRunning {
                 message: format!(
                     "LSP server '{id}' starts on demand; name it in `servers` or call a tool on \
@@ -885,7 +899,7 @@ impl Translator {
         &self,
         id: &ServerId,
         seen: RestartGeneration,
-        named: bool,
+        scope: RestartScope,
     ) -> RestartOutcome {
         let lock = self.respawn_lock(id);
         let serialized = lock.lock().await;
@@ -894,7 +908,7 @@ impl Translator {
         // server out; a start takes the lock itself.
         if lock_std(&self.servers).idle_state(id).is_some() {
             drop(serialized);
-            return self.restart_dormant(id, named).await;
+            return self.restart_dormant(id, scope).await;
         }
 
         if self.restart_generation(id) != seen {

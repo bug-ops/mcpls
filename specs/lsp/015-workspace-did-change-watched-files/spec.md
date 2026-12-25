@@ -265,7 +265,7 @@ THEN memory held for pending events never exceeds the bound
 `FSEvents` can lose a change without a callback and without a rescan flag, so on macOS nothing else would report it.
 
 - A `Backstop` sweep looks back to the start of the previous one minus 1 s (the first to the start of the watch), skips files already reported, recovers deletions of known files and tells every connection. It is bounded by the 100,000 entries and the spacing of FR-024, so it takes at most about 5% of the time.
-- A `Backstop` or `Partial` sweep that fails or panics is queued again one period later, from the same start.
+- A `Backstop` or `Partial` sweep that fails or panics is queued again one period later, from the same start. Any other sweep that fails is queued again after the spacing of FR-024 with all it owed; one that failed after watching stopped owes it as a stopped sweep does (#1157).
 - A partial root has no `Backstop` sweep: its `Partial` sweep replaces it and takes over its look-back.
 - A stop owes the look-back of a queued or running `Backstop` sweep to every `Covered` connection, which its next lapse sweep honors (FR-032).
 - A sweep that finds something is logged at `info!` with the counts only.
