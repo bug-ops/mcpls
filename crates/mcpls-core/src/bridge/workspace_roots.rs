@@ -5,6 +5,7 @@
 //! Aliases are precomputed once so [`WorkspaceRoots::validate`] can reject an
 //! out-of-workspace path without touching the filesystem.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix, PrefixComponent};
@@ -655,6 +656,11 @@ impl WorkspaceRoots {
     /// is canonical. Aliases that are relative, empty after normalization,
     /// duplicated, or equal to a canonical root are dropped.
     fn from_parts(canonical: Vec<PathBuf>, aliases: Vec<PathBuf>) -> Self {
+        let mut seen = HashSet::new();
+        let canonical: Vec<PathBuf> = canonical
+            .into_iter()
+            .filter(|root| seen.insert(root.clone()))
+            .collect();
         let mut kept: Vec<PathBuf> = Vec::new();
         for alias in aliases {
             let Some(alias) = stored_alias_form(&alias) else {
@@ -703,6 +709,11 @@ impl WorkspaceRoots {
                 .collect(),
             self.aliases.iter().filter(|a| scoped(a)).cloned().collect(),
         )
+    }
+
+    /// The root set of the canonical `folders`, without lexical aliases.
+    pub(crate) fn of_canonical(folders: Vec<PathBuf>) -> Self {
+        Self::from_parts(folders, Vec::new())
     }
 
     /// Builds a root set for tests that exercise purely lexical behavior;
@@ -1126,6 +1137,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(dir.path()).unwrap();
         (dir, base)
+    }
+
+    #[test]
+    fn a_root_listed_twice_is_one_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let listed = [dir.path().to_path_buf(), dir.path().to_path_buf()];
+
+        let roots = WorkspaceRoots::from_paths(&listed).unwrap();
+
+        assert_eq!(roots.canonical().len(), 1);
     }
 
     #[test]

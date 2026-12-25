@@ -36,9 +36,10 @@ Analyzing a workspace is not a safe operation for an untrusted workspace, and
   | typescript-language-server | `node_modules/typescript/lib/tsserver.js` from the workspace, unless pinned (see below); tsconfig plugins when the workspace tsserver runs (a pinned tsserver does not load them from the workspace); automatic type acquisition may fetch packages over the network |
   | rust-analyzer | Cargo build scripts and procedural macros |
   | pyright / pylsp | The project's Python environment, plugins, and interpreters named in config |
+  | ty (started in place of pyright, see below) | A `ty.toml` or `pyproject.toml` can have it run `uv` (`project-manager`), which installs what a PEP 723 script declares. Whether it executes anything else from the project, such as its interpreter, has not been verified |
   | gopls | The Go toolchain, including toolchain downloads requested by `go.mod` |
   | clangd | Commands from `compile_commands.json` and `.clangd` configuration |
-  | phpactor | PHP in `vendor/composer/autoload_*.php` of the first workspace root, also in its diagnostics subprocess, unless your own `phpactor.json` sets `composer.enable` to `false` |
+  | phpactor | PHP in `vendor/composer/autoload_*.php` of every workspace root it is given (by default one server for each matching root, up to 8), also in its diagnostics subprocess, unless your own `phpactor.json` sets `composer.enable` to `false` |
   | jdtls, elixir-ls, OmniSharp | Build files of the first workspace root (`build.gradle`, `mix.exs`, MSBuild projects) |
 
   Only the typescript-language-server and phpactor rows have been verified live.
@@ -49,9 +50,10 @@ Analyzing a workspace is not a safe operation for an untrusted workspace, and
   it runs the workspace's tsserver. An entry whose `language_id` is
   `typescript`, `javascript`, `typescriptreact` or `javascriptreact` therefore
   gets no `rootUri`, whatever its `command`, unless it sets
-  `root_uri = "workspace"`. Every other entry gets the first workspace root
-  unless it sets `root_uri = "none"`; give a server that runs TypeScript under
-  another `language_id` that line. The `language_id` match ignores letter case.
+  `root_uri = "workspace"` or `"per_root"`. Every other entry gets a workspace
+  root unless it sets `root_uri = "none"`: the first one, or with `"per_root"`
+  (the default for a `phpactor` command) each server its own. Give a server that
+  runs TypeScript under another `language_id` the `"none"` line. The `language_id` match ignores letter case.
   Withholding `rootUri` does not cover a server that itself comes from the
   workspace, for example one a package runner resolves from `node_modules`.
 
@@ -196,7 +198,27 @@ error that names the server and the flag that would start it. The flags are
 command-line only: there is no environment variable and no config key, so a
 config file planted in the workspace cannot grant consent. The mode conflicts
 with `--trust-project-config` (also when set by `MCPLS_TRUST_PROJECT_CONFIG`),
-and `--allow-server` without it is a usage error (exit code 2).
+and `--allow-server` or `--allow-root-uri` without it is a usage error (exit
+code 2), as is `--allow-root-uri` for a server that `--allow-server` does not
+name.
+
+`--allow-root-uri <id>` (repeatable, command line only) additionally gives that
+server `rootUri`, when its entry asks for one. It is consent to whatever the
+server does with a project root, for phpactor running PHP code of the root, and
+it covers every root the entry runs on, including roots added later. A
+typescript-language-server that would get `rootUri` without a tsserver pinned
+outside the workspace runs the workspace's tsserver from that root, so it is
+refused; only that server is. So is any TypeScript or JavaScript entry (by
+`language_id`) whose `command` is not recognized as typescript-language-server,
+such as a wrapper script or `vtsls`, because no pin is known to reach it; the
+native `tsc --lsp` of TypeScript 7 is admitted. In this mode a recognized
+typescript-language-server gets a `tsserver.path` you set in its canonical form.
+
+`--allow-server python` also covers `ty server`, which mcpls starts in place of
+pyright when pyright is not installed (see the table above). In this mode every
+server gets `TY_UV=off` (a value you set is overridden), which ty documents as
+disabling its `uv` integration whatever its configuration says; this was not
+verified against a running ty.
 
 This is not a sandbox. An allowed server still runs the workspace code listed
 above, so allow a server only when you accept that. The mode additionally
@@ -367,9 +389,9 @@ enforces the following, and nothing more:
   neither is available outside the workspace. Servers get the workspace from
   `workspaceFolders`, so a server that treats its working directory as the
   workspace root, or a relative path in `args`, no longer resolves into the
-  checkout; give such a server absolute paths and `workspace.roots`. No server
-  gets a `rootUri`, whatever its `root_uri`, so one that requires it, such as
-  phpactor, does not start.
+  checkout; give such a server absolute paths and `workspace.roots`. A server
+  gets a `rootUri` only with `--allow-root-uri`, so one that requires it, such
+  as phpactor, does not start without it.
 - **Windows executable lookups.** `NoDefaultCurrentDirectoryInExePath=1` is
   always set in the server's environment (a value you set is overridden), and
   the working directory above is outside the workspace, so `cmd.exe` running an
@@ -433,15 +455,17 @@ What the mode does not cover:
   every link of a chain.
 - TypeScript pin: a pin that resolves inside the workspace is refused, as is a
   launcher that cannot be pinned. A server that is pinnable but has no valid
-  `typescript` next to it is admitted without a pin. mcpls starts the server
-  without a `rootUri`, so it does not look up a workspace tsserver on its own,
-  which is why this is not treated as a bypass.
+  `typescript` next to it is admitted without a pin. mcpls then starts the
+  server without a `rootUri`, so it does not look up a workspace tsserver on its
+  own, which is why this is not treated as a bypass. With `--allow-root-uri` it
+  would get one, so it is refused instead.
 - Code the allowed servers run on their own (build scripts, procedural macros,
   tsconfig plugins) is outside every check above.
 
 A project-scoped MCP client config (for example a `.mcp.json` in the analyzed
 repository) controls the arguments mcpls is launched with, so it can drop
-`--workspace-trust untrusted` or add `--allow-server`. Set the mode in your
+`--workspace-trust untrusted`, or add `--allow-server` or `--allow-root-uri`.
+Set the mode in your
 user-scoped client configuration.
 
 Run `mcpls` against untrusted code only inside an environment you are willing to

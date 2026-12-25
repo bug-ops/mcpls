@@ -89,11 +89,19 @@ jobs:
         run: cargo +nightly fmt --all -- --check
 
   clippy:
-    name: Lint (clippy)
+    name: Lint (clippy, ${{ matrix.target }})
     needs: detect-changes
     if: needs.detect-changes.outputs.run-full-ci == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Clippy only type-checks, so one runner covers every target while no dependency compiles C
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
     permissions:
       contents: read
     steps:
@@ -102,16 +110,20 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
-          shared-key: "ci"
+          shared-key: "clippy-${{ matrix.target }}"
       - name: Clippy
-        run: cargo clippy --all-targets --all-features --workspace -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features --workspace -- -D warnings
       - name: Check tracing messages are constant
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: python3 scripts/check-tracing-messages.py
       - name: Check the tracing message checker against a synthetic tree
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: scripts/test-check-tracing-messages.sh
       - name: Check mcpls with the committed lockfile
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: cargo check -p mcpls --locked
 
   build-tests:
@@ -312,6 +324,8 @@ jobs:
         run: cargo doc --no-deps --all-features
       - name: Build docs (default features)
         run: cargo doc --no-deps --workspace
+      - name: Build docs (private items)
+        run: cargo doc --no-deps --workspace --all-features --document-private-items
       - name: Doc-tests
         run: cargo test --doc --workspace --all-features
 

@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::SystemTime;
@@ -400,6 +400,8 @@ impl BaseTrie {
 pub struct WatchSnapshot {
     plain: Vec<Arc<PatternSet>>,
     relative: BaseTrie,
+    /// The only directories whose changes the server wants; `None` for all.
+    folders: Option<Arc<[PathBuf]>>,
 }
 
 impl WatchSnapshot {
@@ -416,6 +418,11 @@ impl WatchSnapshot {
 
     /// Whether some watcher wants a `kind` change of `path`.
     pub fn matches(&self, path: &Path, kind: FileChangeKind) -> bool {
+        if let Some(folders) = &self.folders
+            && !folders.iter().any(|folder| path.starts_with(folder))
+        {
+            return false;
+        }
         let mut hits = Vec::new();
         if !self.plain.is_empty() {
             let text = slashed(path);
@@ -482,6 +489,8 @@ struct RegistryState {
     /// The files as they were before the server started, until its first
     /// sweeps are done.
     baseline: Option<Arc<WatchBaseline>>,
+    /// Restricts every snapshot, see [`WatchRegistry::with_folders`].
+    folders: Option<Arc<[PathBuf]>>,
 }
 
 impl RegistryState {
@@ -493,7 +502,9 @@ impl RegistryState {
     }
 
     fn publish(&mut self) {
-        self.snapshot = Arc::new(WatchSnapshot::assemble(self.registrations.values()));
+        let mut snapshot = WatchSnapshot::assemble(self.registrations.values());
+        snapshot.folders.clone_from(&self.folders);
+        self.snapshot = Arc::new(snapshot);
     }
 
     /// Notes the lapse that begins when a change leaves no watcher behind.
@@ -1217,6 +1228,14 @@ impl WatchRegistry {
         lock_std(&self.shared.state).lapsed.take()
     }
 
+    /// This registry wanting only the changes under `folders`, for a server
+    /// that serves part of the workspace.
+    #[must_use]
+    pub(crate) fn with_folders(self, folders: Vec<PathBuf>) -> Self {
+        lock_std(&self.shared.state).folders = Some(folders.into());
+        self
+    }
+
     /// This registry reporting its first registration through `flag`.
     #[must_use]
     pub fn with_registered_flag(self, flag: RegisteredFlag) -> Self {
@@ -1361,6 +1380,22 @@ mod tests {
         }]})
     }
 
+    /// A server that serves part of the workspace hears only of that part.
+    #[test]
+    fn a_registry_limited_to_folders_matches_only_below_them() {
+        let registry = registry().with_folders(vec![root().join("app"), root().join("lib")]);
+        registry
+            .register(Some(&registration("a", &[json!("**/*.fk")])))
+            .unwrap();
+        let snapshot = registry.snapshot();
+        let matches = |path: PathBuf| snapshot.matches(&path, FileChangeKind::Changed);
+
+        assert!(matches(root().join("app/a.fk")));
+        assert!(matches(root().join("lib/b.fk")));
+        assert!(!matches(root().join("other/c.fk")));
+        assert!(!matches(root().join("d.fk")));
+    }
+
     fn changed(registry: &WatchRegistry, name: &str) -> bool {
         registry
             .snapshot()
@@ -1436,6 +1471,7 @@ mod tests {
         let untrusted = SpawnTrust::Untrusted(UntrustedVetting::new(
             WorkspaceRoots::default(),
             ServerCommand::from_static("pyright-langserver"),
+            crate::config::ServerId::from_static("python"),
         ));
         let stem = CommandStem::of("pyright-langserver");
 

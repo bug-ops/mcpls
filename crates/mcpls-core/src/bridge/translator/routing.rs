@@ -15,7 +15,8 @@ use crate::bridge::{
     Access, ClientPath, InFlightGuard, LinePresence, OpenRequest, Position, WorkspacePath,
 };
 use crate::config::{
-    FileKey, LanguageId, NoServerReason, ServerId, ToolKind, ToolRouter, base_language_id,
+    FileKey, LanguageId, NoServerReason, RouteTable, ServerId, ToolKind, ToolRouter,
+    base_language_id,
 };
 use crate::error::{
     BackgroundTask, EchoedUri, Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure,
@@ -301,6 +302,10 @@ spelled_enum! {
         SelectionRange => "selectionRangeProvider",
         /// `foldingRangeProvider` (`textDocument/foldingRange`).
         FoldingRange => "foldingRangeProvider",
+        /// `workspace.fileOperations.willRename` (`workspace/willRenameFiles`).
+        /// Gated on the [`ToolKind::Rename`] route, so it is never the primary
+        /// capability of its tool.
+        WillRenameFiles => "workspace.fileOperations.willRename",
     }
 }
 
@@ -320,7 +325,7 @@ impl Capability {
             Self::Implementation => ToolKind::Implementation,
             Self::TypeDefinition => ToolKind::TypeDefinition,
             Self::CallHierarchy => ToolKind::CallHierarchy,
-            Self::Rename | Self::PrepareRename => ToolKind::Rename,
+            Self::Rename | Self::PrepareRename | Self::WillRenameFiles => ToolKind::Rename,
             Self::FormatDocument => ToolKind::FormatDocument,
             Self::CodeActions => ToolKind::CodeActions,
             Self::DocumentSymbols => ToolKind::DocumentSymbols,
@@ -335,10 +340,11 @@ impl Capability {
     }
 
     /// Whether this is the capability [`Self::for_tool`] returns for its
-    /// [`ToolKind`]. Only [`Self::PrepareRename`] is not: it shares the
-    /// `Rename` route, and `Rename` precedes it in [`Self::ALL`].
+    /// [`ToolKind`]. [`Self::PrepareRename`] and [`Self::WillRenameFiles`] are
+    /// not: they share the `Rename` route, and `Rename` precedes them in
+    /// [`Self::ALL`].
     pub(crate) const fn is_primary(self) -> bool {
-        !matches!(self, Self::PrepareRename)
+        !matches!(self, Self::PrepareRename | Self::WillRenameFiles)
     }
 
     /// The primary capability gating `tool` (the first match in
@@ -368,7 +374,11 @@ impl Capability {
     pub(crate) const fn is_cross_file(self) -> bool {
         matches!(
             self,
-            Self::References | Self::Rename | Self::CallHierarchy | Self::TypeHierarchy
+            Self::References
+                | Self::Rename
+                | Self::CallHierarchy
+                | Self::TypeHierarchy
+                | Self::WillRenameFiles
         )
     }
 
@@ -532,6 +542,16 @@ impl Capability {
                         | lsp_types::FoldingRangeProvider::FoldingRangeRegistrationOptions(_)
                 )
             ),
+            Self::WillRenameFiles => matches!(
+                caps.workspace,
+                Some(lsp_types::WorkspaceOptions {
+                    file_operations: Some(lsp_types::FileOperationOptions {
+                        will_rename: Some(_),
+                        ..
+                    }),
+                    ..
+                })
+            ),
         }
     }
 }
@@ -658,11 +678,11 @@ pub(super) fn lookup_route<T>(
 /// The catch-all of `language` if it is still expected to register, read from
 /// the same `servers` guard as the rest of the lookup.
 fn pending_catch_all(
-    router: &ToolRouter,
+    routes: &RouteTable,
     servers: &super::servers::Servers,
     language: &LanguageId,
 ) -> Option<ServerId> {
-    router
+    routes
         .catch_all_for(language)
         .filter(|catch_all| servers.is_expected(catch_all))
         .cloned()
@@ -794,7 +814,7 @@ async fn unreadable_path_error(path: &Path) -> Option<Error> {
 /// first of `candidates` that has one, as the live router no longer routes to
 /// it. Shared by tool calls and `get_tool_support`, so both name one server.
 pub(super) fn configured_failure<T>(
-    configured: &ToolRouter,
+    configured: &RouteTable,
     candidates: &LanguageCandidates,
     tool: ToolKind,
     failure_of: impl Fn(&ServerId) -> Option<T>,
@@ -819,7 +839,8 @@ pub(super) enum MemberPresence {
     Initializing,
     /// Neither registered nor expected: it failed to start or is gone.
     Absent,
-    /// Starts on demand and is not running; a fan-out never starts it.
+    /// Starts on demand and is not running; a fan-out starts it only when it
+    /// is an instance of a `per_root` entry.
     Dormant,
 }
 
@@ -977,15 +998,16 @@ impl Translator {
     ) -> Result<(ServerId, LspClient)> {
         let candidates = self.language_candidates(path);
         let router = self.router_snapshot();
+        let table = router.table_for(path);
         let lookup = {
             let servers = lock_std(&self.servers);
             lookup_route(
                 &candidates,
-                |lang| router.resolve(lang, tool).cloned(),
+                |lang| table.resolve(lang, tool).cloned(),
                 |id| servers.client(id),
                 |id| servers.is_expected(id),
                 |id| servers.idle_state(id),
-                |lang| pending_catch_all(&router, &servers, lang),
+                |lang| pending_catch_all(table, &servers, lang),
                 |id| servers.failure(id).cloned(),
             )
         };
@@ -1019,12 +1041,15 @@ impl Translator {
                 })
             }
             RouteLookup::Unrouted => {
-                if let Some(failure) = self.startup_failure_for_candidates(&candidates, tool) {
+                if let Some(failure) = self.startup_failure_for_candidates(path, &candidates, tool)
+                {
                     return Err(Error::ServerFailedToStart(Box::new(failure)));
                 }
+                // Read again: a server may have settled during the lookup.
                 let has_language = {
-                    let router = lock_std(&self.router);
-                    candidates.iter().any(|lang| router.has_language(lang))
+                    let router = self.router_snapshot();
+                    let table = router.table_for(path);
+                    candidates.iter().any(|lang| table.has_language(lang))
                 };
                 let language = candidates.language().clone();
                 if has_language {
@@ -1055,12 +1080,12 @@ impl Translator {
     /// still serves the request, so a failed explicit server never masks it.
     fn startup_failure_for_candidates(
         &self,
+        path: &Path,
         candidates: &LanguageCandidates,
         tool: ToolKind,
     ) -> Option<ServerSpawnFailure> {
-        configured_failure(&self.configured_router, candidates, tool, |id| {
-            self.startup_failure(id)
-        })
+        let configured = self.configured_router.table_for(path);
+        configured_failure(configured, candidates, tool, |id| self.startup_failure(id))
     }
 
     /// Classify the diagnostics-route server for `path`'s detected language.
@@ -1078,15 +1103,16 @@ impl Translator {
     pub(crate) fn diagnostics_route_for_path(&self, path: &Path) -> DiagnosticsRoute {
         let candidates = self.language_candidates(path);
         let router = self.router_snapshot();
+        let table = router.table_for(path);
         let lookup = {
             let servers = lock_std(&self.servers);
             lookup_route(
                 &candidates,
-                |lang| router.resolve(lang, ToolKind::Diagnostics).cloned(),
+                |lang| table.resolve(lang, ToolKind::Diagnostics).cloned(),
                 |id| servers.client(id).map(|_| ()),
                 |id| servers.is_expected(id),
                 |id| servers.idle_state(id),
-                |lang| pending_catch_all(&router, &servers, lang),
+                |lang| pending_catch_all(table, &servers, lang),
                 |id| servers.failure(id).cloned(),
             )
         };
@@ -1107,7 +1133,7 @@ impl Translator {
                 DiagnosticsRoute::Unrouted
             }
             RouteLookup::Unrouted => self
-                .startup_failure_for_candidates(&candidates, ToolKind::Diagnostics)
+                .startup_failure_for_candidates(path, &candidates, ToolKind::Diagnostics)
                 .map_or(DiagnosticsRoute::Unrouted, |failure| {
                     DiagnosticsRoute::FailedToStart(Box::new(failure))
                 }),
@@ -1130,7 +1156,7 @@ impl Translator {
     /// [`Self::resolve_client_for_file`] (respawn-aware), without opening
     /// the document.
     ///
-    /// Split out from [`Self::prepare_document`] so [`Self::prepare_gated_document`]
+    /// Split out from [`Self::prepare_document_for_path`] so [`Self::prepare_gated_document`]
     /// can check the routed server's capabilities *before* `ensure_open` sends
     /// `textDocument/didOpen` -- a server rejected by the gate should never
     /// observe an open notification for a request it can't service.
@@ -1171,24 +1197,7 @@ impl Translator {
         })
     }
 
-    /// Resolve the LSP client and ensure the document is open.
-    ///
-    /// This is the "prepare" phase shared by every LSP-round-trip handler:
-    /// it validates the path, selects the client via
-    /// [`Self::resolve_validated_client_for_file`] (respawn-aware), and
-    /// calls `ensure_open`, which locks the document tracker's state only
-    /// for the given path. The returned client and URI are owned values, so
-    /// the caller can issue the actual LSP request (the "execute" phase)
-    /// without holding any lock across the network round trip.
-    ///
-    /// `ensure_open`'s own awaits (a `stat`, optionally a re-read of the
-    /// file, and the `textDocument/didOpen`/`didChange` notify) run under a
-    /// lock scoped to `validated_path` alone — see [`DocumentTracker::ensure_open`]
-    /// — so a slow or wedged language server cannot stall `prepare_document`
-    /// calls for unrelated files. (Per-tool routing, #228, means the same
-    /// file can be routed to more than one server; a wedged server-A notify
-    /// still holds this path's lock and can therefore delay a healthy
-    /// server-B call for that *same* file.)
+    /// [`Self::prepare_document_for_path`] after validating `file_path`.
     #[cfg(test)]
     pub(super) async fn prepare_document(
         &self,
@@ -1199,7 +1208,22 @@ impl Translator {
         self.prepare_document_for_path(&path, tool).await
     }
 
-    /// As [`Self::prepare_document`], for a path that is already validated.
+    /// Resolve the LSP client and ensure the document is open.
+    ///
+    /// This is the "prepare" phase shared by every LSP-round-trip handler:
+    /// it selects the client (respawn-aware) and calls `ensure_open`, which locks the document tracker's state only
+    /// for the given path. The returned client and URI are owned values, so
+    /// the caller can issue the actual LSP request (the "execute" phase)
+    /// without holding any lock across the network round trip.
+    ///
+    /// `ensure_open`'s own awaits (a `stat`, optionally a re-read of the
+    /// file, and the `textDocument/didOpen`/`didChange` notify) run under a
+    /// lock scoped to the validated path alone — see [`DocumentTracker::ensure_open`](crate::bridge::state::DocumentTracker::ensure_open)
+    /// — so a slow or wedged language server cannot stall preparation
+    /// calls for unrelated files. (Per-tool routing, #228, means the same
+    /// file can be routed to more than one server; a wedged server-A notify
+    /// still holds this path's lock and can therefore delay a healthy
+    /// server-B call for that *same* file.)
     pub(super) async fn prepare_document_for_path(
         &self,
         path: &WorkspacePath,
@@ -1380,7 +1404,7 @@ impl Translator {
         }
     }
 
-    /// Like [`Self::prepare_document`], but checks `capability` against the
+    /// Like [`Self::prepare_document_for_path`], but checks `capability` against the
     /// routed server's `ServerCapabilities` *before* opening the document --
     /// see [`Self::resolve_client_for_file`]'s doc comment for why the
     /// ordering matters. When `indexing_gate` is
@@ -1546,9 +1570,9 @@ impl Translator {
     }
 
     /// Sends the `textDocument/didClose` notifications still owed after
-    /// [`DocumentTracker::open`]'s LRU eviction (#495), so a server's own
-    /// open-document set does not keep growing even though mcpls's own
-    /// tracking has stopped counting the document.
+    /// `DocumentTracker`'s LRU eviction (#495), so a server's own open-document
+    /// set does not keep growing even though mcpls's own tracking has stopped
+    /// counting the document.
     ///
     /// `DocumentTracker` has no access to any server's [`LspClient`] --
     /// `self.servers` is the registry for that, kept one layer up in
@@ -1619,7 +1643,7 @@ impl Translator {
     /// Verify the routed server advertises support for a capability before
     /// dispatching a capability-gated LSP request.
     ///
-    /// Production always registers an [`LspServer`] alongside its
+    /// Production always registers an [`LspServer`](crate::lsp::LspServer) alongside its
     /// [`LspClient`] in the same `Translator::settle_started` step, so in
     /// practice a registered client always has known capabilities. If no
     /// `LspServer` is registered for `server_id` regardless -- a client
@@ -3771,6 +3795,7 @@ mod tests {
                 Capability::CallHierarchy,
                 Capability::Rename,
                 Capability::TypeHierarchy,
+                Capability::WillRenameFiles,
             ]
         );
     }

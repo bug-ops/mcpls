@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use super::{EchoedArgument, EchoedPath};
-use crate::config::{BuiltinServer, EnvTooLarge, InvalidAutoSelection, ServerCommand};
+use crate::config::{BuiltinServer, EnvTooLarge, InvalidAutoSelection, ServerCommand, ServerId};
 use crate::spelling::spelled_enum;
 
 spelled_enum! {
@@ -528,6 +528,12 @@ pub enum UntrustedRefusal {
         /// The configured `command`.
         command: ServerCommand,
     },
+    /// The TypeScript server would be given `rootUri` while no tsserver
+    /// outside the workspace is pinned, so it would run the workspace's own.
+    RootWithoutTsserverPin {
+        /// The entry's id, as `--allow-root-uri` names it.
+        entry: ServerId,
+    },
     /// A resolved path is not valid UTF-8, so untrusted mode cannot pass it
     /// on unchanged.
     NonUtf8Path {
@@ -641,6 +647,14 @@ impl fmt::Display for UntrustedRefusal {
                 "its launcher '{command}' starts the TypeScript server in a way untrusted \
                  mode cannot pin to a binary outside the workspace; install the server \
                  globally and give its absolute path as `command`"
+            ),
+            Self::RootWithoutTsserverPin { entry } => write!(
+                f,
+                "it would be given rootUri with no tsserver pinned outside the workspace, so it \
+                 could run the workspace's own; drop `--allow-root-uri {entry}`, or give \
+                 typescript-language-server itself as `command` and set \
+                 `initialization_options.tsserver.path` to the absolute path of a tsserver.js \
+                 outside the workspace"
             ),
             Self::NonUtf8Path { what, path } => write!(
                 f,

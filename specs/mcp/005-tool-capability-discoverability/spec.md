@@ -20,7 +20,7 @@ related:
 > [!info] Metadata
 > **Type**: research (parity/UX gap)
 > **Priority**: P4
-> **Related issues**: #461
+> **Related issues**: #461, #982, #1144
 
 ## 1. Overview
 
@@ -140,6 +140,8 @@ marked clarification below — because this is a research/parity spec, not an im
 | FR-007 | WHEN a workspace tool is fanned out over two or more eligible servers THE `get_tool_support` entry SHALL list one `routes` element per server, each naming its `server` with status `supported`, `capability_not_advertised`, `initializing` or `unavailable` (absent or dead; the check never restarts it), while `coverage` follows the aggregate ([[bridge/017-workspace-symbol-multi-server-fanout/spec\|bridge/017]] FR-023, #851). The per-server element is a separate type from the per-document route status, so only a fan-out member can be `unavailable` or carry a server while initializing | must |
 | FR-008 | THE `get_tool_support` output SHALL omit a `languages` field that is unset on a route (workspace-scoped routes carry none), so the serialized report matches its advertised `outputSchema`, whose generator marks any field without `skip_serializing_if` as required; a schema conformance test covers every route shape | must |
 | FR-009 | WHEN the server a route would dispatch to never started THE `get_tool_support` route SHALL be `not_started` with `server`, `reason` (`failed_to_start`, `refused`, or `on_demand` for a dormant server, see [[lsp/017-on-demand-server-start-and-idle-stop/spec\|lsp/017]] FR-010, #975) and `message`, built from the same error the tool call returns and redacted like other server text, instead of `no_server`. A dormant route's capabilities are unknown rather than unsupported (lsp/017 FR-010). With no server running at all, the workspace route carries the all-servers-failed error text. To bound the report, each failure message appears on its first tool and later routes read "same message as under `<tool>`" (#1002) | must |
+| FR-010 | WHEN `file_path` is given THE `get_tool_support` report SHALL be restricted to that file's language and, for an entry that runs one server per root ([[lsp/018-per-root-server-instances/spec\|lsp/018]]), to the instance serving the file's root | must |
+| FR-011 | THE `get_file_rename_edits` entry SHALL be gated on the `workspace.fileOperations.willRename` capability of the `rename` route; `supported` does not mean the server's filters cover a given file ([[mcp/001-mcp-tool-surface-and-routing/spec\|mcp/001]] FR-018) | must |
 
 ## 4. Non-Functional Requirements
 

@@ -6,8 +6,9 @@
 //! classified against what is on disk and handed to one delivery task per
 //! connection, so a server that does not read delays no other. A request
 //! first flushes the pending changes to its server. Losses, first
-//! registrations and partially watched roots are covered by sweeps; there is
-//! no periodic polling of a fully watched root.
+//! registrations and partially watched roots are covered by sweeps. On macOS,
+//! where `FSEvents` can lose an event without saying so, a fully watched root
+//! is also swept periodically.
 //!
 //! Not covered: network file systems report no remote changes, and a deletion
 //! of a file never reported goes untold when events were lost.
@@ -29,7 +30,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use self::aggregate::{
     Change, ChangeKind, Found, Gaps, KnownPaths, MAX_GAP_DIRS, MAX_SCANNED_DIRS, MAX_SCANNED_FILES,
@@ -102,6 +103,10 @@ enum RootCoverage {
 
 /// How often a partially watched root is swept.
 const PARTIAL_PERIOD: Duration = Duration::from_mins(2);
+
+/// How often a fully watched root is swept on a platform whose watcher can
+/// lose an event silently.
+const BACKSTOP_PERIOD: Duration = Duration::from_mins(5);
 
 /// Least time between two sweeps of one root after a loss.
 const SWEEP_SPACING: Duration = Duration::from_secs(10);
@@ -400,6 +405,8 @@ struct Setup {
     source: SourceFactory,
     roots: Vec<PathBuf>,
     mode: WatchMode,
+    /// How often a fully watched root is swept; `None` never.
+    backstop: Option<Duration>,
     active: Arc<AtomicBool>,
 }
 
@@ -524,14 +531,29 @@ enum RootGaps {
     /// Each with the time from which its changes are unaccounted for.
     Recorded(BTreeMap<PathBuf, SystemTime>),
     /// More than [`MAX_GAP_DIRS`]: every unreadable sweep holds the root back.
-    Overflowed,
+    /// Keeps the earliest time recorded.
+    Overflowed(SystemTime),
 }
+
+impl RootGaps {
+    /// The earliest time from which changes are unaccounted for.
+    fn earliest(&self) -> Option<SystemTime> {
+        match self {
+            Self::Recorded(known) => known.values().copied().min(),
+            Self::Overflowed(since) => Some(*since),
+        }
+    }
+}
+
+/// The unreadable directories of each root; outlives a stop, after which the
+/// changes made in them would otherwise be owed by nothing.
+type Unreadable = BTreeMap<PathBuf, RootGaps>;
 
 /// The roots only a slow sweep covers whole.
 #[derive(Default)]
 struct Partial {
     roots: BTreeSet<PathBuf>,
-    unreadable: BTreeMap<PathBuf, RootGaps>,
+    unreadable: Unreadable,
 }
 
 /// What the gaps of a sweep change.
@@ -553,8 +575,14 @@ impl Partial {
             .unreadable
             .entry(root.to_path_buf())
             .or_insert_with(|| RootGaps::Recorded(BTreeMap::new()));
-        let RootGaps::Recorded(known) = entry else {
-            return Noted::default();
+        let known = match entry {
+            RootGaps::Recorded(known) => known,
+            RootGaps::Overflowed(since) => {
+                if !gaps.dirs.is_empty() {
+                    *since = unaccounted.min(*since);
+                }
+                return Noted::default();
+            }
         };
         let mut noted = Noted {
             only_known: !gaps.unplaced
@@ -580,7 +608,8 @@ impl Partial {
             *first = unaccounted.min(*first);
         }
         if known.len() > MAX_GAP_DIRS {
-            *entry = RootGaps::Overflowed;
+            let earliest = known.values().copied().fold(unaccounted, SystemTime::min);
+            *entry = RootGaps::Overflowed(earliest);
             noted.only_known = false;
         }
         noted
@@ -637,7 +666,10 @@ impl ActiveWatch {
 
 /// Whether the engine watches, and what that holds.
 enum Watching {
-    Stopped,
+    Stopped {
+        /// What the next run starts with.
+        unreadable: Unreadable,
+    },
     /// The source could not start; only sweeps find changes.
     SourceFailed {
         partial: Partial,
@@ -648,7 +680,7 @@ enum Watching {
 impl std::fmt::Debug for Watching {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Stopped => "Stopped",
+            Self::Stopped { .. } => "Stopped",
             Self::SourceFailed { .. } => "SourceFailed",
             Self::Active(_) => "Active",
         })
@@ -656,6 +688,13 @@ impl std::fmt::Debug for Watching {
 }
 
 impl Watching {
+    /// Stopped with nothing left over from a run.
+    const fn stopped() -> Self {
+        Self::Stopped {
+            unreadable: BTreeMap::new(),
+        }
+    }
+
     const fn active_mut(&mut self) -> Option<&mut ActiveWatch> {
         match self {
             Self::Active(active) => Some(active),
@@ -665,7 +704,7 @@ impl Watching {
 
     const fn partial(&self) -> Option<&BTreeSet<PathBuf>> {
         match self {
-            Self::Stopped => None,
+            Self::Stopped { .. } => None,
             Self::SourceFailed { partial } => Some(&partial.roots),
             Self::Active(active) => Some(&active.partial.roots),
         }
@@ -673,7 +712,7 @@ impl Watching {
 
     const fn partial_mut(&mut self) -> Option<&mut Partial> {
         match self {
-            Self::Stopped => None,
+            Self::Stopped { .. } => None,
             Self::SourceFailed { partial } => Some(partial),
             Self::Active(active) => Some(&mut active.partial),
         }
@@ -759,6 +798,8 @@ struct Engine {
     running: Option<JoinHandle<Result<SweepDone>>>,
     /// What the running registration sweep owes each connection it serves.
     running_owed: Vec<(ConnectionId, PathBuf, SystemTime)>,
+    /// The running sweep as it is queued again if it fails, when periodic.
+    running_periodic: Option<SweepPlan>,
     stop_sweeps: Arc<AtomicBool>,
     not_before: HashMap<PathBuf, Instant>,
     last_flush: SystemTime,
@@ -965,7 +1006,7 @@ impl Engine {
             setup,
             sink,
             queue,
-            watching: Watching::Stopped,
+            watching: Watching::stopped(),
             warned_cut: false,
             known: KnownPaths::default(),
             couriers: HashMap::new(),
@@ -977,6 +1018,7 @@ impl Engine {
             plans: Vec::new(),
             running: None,
             running_owed: Vec::new(),
+            running_periodic: None,
             stop_sweeps: Arc::default(),
             not_before: HashMap::new(),
             last_flush: SystemTime::now(),
@@ -1448,7 +1490,8 @@ impl Engine {
         };
         let known = self.known.snapshot();
         let stop = Arc::clone(&self.stop_sweeps);
-        self.running_owed = plan.owed_when_stopped();
+        self.running_owed = self.owed_if_stopped(&plan);
+        self.running_periodic = plan.periodic_again();
         self.running = Some(tokio::spawn(on_blocking_pool(
             BackgroundTask::FileWatch,
             move || {
@@ -1478,12 +1521,14 @@ impl Engine {
             Ok(Ok(done)) => done,
             Ok(Err(error)) => {
                 debug!(error = %ErrorChain(&error), "a file sweep did not finish");
+                self.retry_periodic();
                 return;
             }
             Err(failed) => {
                 if let Some(panic) = PanicMessage::from_join_error(failed) {
                     error!(%panic, "a file sweep panicked");
                 }
+                self.retry_periodic();
                 return;
             }
         };
@@ -1506,6 +1551,15 @@ impl Engine {
             self.known.remove(path);
         }
         self.running_owed.clear();
+        if plan.cause() == SweepCause::Backstop
+            && !(outcome.present.is_empty() && outcome.vanished.is_empty())
+        {
+            info!(
+                files = outcome.present.len(),
+                deleted = outcome.vanished.len(),
+                "a periodic sweep found changes that were not reported"
+            );
+        }
         let coverage = self.note_gaps(&plan, outcome.coverage, &outcome.gaps, began);
         if plan.cause() == SweepCause::Registered {
             match coverage {
@@ -1552,22 +1606,52 @@ impl Engine {
         if plan.cause() == SweepCause::Registered {
             self.drop_finished_baselines(&plan);
         }
-        if plan.cause() == SweepCause::Partial
-            && self
-                .watching
-                .partial()
-                .is_some_and(|partial| partial.contains(plan.root()))
-        {
-            // From where this walk began: what changed behind it is still news;
-            // a walk that missed a subtree looks back as far as the one before.
-            if coverage == SweepCoverage::Complete {
-                self.cover_waiting(plan.root());
+        self.follow_up(&plan, coverage, began);
+    }
+
+    /// Queues what follows a finished partial or backstop sweep.
+    fn follow_up(&mut self, plan: &SweepPlan, coverage: SweepCoverage, began: SystemTime) {
+        let root = plan.root();
+        let partial = self
+            .watching
+            .partial()
+            .is_some_and(|partial| partial.contains(root));
+        if plan.cause() == SweepCause::Partial && partial && coverage == SweepCoverage::Complete {
+            self.cover_waiting(root);
+        }
+        // A stopped backstop sweep was already owed, and a restart plans anew.
+        if plan.cause() == SweepCause::Backstop && !partial && coverage == SweepCoverage::Stopped {
+            return;
+        }
+        // From where this walk began: what changed behind it is still news;
+        // a walk that missed a subtree looks back as far as the one before.
+        let since = match coverage {
+            SweepCoverage::Unreadable => plan.since(),
+            _ => earlier_by(began, MARK_SLACK),
+        };
+        self.plan_periodic(plan.cause(), root, since);
+    }
+
+    /// Queues a failed periodic sweep again, from where it looked back to.
+    fn retry_periodic(&mut self) {
+        if let Some(plan) = self.running_periodic.take() {
+            self.plan_periodic(plan.cause(), plan.root(), plan.since());
+        }
+    }
+
+    /// Queues the next periodic sweep of `root` after one of `cause`. A root
+    /// that became partial under a backstop sweep hands its look-back to the
+    /// partial sweep.
+    fn plan_periodic(&mut self, cause: SweepCause, root: &Path, since: SystemTime) {
+        let Some(partial) = self.watching.partial() else {
+            return;
+        };
+        match (cause, partial.contains(root)) {
+            (SweepCause::Partial | SweepCause::Backstop, true) => {
+                self.plan_partial(root.to_path_buf(), since);
             }
-            let since = match coverage {
-                SweepCoverage::Unreadable => plan.since(),
-                _ => earlier_by(began, MARK_SLACK),
-            };
-            self.plan_partial(plan.root().to_path_buf(), since);
+            (SweepCause::Backstop, false) => self.plan_backstop(root.to_path_buf(), since),
+            _ => {}
         }
     }
 
@@ -1592,11 +1676,14 @@ impl Engine {
         };
         // Changes made before a directory turned unreadable may be missed too, so
         // its debt starts where this sweep looked back to; a `Cut` looks back to
-        // the epoch and takes the root's partial watermark instead.
+        // the epoch and takes the root's periodic watermark instead.
         let unaccounted = if plan.cause() == SweepCause::Cut {
             self.plans
                 .iter()
-                .find(|(_, queued)| queued.cause() == SweepCause::Partial && queued.root() == root)
+                .find(|(_, queued)| {
+                    matches!(queued.cause(), SweepCause::Partial | SweepCause::Backstop)
+                        && queued.root() == root
+                })
                 .map_or(began, |(_, queued)| queued.since())
         } else {
             plan.since()
@@ -1729,6 +1816,24 @@ impl Engine {
         self.plan_sweep(deadline_after(now, PARTIAL_PERIOD), plan);
     }
 
+    fn plan_backstop(&mut self, root: PathBuf, since: SystemTime) {
+        let Some(period) = self.setup.backstop else {
+            return;
+        };
+        let plan = SweepPlan::backstop(root, since);
+        self.plan_sweep(deadline_after(Instant::now(), period), plan);
+    }
+
+    /// Drops the queued backstop sweep of `root` and returns how far back it
+    /// would have looked.
+    fn take_backstop(&mut self, root: &Path) -> Option<SystemTime> {
+        let index = self
+            .plans
+            .iter()
+            .position(|(_, plan)| plan.cause() == SweepCause::Backstop && plan.root() == root)?;
+        Some(self.plans.swap_remove(index).1.since())
+    }
+
     fn mark_partial(&mut self, root: &Path) {
         self.mark_partial_since_unless_partial(root, self.mark());
     }
@@ -1745,7 +1850,8 @@ impl Engine {
     }
 
     /// Marks `root` partial, its partial sweep looking back to `since`; a root
-    /// that already is gets the earlier of the two.
+    /// that already is gets the earlier of the two. The partial sweep replaces
+    /// the backstop sweep and takes over its look-back.
     fn mark_partial_since(&mut self, root: &Path, since: SystemTime) {
         let Some(partial) = self.watching.partial_mut() else {
             return;
@@ -1755,6 +1861,9 @@ impl Engine {
                 "a workspace root is only partially watched; some changes are found by a slow sweep"
             );
         }
+        let since = self
+            .take_backstop(root)
+            .map_or(since, |backstop| backstop.min(since));
         self.plan_partial(root.to_path_buf(), since);
     }
 
@@ -1990,7 +2099,7 @@ impl Engine {
             self.stop_watching().await;
             return;
         }
-        if matches!(self.watching, Watching::Stopped) {
+        if matches!(self.watching, Watching::Stopped { .. }) {
             self.start_watching().await;
         }
         for target in wanting {
@@ -2040,17 +2149,22 @@ impl Engine {
         self.last_flush = SystemTime::now();
         self.stop_sweeps = Arc::default();
         let roots = self.setup.roots.clone();
+        let unreadable = match &mut self.watching {
+            Watching::Stopped { unreadable } => std::mem::take(unreadable),
+            Watching::SourceFailed { .. } | Watching::Active(_) => Unreadable::new(),
+        };
         let Some(source) = source else {
             warn!("could not start the file watcher; changes are only found by a slow sweep");
             self.watching = Watching::SourceFailed {
                 partial: Partial {
                     roots: roots.iter().cloned().collect(),
-                    ..Partial::default()
+                    unreadable,
                 },
             };
             for root in roots {
                 self.plan_partial(root, self.mark());
             }
+            self.mark_unreadable_partial();
             return;
         };
         self.setup.active.store(true, Ordering::Release);
@@ -2064,34 +2178,83 @@ impl Engine {
             }),
         };
         let recursive = matches!(mode, ModeState::Recursive);
-        self.watching = Watching::Active(ActiveWatch::new(source, mode));
+        let mut active = ActiveWatch::new(source, mode);
+        active.partial.unreadable = unreadable;
+        self.watching = Watching::Active(active);
         if recursive {
-            for root in roots {
+            for root in &roots {
                 let ops = vec![WatchOp::Recursive(root.clone())];
                 if self.update_source(ops).await.is_err() {
-                    self.mark_partial(&root);
+                    self.mark_partial(root);
                 }
             }
+        }
+        self.mark_unreadable_partial();
+        for root in roots {
+            if self
+                .watching
+                .partial()
+                .is_some_and(|partial| !partial.contains(&root))
+            {
+                self.plan_backstop(root, self.mark());
+            }
+        }
+    }
+
+    /// Marks partial each root that starts with unreadable directories, its
+    /// sweep looking back to the earliest time one of them is unaccounted from.
+    fn mark_unreadable_partial(&mut self) {
+        let Some(partial) = self.watching.partial_mut() else {
+            return;
+        };
+        let carried: Vec<(PathBuf, SystemTime)> = partial
+            .unreadable
+            .iter()
+            .filter_map(|(root, gaps)| Some((root.clone(), gaps.earliest()?)))
+            .collect();
+        for (root, since) in carried {
+            self.mark_partial_since(&root, since);
         }
     }
 
     async fn stop_watching(&mut self) {
         self.setup.active.store(false, Ordering::Release);
         self.stop_sweeps.store(true, Ordering::Relaxed);
-        let stopped = std::mem::replace(&mut self.watching, Watching::Stopped);
-        if let Watching::Active(active) = stopped {
-            active.stop().await;
-        }
+        let unreadable = match std::mem::replace(&mut self.watching, Watching::stopped()) {
+            Watching::Stopped { unreadable } => unreadable,
+            Watching::SourceFailed { partial } => partial.unreadable,
+            Watching::Active(mut active) => {
+                let unreadable = std::mem::take(&mut active.partial.unreadable);
+                active.stop().await;
+                unreadable
+            }
+        };
+        self.watching = Watching::Stopped { unreadable };
         // A registration or lapse sweep that did not finish runs again when
         // the connection comes back, or is owed to its next sweep.
         let mut owed = std::mem::take(&mut self.running_owed);
         for (_, mut plan) in std::mem::take(&mut self.plans) {
             self.keep_suspects(&mut plan);
-            owed.extend(plan.owed_when_stopped());
+            owed.extend(self.owed_if_stopped(&plan));
         }
         for (connection, root, since) in owed {
             self.owe(connection, root, since);
         }
+    }
+
+    /// What stopping leaves owed if `plan` does not finish. A backstop sweep
+    /// names no connection, so each covered one is owed its look-back.
+    fn owed_if_stopped(&self, plan: &SweepPlan) -> Vec<(ConnectionId, PathBuf, SystemTime)> {
+        if plan.cause() != SweepCause::Backstop {
+            return plan.owed_when_stopped();
+        }
+        self.coverage
+            .iter()
+            .filter(|((_, root), entry)| {
+                root == plan.root() && matches!(entry, RootCoverage::Covered { .. })
+            })
+            .map(|((connection, root), _)| (*connection, root.clone(), plan.since()))
+            .collect()
     }
 
     /// Keeps the suspected deletions of a recovery sweep that will not run for
@@ -2273,6 +2436,7 @@ pub fn spawn_file_watch(
         }),
         roots: outermost(translator.canonical_roots()),
         mode: WatchMode::of_platform(),
+        backstop: cfg!(target_os = "macos").then_some(BACKSTOP_PERIOD),
         active,
     };
     spawn_engine(setup, received, cancel.child_token())

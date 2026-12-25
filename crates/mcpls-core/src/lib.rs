@@ -63,13 +63,14 @@ mod test_support;
 #[cfg(test)]
 mod util_acceptance_tests;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bridge::{NotificationCache, Translator, TranslatorBuilder, WorkspaceRoots};
-use config::{IdleStopSecs, ServerId, ToolRouter};
+use config::{IdleStopSecs, InstanceScope, ServerId, ToolRouter};
 pub use config::{
-    ProjectConfigStatus, ProjectConfigTrust, ServerAllowlist, ServerConfig, WorkspaceTrust,
+    ProjectConfigStatus, ProjectConfigTrust, RootConsent, ServerAllowlist, ServerConfig,
+    ServerNotAllowed, WorkspaceTrust,
 };
 pub use doctor::{
     Applicability, Coverage, CoverageStatus, DoctorReport, InitializeOutcome, LanguageCoverage,
@@ -85,8 +86,10 @@ use runtime::file_watch::{
     PreparedWatch, baseline_setup, prepare_file_watch, spawn_file_watch, stop_file_watch,
 };
 use runtime::idle_stop::{spawn_idle_stop, stop_idle_stop};
-use runtime::pump::{PumpShared, PumpWiring};
-use runtime::{EntryIndex, StartPlan, plan_server_starts, shutdown, spawn_lsp_servers_background};
+use runtime::pump::{DiagnosticsRoles, PumpShared, PumpWiring};
+use runtime::{
+    EntryIndex, StartPlan, entries, plan_server_starts, shutdown, spawn_lsp_servers_background,
+};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -156,7 +159,22 @@ struct Assembly {
     refusals: Vec<ServerSpawnFailure>,
     /// Positions in `ServerConfig::lsp_servers` that planning skipped.
     not_applicable: BTreeSet<EntryIndex>,
+    /// The server ids of each entry that runs under other ids than its own.
+    aliases: HashMap<ServerId, Vec<ServerId>>,
+    /// The diagnostics roles the pumps of `admitted` start with.
+    roles: DiagnosticsRoles,
     workspace_roots: WorkspaceRoots,
+}
+
+/// The diagnostics roles, knowing which part of the workspace each instance of
+/// a `per_root` entry publishes for.
+fn diagnostics_roles(servers: &[ServerInitConfig]) -> DiagnosticsRoles {
+    DiagnosticsRoles::scoped(
+        servers
+            .iter()
+            .filter_map(|init| Some((init.server_config().id(), init.instance()?.clone())))
+            .collect(),
+    )
 }
 
 /// Validates `config`, plans its servers and builds the translator over them:
@@ -173,17 +191,35 @@ async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
     ));
     let (workspace_roots, mut plan) = plan_off_runtime(config, &startup_redactions).await?;
     let not_applicable = std::mem::take(&mut plan.not_applicable);
+    // The router below sees instance ids, which hide an id that a split
+    // `per_root` entry shares with another entry.
+    config::check_unique_ids(
+        entries(&config.lsp_servers)
+            .filter(|(position, _)| !not_applicable.contains(position))
+            .map(|(_, server)| server),
+    )?;
+    let aliases = std::mem::take(&mut plan.aliases);
     let (admitted, refused, refusals) = plan.into_parts();
+    let split = admitted
+        .iter()
+        .filter(|init| init.instance().is_some_and(InstanceScope::is_split))
+        .map(|init| init.server_config().id())
+        .collect();
 
     // Built over the applicable (post-heuristics) configs only: this is where
     // #174's workspace-scoped routing rules (duplicate ServerId, conflicting
     // `handles` claims) are enforced -- a startup error naming the
     // conflicting `[[lsp_servers]]` entries, not a silent drop.
-    let router = ToolRouter::from_configs(
+    let router = ToolRouter::from_instances(
         admitted
             .iter()
-            .map(ServerInitConfig::server_config)
-            .chain(&refused),
+            .map(|init| (init.server_config(), init.instance()))
+            .chain(
+                refused
+                    .iter()
+                    .map(|(config, scope)| (config, scope.as_ref())),
+            ),
+        workspace_roots.canonical(),
     )?;
 
     // Mark applicable servers as "expected" so a tool call that arrives while
@@ -203,6 +239,8 @@ async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
                 .flat_map(|server| server.file_patterns.iter().cloned()),
         )
         .with_router(router)
+        .with_entry_servers(split, aliases.clone())
+        .with_max_concurrent_server_starts(config.workspace.max_concurrent_server_starts)
         .with_indexing_ready_timeout(config.workspace.indexing_ready_timeout_seconds)
         .with_workspace_roots(workspace_roots.clone())
         .with_expected_servers(expected_servers)
@@ -210,9 +248,11 @@ async fn assemble(config: &ServerConfig) -> Result<Assembly, Error> {
 
     Ok(Assembly {
         translator,
+        roles: diagnostics_roles(&admitted),
         admitted,
         refusals,
         not_applicable,
+        aliases,
         workspace_roots,
     })
 }
@@ -295,6 +335,8 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
         refusals,
         workspace_roots,
         not_applicable: _,
+        aliases: _,
+        roles,
     } = assemble(&config).await?;
 
     info!(
@@ -335,7 +377,7 @@ pub async fn serve_with(config: ServerConfig, transport: Transport) -> Result<()
     let _cancel_on_drop = cancel.clone().drop_guard();
 
     let pump_shared = PumpShared {
-        roles: runtime::pump::DiagnosticsRoles::default(),
+        roles,
         notification_cache: Arc::clone(&notification_cache),
         subs: subscription_registry.clone(),
         workspace_roots: workspace_roots.clone(),
@@ -500,6 +542,88 @@ mod tests {
         IndexingReadyTimeoutSecs, LanguageId, PositionEncodings, ServerStartConcurrency,
         TimeoutSecs,
     };
+
+    /// #1144: the startup wiring of a `per_root` entry, which every piece
+    /// below it is handed: the split servers and aliases, the start limit of
+    /// searches and the part of the workspace each pump publishes for.
+    #[tokio::test]
+    async fn assemble_wires_the_instances_of_a_per_root_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let roots = ["one", "two"].map(|name| {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("composer.json"), "{}").unwrap();
+            root
+        });
+        let mut config: ServerConfig = toml::from_str(
+            r#"
+            [workspace]
+            max_concurrent_server_starts = 1
+            [[lsp_servers]]
+            language_id = "php"
+            command = "phpactor"
+            [lsp_servers.heuristics]
+            project_markers = ["composer.json"]
+            "#,
+        )
+        .unwrap();
+        config.workspace.roots = roots
+            .iter()
+            .map(|root| crate::config::ConfiguredRoot::new(root.to_str().unwrap()).unwrap())
+            .collect();
+
+        let assembly = assemble(&config).await.unwrap();
+
+        let instances = ["php#1", "php#2"].map(ServerId::from_static);
+        let scoped = instances
+            .iter()
+            .all(|id| assembly.roles.scope_of(id).is_some());
+        assert!(scoped);
+        let translator = assembly.translator.build();
+        let (split, aliases, permits) = translator.search_wiring();
+        assert_eq!(*split, HashSet::from(instances.clone()));
+        assert_eq!(aliases[&ServerId::from_static("php")], instances);
+        assert_eq!(permits, 1);
+    }
+
+    /// Splitting a `per_root` entry renames its instances, which must not hide
+    /// that another applicable entry has the same configured id.
+    #[tokio::test]
+    async fn assemble_refuses_an_id_shared_with_a_split_per_root_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let roots = ["one", "two"].map(|name| {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("composer.json"), "{}").unwrap();
+            root
+        });
+        let mut config: ServerConfig = toml::from_str(
+            r#"
+            [[lsp_servers]]
+            language_id = "php"
+            command = "phpactor"
+            [lsp_servers.heuristics]
+            project_markers = ["composer.json"]
+            [[lsp_servers]]
+            language_id = "php"
+            command = "intelephense"
+            handles = ["hover"]
+            "#,
+        )
+        .unwrap();
+        config.workspace.roots = roots
+            .iter()
+            .map(|root| crate::config::ConfiguredRoot::new(root.to_str().unwrap()).unwrap())
+            .collect();
+
+        let error = assemble(&config).await.err();
+
+        assert_matches!(
+            error,
+            Some(Error::Config(crate::error::ConfigError::DuplicateServerId { id, .. }))
+                if id == ServerId::from_static("php")
+        );
+    }
 
     // Tests for graceful degradation behavior
     mod graceful_degradation_tests {

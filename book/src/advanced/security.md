@@ -32,14 +32,17 @@ Trusting a project config also lets it write the agent-facing `title`, `descript
 | typescript-language-server | The workspace's `node_modules/typescript/lib/tsserver.js` unless pinned; tsconfig plugins; automatic type acquisition may fetch packages over the network |
 | rust-analyzer | Cargo build scripts and procedural macros |
 | pyright, pylsp | The project's Python environment, plugins and interpreters named in config |
+| ty, started in place of pyright when pyright is [not installed](../reference/config.md#selection) | A `ty.toml` or `pyproject.toml` can have it run `uv` (`project-manager`), which installs what a PEP 723 script declares; whether it executes anything else from the project has not been verified |
 | gopls | The Go toolchain, including toolchain downloads requested by `go.mod` |
 | clangd | Commands from `compile_commands.json` and `.clangd` configuration |
-| phpactor | PHP in `vendor/composer/autoload_*.php` of the first workspace root, unless your own `phpactor.json` sets `composer.enable` to `false` |
+| phpactor | PHP in `vendor/composer/autoload_*.php` of every workspace root it is given, by default [one server for each matching root](../reference/config.md#one-server-per-root), up to 8, unless your own `phpactor.json` sets `composer.enable` to `false` |
 | jdtls, elixir-ls, OmniSharp | Build files of the first workspace root |
 
 Only the typescript-language-server and phpactor rows have been verified live; the others describe the well-known behavior of those servers.
 
-`initialize` carries the first workspace root as `rootUri`, except in an untrusted workspace and for entries with [`root_uri = "none"`](../reference/config.md#root_uri). `none` is the default for a TypeScript or JavaScript `language_id`, because an unpinned `typescript-language-server` that receives `rootUri` finds and runs the workspace's `tsserver`.
+`initialize` carries a workspace root as `rootUri` (the first one, or for a server of a [`per_root`](../reference/config.md#root_uri) entry its own), except for entries with `root_uri = "none"` and in an untrusted workspace without [`--allow-root-uri`](untrusted-mode.md). `none` is the default for a TypeScript or JavaScript `language_id`, because an unpinned `typescript-language-server` that receives `rootUri` finds and runs the workspace's `tsserver`.
+
+**Upgrading:** phpactor now runs once for each matching workspace root without a configuration change, so in a trusted workspace it runs PHP code of each of them. `root_uri = "workspace"` on its entry keeps a single server on the first root.
 
 Pointing mcpls at an untrusted checkout, such as a cloned third-party repository or a pull-request branch, can therefore run that checkout's code. Do it only in an environment you are willing to have that code execute in, such as a container or a disposable VM.
 

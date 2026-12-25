@@ -2640,6 +2640,299 @@
     }
   },
   {
+    "name": "get_file_rename_edits",
+    "title": "File Rename Edits",
+    "description": "Edits the language server wants applied when the file `old_path` is renamed to `new_path` (`workspace/willRenameFiles`), such as updated imports. Nothing is written or renamed: apply `changes` in order, then rename the file. A non-empty `dropped` field means the edits are incomplete, so do not apply blindly. Fails for a server that did not register for the file. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "new_path": {
+          "description": "Absolute path the file is going to have; it need not exist.",
+          "type": "string"
+        },
+        "old_path": {
+          "description": "Absolute path of the existing file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "old_path",
+        "new_path"
+      ],
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "DocumentChanges": {
+          "description": "Changes to a document.",
+          "properties": {
+            "edits": {
+              "description": "List of edits to apply.",
+              "items": {
+                "$ref": "#/$defs/TextEdit"
+              },
+              "type": "array"
+            },
+            "uri": {
+              "description": "URI of the document.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "uri",
+            "edits"
+          ],
+          "type": "object"
+        },
+        "DroppedEdits": {
+          "properties": {
+            "exceeds_item_cap": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "invalid_path": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "out_of_workspace": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "shadowed": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "unsupported_snippet_edit": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "FileOperation": {
+          "description": "A create, rename or delete of a file or directory that an edit asks for.",
+          "oneOf": [
+            {
+              "description": "Create a file.",
+              "properties": {
+                "ignore_if_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "create",
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "uri": {
+                  "description": "The file to create.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "uri"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignore_if_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "rename",
+                  "type": "string"
+                },
+                "new_uri": {
+                  "description": "Its new location.",
+                  "type": "string"
+                },
+                "old_uri": {
+                  "description": "The existing file.",
+                  "type": "string"
+                },
+                "overwrite": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "old_uri",
+                "new_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "ignore_if_not_exists": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "const": "delete",
+                  "type": "string"
+                },
+                "recursive": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "uri": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "uri"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Position2D": {
+          "description": "Position in a document (1-based for MCP).",
+          "properties": {
+            "character": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            },
+            "line": {
+              "description": "Line number (1-based).",
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "line",
+            "character"
+          ],
+          "type": "object"
+        },
+        "PositionDegradation": {
+          "description": "How a non-UTF-16 server's `character` offsets became inexact in a result.",
+          "oneOf": [
+            {
+              "const": "response",
+              "type": "string"
+            },
+            {
+              "const": "request",
+              "type": "string"
+            }
+          ]
+        },
+        "Range": {
+          "description": "Range in a document (1-based for MCP).",
+          "properties": {
+            "end": {
+              "$ref": "#/$defs/Position2D",
+              "description": "End position."
+            },
+            "start": {
+              "$ref": "#/$defs/Position2D",
+              "description": "Start position."
+            }
+          },
+          "required": [
+            "start",
+            "end"
+          ],
+          "type": "object"
+        },
+        "TextEdit": {
+          "description": "A text edit operation.",
+          "properties": {
+            "new_text": {
+              "description": "New text.",
+              "type": "string"
+            },
+            "range": {
+              "$ref": "#/$defs/Range",
+              "description": "Range to replace."
+            }
+          },
+          "required": [
+            "range",
+            "new_text"
+          ],
+          "type": "object"
+        },
+        "WorkspaceChange": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentChanges"
+            },
+            {
+              "$ref": "#/$defs/FileOperation",
+              "description": "A file operation."
+            }
+          ],
+          "description": "One step of a workspace edit; steps are applied in the order listed."
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "changes": {
+          "description": "Changes to apply, in order.",
+          "items": {
+            "$ref": "#/$defs/WorkspaceChange"
+          },
+          "type": "array"
+        },
+        "dropped": {
+          "$ref": "#/$defs/DroppedEdits",
+          "description": "Entries withheld from `changes` -- see [`DroppedEdits`]."
+        },
+        "positions_degraded": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PositionDegradation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set only when some `character` offsets are inexact (non-UTF-16 servers); omitted otherwise."
+        }
+      },
+      "required": [
+        "changes"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "File Rename Edits",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true
+    }
+  },
+  {
     "name": "get_folding_ranges",
     "title": "Folding Ranges",
     "description": "Foldable regions of a file (blocks, imports, comments, marked regions): 1-based lines, optional columns, `kind`, collapsed text. Sorted by start line, longest first. Capped at a fixed maximum; `truncated: true` means more exist.",
@@ -5334,7 +5627,7 @@
       "additionalProperties": false,
       "properties": {
         "file_path": {
-          "description": "Absolute path to a file; restricts the report to its language.",
+          "description": "Absolute path to a file; limits the report to its language and its root's `per_root` instance.",
           "type": [
             "string",
             "null"
@@ -5368,7 +5661,8 @@
             "documentHighlightProvider",
             "documentRangeFormattingProvider",
             "selectionRangeProvider",
-            "foldingRangeProvider"
+            "foldingRangeProvider",
+            "workspace.fileOperations.willRename"
           ],
           "type": "string"
         },
@@ -5634,6 +5928,179 @@
     },
     "annotations": {
       "title": "Tool Support",
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true
+    }
+  },
+  {
+    "name": "get_workspace_diagnostics",
+    "title": "Workspace Diagnostics",
+    "description": "Error, warning, information and hint counts per file over the whole workspace, most errors first. Starts no server; only published diagnostics count, so a missing file is not proven clean and `evicted: true` means some were dropped. `get_cached_diagnostics` gives a file's messages.",
+    "inputSchema": {
+      "$defs": {
+        "DiagnosticSeverity": {
+          "description": "Diagnostic severity.",
+          "oneOf": [
+            {
+              "const": "error",
+              "description": "Error diagnostic.",
+              "type": "string"
+            },
+            {
+              "const": "warning",
+              "description": "Warning diagnostic.",
+              "type": "string"
+            },
+            {
+              "const": "information",
+              "type": "string"
+            },
+            {
+              "const": "hint",
+              "description": "Hint diagnostic.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 50,
+          "description": "Most files to list (default: 50, at most 200).",
+          "format": "uint",
+          "maximum": 200,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_severity": {
+          "$ref": "#/$defs/DiagnosticSeverity",
+          "default": "hint",
+          "description": "Least severe level to count (default: hint, so all)."
+        }
+      },
+      "type": "object"
+    },
+    "outputSchema": {
+      "$defs": {
+        "FileDiagnosticCounts": {
+          "description": "The diagnostics counted for one file.",
+          "properties": {
+            "error": {
+              "description": "Errors.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "file_path": {
+              "description": "Path of the file, usable as `file_path` of the other tools.",
+              "type": "string"
+            },
+            "hint": {
+              "description": "Hints.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "information": {
+              "description": "Informational diagnostics, including those without a severity.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "warning": {
+              "description": "Warnings.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "file_path",
+            "error",
+            "warning",
+            "information",
+            "hint"
+          ],
+          "type": "object"
+        },
+        "SeverityCounts": {
+          "description": "How many diagnostics of each severity were counted.",
+          "properties": {
+            "error": {
+              "description": "Errors.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "hint": {
+              "description": "Hints.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "information": {
+              "description": "Informational diagnostics, including those without a severity.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "warning": {
+              "description": "Warnings.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "error",
+            "warning",
+            "information",
+            "hint"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "evicted": {
+          "description": "Set when the cache dropped diagnostics to make room, so some files are missing.",
+          "type": "boolean"
+        },
+        "files": {
+          "description": "Files with diagnostics, most errors first, then by path.",
+          "items": {
+            "$ref": "#/$defs/FileDiagnosticCounts"
+          },
+          "type": "array"
+        },
+        "total_files": {
+          "description": "How many files matched.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totals": {
+          "$ref": "#/$defs/SeverityCounts",
+          "description": "Counts over every matching file, including those not listed."
+        },
+        "truncated": {
+          "description": "Whether `files` lists fewer than `total_files`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "files",
+        "totals",
+        "total_files",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "title": "Workspace Diagnostics",
       "readOnlyHint": true,
       "destructiveHint": false,
       "idempotentHint": true
@@ -8233,7 +8700,7 @@
         },
         "servers": {
           "default": null,
-          "description": "Ids of the servers to restart; an unknown id is rejected with the list of configured ids. Non-empty.",
+          "description": "Ids of the servers to restart; a `per_root` server's configured id restarts all its instances.",
           "items": {
             "maxLength": 256,
             "type": "string"
@@ -8483,7 +8950,7 @@
   {
     "name": "workspace_symbol_search",
     "title": "Workspace Symbol Search",
-    "description": "Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed; `restart_server` revives an `unavailable` one. With several, a dormant on-demand server is not asked or started: outcome `not_started`. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory). On an empty result, `index_coverage` gives `synced_documents` (documents currently synced) and `server_restarted` (once true, stays true); the server may not index other files, so not proof of absence.",
+    "description": "Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed; `restart_server` revives an `unavailable` one. With several, a dormant on-demand server is not asked or started (outcome `not_started`), except the instances of a `per_root` server (`<id>#1`, ...), which are started or respawned; one not up in time is reported instead. `positions_degraded: \"response\"` (non-UTF-16 servers only) means some returned `character` offsets may be inexact. `out_of_workspace: true` means not provably inside a configured workspace root (lexical, advisory). On an empty result, `index_coverage` gives `synced_documents` (documents currently synced) and `server_restarted` (once true, stays true); the server may not index other files, so not proof of absence.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,

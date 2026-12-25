@@ -5,7 +5,7 @@
 //! target (a device node, a FIFO) is never opened.
 //!
 //! - Linux and Android use `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
-//!   (kernel 5.6 or newer); [`Beneath::Unsupported`] reports a kernel or
+//!   (kernel 5.6 or newer); `Beneath::Unsupported` reports a kernel or
 //!   sandbox without it.
 //! - Every other Unix system walks the components with `O_NOFOLLOW`. A
 //!   validated path is canonical, so a symlink among its components means the

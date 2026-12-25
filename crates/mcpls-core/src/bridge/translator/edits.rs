@@ -1,10 +1,13 @@
-//! Rename, prepare-rename, format-document, format-range, and code-actions handlers.
+//! Rename, prepare-rename, file-rename, format-document, format-range, and code-actions handlers.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
-use lsp_types::FormattingOptions;
+use globset::GlobBuilder;
+use lsp_types::{FormattingOptions, WorkDoneProgressParams};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use super::Translator;
 use super::diagnostics::diagnostic_to_mcp;
@@ -17,14 +20,98 @@ use super::encoding_ctx::EncodingCtx;
 use super::indentation::{INFERENCE_MAX_LINES, IndentationRequest, infer_indentation};
 use super::kind_filter::CodeActionKindFilter;
 use super::navigation::ItemBudget;
-use super::positioned::{Positioned, Settled, budgeted, document_request};
+use super::positioned::{
+    Positioned, RequestTimeout, Settled, SettledRequest, Unsettled, budgeted, document_request,
+    edit_is_empty,
+};
 use super::routing::{Capability, FileLocalCapability, IndexingGate, PreparedDocument};
-use crate::bridge::{ClientPath, EditUriVerdict, LspLine, WorkspaceRoots};
+use crate::bridge::{ClientPath, EditUriVerdict, LspLine, WorkspaceRoots, path_to_uri};
 use crate::config::ServerId;
-use crate::error::{ErrorChain, Result, is_invalid_offset};
+use crate::error::{Error, ErrorChain, Result, is_invalid_offset};
 use crate::escape_control;
 use crate::lsp::{JsonRpcError, LspClient, UnclassifiedError};
 use crate::redaction::Redactions;
+use crate::util::lock_std;
+
+impl RequestTimeout for lsp_types::RenameFilesParams {}
+
+impl SettledRequest for lsp_types::WillRenameFilesRequest {
+    const UNSETTLED: Unsettled = Unsettled::Fail;
+
+    // The params carry no token, so the server's own progress for this request
+    // reads as a load: at worst one re-ask or a retryable error.
+    fn work_done(_: &mut Self::Params) -> Option<&mut WorkDoneProgressParams> {
+        None
+    }
+
+    fn is_empty(result: &Self::Result) -> bool {
+        edit_is_empty(result.as_ref())
+    }
+}
+
+/// Longest `willRename` filter glob compiled; a longer one matches nothing.
+const MAX_FILTER_GLOB_BYTES: usize = 4096;
+
+/// Most `willRename` filters of one server that are matched; the rest match
+/// nothing.
+const MAX_WILL_RENAME_FILTERS: usize = 32;
+
+/// The `willRename` filters the server registered, copied out so their globs
+/// compile without the server registry locked.
+fn will_rename_filters(
+    capabilities: &lsp_types::ServerCapabilities,
+) -> Vec<lsp_types::FileOperationFilter> {
+    capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.file_operations.as_ref())
+        .and_then(|operations| operations.will_rename.as_ref())
+        .map_or_default(|registration| {
+            registration
+                .filters
+                .iter()
+                .take(MAX_WILL_RENAME_FILTERS)
+                .cloned()
+                .collect()
+        })
+}
+
+/// Whether one of the `filters` covers the file at `path`.
+fn will_rename_covers(filters: &[lsp_types::FileOperationFilter], path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    };
+    filters.iter().any(|filter| filter_covers(filter, &path))
+}
+
+fn filter_covers(filter: &lsp_types::FileOperationFilter, path: &str) -> bool {
+    let pattern = &filter.pattern;
+    if filter
+        .scheme
+        .as_deref()
+        .is_some_and(|scheme| scheme != "file")
+        || pattern
+            .matches
+            .as_ref()
+            .is_some_and(|kind| *kind != lsp_types::FileOperationPatternKind::File)
+        || pattern.glob.len() > MAX_FILTER_GLOB_BYTES
+    {
+        return false;
+    }
+    let ignore_case = pattern
+        .options
+        .as_ref()
+        .and_then(|options| options.ignore_case)
+        .unwrap_or(false);
+    GlobBuilder::new(&pattern.glob)
+        .literal_separator(true)
+        .case_insensitive(ignore_case)
+        .build()
+        .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+}
 
 /// Convert a raw LSP `WorkspaceEdit` into ordered MCP [`WorkspaceChange`]s.
 ///
@@ -607,6 +694,143 @@ impl Translator {
             dropped,
             positions_degraded: ctx.positions_degraded(),
         })
+    }
+
+    /// Handle a request for the edits the server wants applied when the file
+    /// at `old_path` is renamed to `new_path`. Nothing is written or renamed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `old_path` is not an openable file inside the
+    /// workspace, `new_path` is outside it, protected or a directory, the
+    /// routed server does not support `workspace/willRenameFiles` or
+    /// registered no filter covering `old_path`, no settled answer can be had
+    /// while the server loads, or the request fails.
+    pub(crate) async fn handle_file_rename_edits(
+        &self,
+        old_path: ClientPath,
+        new_path: ClientPath,
+    ) -> Result<RenameResult> {
+        let started = Instant::now();
+        let doc = self
+            .prepare_gated_document(
+                &old_path,
+                IndexingGate::Required(Capability::WillRenameFiles),
+            )
+            .await?;
+        let filters = lock_std(&self.servers)
+            .server(doc.server_id())
+            .map(|server| will_rename_filters(server.capabilities()));
+        if !filters.is_none_or(|filters| will_rename_covers(&filters, doc.path())) {
+            return Err(Error::RenameNotCovered {
+                server_id: doc.server_id().clone(),
+                path: doc.path().to_path_buf(),
+            });
+        }
+        let new_uri = self.rename_target_uri(&new_path).await?;
+        let params = lsp_types::RenameFilesParams::new(vec![lsp_types::FileRename::new(
+            doc.uri().clone(),
+            new_uri,
+        )]);
+        // `Unsettled::Fail`: an edit from a loading server would miss files.
+        let response = self
+            .settled_request::<lsp_types::WillRenameFilesRequest>(&doc, params, started)
+            .await?
+            .result;
+
+        let ctx = self.encoding_ctx(doc.server_id());
+        let (changes, dropped) = if let Some(edit) = response {
+            convert_workspace_edit(
+                edit,
+                &ctx,
+                &self.workspace_roots,
+                "file rename edit",
+                &mut ItemBudget::new(),
+            )
+            .await
+        } else {
+            (vec![], DroppedEdits::default())
+        };
+
+        Ok(RenameResult {
+            changes,
+            dropped,
+            positions_degraded: ctx.positions_degraded(),
+        })
+    }
+
+    /// The URI of `new_path`, which need not exist: inside the roots, not
+    /// protected, its directory canonical as the old path's is, and its file
+    /// name as the client wrote it.
+    async fn rename_target_uri(&self, new_path: &ClientPath) -> Result<lsp_types::Uri> {
+        let written = new_path.as_path();
+        let malformed = |source| Error::MalformedPath {
+            path: written.to_path_buf(),
+            source,
+        };
+        let outside = || Error::PathOutsideWorkspace(written.to_path_buf());
+        let absolute = std::path::absolute(written).map_err(malformed)?;
+        if absolute
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(malformed(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`..` is not allowed in a new path",
+            )));
+        }
+        // Canonicalizing the file name would turn a case-only rename, or a
+        // rename over a symlink, into another name.
+        let (Some(directory), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+            return Err(outside());
+        };
+        let target = self
+            .canonical_directory(directory)
+            .await?
+            .ok_or_else(outside)?
+            .join(name);
+        match tokio::fs::metadata(&target).await {
+            Ok(metadata) if !metadata.is_file() => return Err(Error::NotARegularFile(target)),
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return Err(malformed(error));
+            }
+            _ => {}
+        }
+        let uri = path_to_uri(&target)?;
+        match self.workspace_roots.edit_uri_verdict(&uri).await {
+            EditUriVerdict::Admitted => {}
+            EditUriVerdict::OutOfWorkspace => return Err(outside()),
+            EditUriVerdict::InvalidPath => {
+                return Err(malformed(io::ErrorKind::InvalidFilename.into()));
+            }
+        }
+        if self.workspace_roots.protects(&uri).await {
+            return Err(outside());
+        }
+        Ok(uri)
+    }
+
+    /// The absolute `directory` with its deepest existing ancestor
+    /// canonicalized and validated, or `None` when no ancestor exists.
+    async fn canonical_directory(&self, directory: &Path) -> Result<Option<PathBuf>> {
+        for ancestor in directory.ancestors() {
+            let ancestor_path = ClientPath::try_from(ancestor.to_path_buf())?;
+            match self.validate_path(&ancestor_path).await {
+                Ok(canonical) => {
+                    let missing = directory.trim_prefix(ancestor);
+                    let canonical = canonical.into_path_buf();
+                    // Joining an empty path would append a separator.
+                    return Ok(Some(if missing.is_empty() {
+                        canonical
+                    } else {
+                        canonical.join(missing)
+                    }));
+                }
+                Err(Error::FileIo { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
     }
 
     /// Handle a prepare rename request: whether the symbol at `position` can
@@ -3470,5 +3694,354 @@ mod tests {
         assert!(overlaps(range(0, 4), range(4, 4)));
         assert!(overlaps(range(2, 6), range(0, 3)));
         assert!(!overlaps(range(0, 2), range(3, 5)));
+    }
+
+    fn will_rename_capabilities(filters: &serde_json::Value) -> lsp_types::ServerCapabilities {
+        serde_json::from_value(serde_json::json!({
+            "workspace": { "fileOperations": { "willRename": { "filters": filters } } }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_will_rename_filters_cover_only_matching_files() {
+        let covers = |filter: serde_json::Value| {
+            will_rename_covers(
+                &will_rename_filters(&will_rename_capabilities(&serde_json::json!([filter]))),
+                Path::new("/work/src/Main.rs"),
+            )
+        };
+
+        assert!(covers(
+            serde_json::json!({ "pattern": { "glob": "**/*.rs" } })
+        ));
+        assert!(covers(serde_json::json!({
+            "scheme": "file",
+            "pattern": { "glob": "**/*.{ts,rs}", "matches": "file" }
+        })));
+        assert!(covers(serde_json::json!({
+            "pattern": { "glob": "**/main.rs", "options": { "ignoreCase": true } }
+        })));
+        for filter in [
+            serde_json::json!({ "pattern": { "glob": "**/main.rs" } }),
+            serde_json::json!({ "pattern": { "glob": "**/*.ts" } }),
+            serde_json::json!({ "pattern": { "glob": "*.rs" } }),
+            serde_json::json!({ "scheme": "untitled", "pattern": { "glob": "**/*.rs" } }),
+            serde_json::json!({ "pattern": { "glob": "**/*.rs", "matches": "folder" } }),
+            serde_json::json!({ "pattern": { "glob": "{" } }),
+        ] {
+            assert!(!covers(filter.clone()), "{filter}");
+        }
+        assert_eq!(
+            will_rename_filters(&lsp_types::ServerCapabilities::default()),
+            []
+        );
+    }
+
+    #[test]
+    fn test_will_rename_filters_past_the_cap_match_nothing() {
+        let covers = |unmatched: usize| {
+            let mut filters =
+                vec![serde_json::json!({ "pattern": { "glob": "**/*.ts" } }); unmatched];
+            filters.push(serde_json::json!({ "pattern": { "glob": "**/*.rs" } }));
+            will_rename_covers(
+                &will_rename_filters(&will_rename_capabilities(&filters.into())),
+                Path::new("/work/src/main.rs"),
+            )
+        };
+
+        assert!(covers(31));
+        assert!(!covers(32));
+    }
+
+    #[tokio::test]
+    async fn test_file_rename_edits_send_will_rename_and_drop_outside_edits() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use tempfile::TempDir;
+        use tokio::io::BufReader;
+        use tokio::time::timeout;
+
+        use crate::config::ServerId;
+
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let server_id = ServerId::from_static("rust");
+        let (translator, mut server) = translator_with_capabilities(
+            &dir,
+            &server_id,
+            will_rename_capabilities(&serde_json::json!([{ "pattern": { "glob": "**/*.rs" } }])),
+        );
+        let root = canonical_dir(&dir);
+        let old_path = root.join("old.rs");
+        fs::write(&old_path, "mod old;").unwrap();
+        let new_path = root.join("moved").join("new.rs");
+
+        let handle = {
+            let translator = Arc::clone(&translator);
+            let (old_path, new_path) = (old_path.clone(), new_path.clone());
+            tokio::spawn(async move {
+                translator
+                    .handle_file_rename_edits(client_path(old_path), client_path(new_path))
+                    .await
+            })
+        };
+
+        let mut wire = BufReader::new(&mut server.write_stdout);
+        let opened = read_framed_message(&mut wire).await;
+        assert_eq!(opened["method"], "textDocument/didOpen");
+        let request = read_framed_message(&mut wire).await;
+        assert_eq!(request["method"], "workspace/willRenameFiles");
+        let old_uri = path_to_uri(&old_path).unwrap();
+        assert_eq!(
+            request["params"]["files"],
+            serde_json::json!([{
+                "oldUri": old_uri,
+                "newUri": path_to_uri(&new_path).unwrap(),
+            }])
+        );
+
+        let edit = serde_json::json!([{
+            "range": {
+                "start": {"line": 0, "character": 4},
+                "end": {"line": 0, "character": 7}
+            },
+            "newText": "new"
+        }]);
+        let outside_uri = path_to_uri(&canonical_dir(&outside).join("lib.rs")).unwrap();
+        write_response(
+            &mut server.read_half_stdin,
+            &request["id"],
+            serde_json::json!({
+                "changes": {
+                    old_uri.as_ref() as &str: edit,
+                    outside_uri.as_ref() as &str: edit,
+                }
+            }),
+        )
+        .await;
+
+        let result = timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("handler call should not hang")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result.changes.len(), 1);
+        assert_eq!(edit_at(&result.changes, 0).edits[0].new_text, "new");
+        assert_eq!(result.dropped.out_of_workspace, 1);
+        assert!(!new_path.parent().unwrap().exists(), "nothing is written");
+    }
+
+    #[tokio::test]
+    async fn test_file_rename_edits_refuse_bad_targets_and_uncovered_files() {
+        use tempfile::TempDir;
+
+        use crate::config::ServerId;
+        use crate::error::{EchoedPath, Error};
+
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let server_id = ServerId::from_static("rust");
+        let (translator, _server) = translator_with_capabilities(
+            &dir,
+            &server_id,
+            will_rename_capabilities(
+                &serde_json::json!([{ "pattern": { "glob": "**/covered.rs" } }]),
+            ),
+        );
+        let root = canonical_dir(&dir);
+        let covered = root.join("covered.rs");
+        let uncovered = root.join("uncovered.rs");
+        fs::write(&covered, "").unwrap();
+        fs::write(&uncovered, "").unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let rename = |old: &Path, new: PathBuf| {
+            translator.handle_file_rename_edits(client_path(old), client_path(new))
+        };
+
+        let refused = rename(&uncovered, root.join("x.rs")).await.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "server 'rust' supports willRename, but no filter it registered covers {}",
+                EchoedPath::new(&uncovered)
+            )
+        );
+        for target in [
+            canonical_dir(&outside).join("x.rs"),
+            root.join(".git").join("x.rs"),
+            root.clone().join(".git"),
+        ] {
+            assert_matches!(
+                rename(&covered, target.clone()).await,
+                Err(Error::PathOutsideWorkspace(_)),
+                "{}",
+                target.display()
+            );
+        }
+        assert_matches!(
+            rename(&covered, root.join("sub")).await,
+            Err(Error::NotARegularFile(_))
+        );
+        #[cfg(unix)]
+        for (link, to) in [("escaping.rs", "there.rs"), ("dangling.rs", "gone.rs")] {
+            fs::write(outside.path().join("there.rs"), "").unwrap();
+            let link = root.join(link);
+            std::os::unix::fs::symlink(outside.path().join(to), &link).unwrap();
+            assert_matches!(
+                rename(&covered, link.clone()).await,
+                Err(Error::PathOutsideWorkspace(_)),
+                "{}",
+                link.display()
+            );
+        }
+        // Windows reports a path through a file as missing and resolves `..` lexically.
+        #[cfg(unix)]
+        for target in [
+            covered.join("x.rs"),
+            root.join("sub").join("..").join("x.rs"),
+        ] {
+            assert_matches!(
+                rename(&covered, target.clone()).await,
+                Err(Error::MalformedPath { .. }),
+                "{}",
+                target.display()
+            );
+        }
+        assert_matches!(
+            rename(&root.join("missing.rs"), root.join("x.rs")).await,
+            Err(Error::FileIo { .. })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_file_rename_edits_keep_the_new_file_name_as_written() {
+        use std::sync::Arc;
+
+        use tempfile::TempDir;
+        use tokio::io::BufReader;
+
+        use crate::config::ServerId;
+
+        // `Old.rs` already names `old.rs` on a case-insensitive file system.
+        for new_name in ["Old.rs", "link.rs"] {
+            let dir = TempDir::new().unwrap();
+            let server_id = ServerId::from_static("rust");
+            let (translator, mut server) = translator_with_capabilities(
+                &dir,
+                &server_id,
+                will_rename_capabilities(
+                    &serde_json::json!([{ "pattern": { "glob": "**/*.rs" } }]),
+                ),
+            );
+            let root = canonical_dir(&dir);
+            let old_path = root.join("old.rs");
+            fs::write(&old_path, "").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&old_path, root.join("link.rs")).unwrap();
+            let new_path = root.join(new_name);
+            let handle = {
+                let translator = Arc::clone(&translator);
+                let (old_path, new_path) = (old_path.clone(), new_path.clone());
+                tokio::spawn(async move {
+                    translator
+                        .handle_file_rename_edits(client_path(old_path), client_path(new_path))
+                        .await
+                })
+            };
+
+            let mut wire = BufReader::new(&mut server.write_stdout);
+            let opened = read_framed_message(&mut wire).await;
+            assert_eq!(opened["method"], "textDocument/didOpen");
+            let request = read_framed_message(&mut wire).await;
+
+            assert_eq!(
+                request["params"]["files"][0]["newUri"],
+                serde_json::json!(path_to_uri(&new_path).unwrap()),
+                "{new_name}"
+            );
+            handle.abort();
+        }
+    }
+
+    /// Renames `old.rs` against a server that starts loading once the file is
+    /// opened and answers with one edit; when `load_ends`, it then ends the load
+    /// and answers the repeated request with two.
+    async fn file_rename_during_a_load(load_ends: bool) -> Result<RenameResult> {
+        use std::time::Duration;
+
+        use tempfile::TempDir;
+        use tokio::io::BufReader;
+        use tokio::time::timeout;
+
+        use crate::config::ServerId;
+        use crate::test_lsp::write_notification;
+
+        let dir = TempDir::new().unwrap();
+        let server_id = ServerId::from_static("rust");
+        let (translator, mut server) = translator_with_capabilities(
+            &dir,
+            &server_id,
+            will_rename_capabilities(&serde_json::json!([{ "pattern": { "glob": "**/*.rs" } }])),
+        );
+        let root = canonical_dir(&dir);
+        let old_path = root.join("old.rs");
+        fs::write(&old_path, "mod old;").unwrap();
+        let uri = path_to_uri(&old_path).unwrap();
+        let answer = |edits: usize| {
+            let edit = serde_json::json!({
+                "range": {
+                    "start": {"line": 0, "character": 4},
+                    "end": {"line": 0, "character": 7}
+                },
+                "newText": "new"
+            });
+            serde_json::json!({ "changes": { uri.as_ref() as &str: vec![edit; edits] } })
+        };
+
+        let handle = tokio::spawn(async move {
+            translator
+                .handle_file_rename_edits(client_path(old_path), client_path(root.join("new.rs")))
+                .await
+        });
+
+        let mut wire = BufReader::new(&mut server.write_stdout);
+        let writer = &mut server.read_half_stdin;
+        let progress = |kind: &str| serde_json::json!({ "token": "load", "value": { "kind": kind, "title": "Loading" } });
+        assert_eq!(
+            read_framed_message(&mut wire).await["method"],
+            "textDocument/didOpen"
+        );
+        write_notification(writer, "$/progress", progress("begin")).await;
+        let first = read_framed_message(&mut wire).await;
+        write_response(writer, &first["id"], answer(1)).await;
+        if load_ends {
+            write_notification(writer, "$/progress", progress("end")).await;
+            let second = read_framed_message(&mut wire).await;
+            assert_eq!(second["method"], "workspace/willRenameFiles");
+            write_response(writer, &second["id"], answer(2)).await;
+        }
+
+        timeout(Duration::from_mins(10), handle)
+            .await
+            .expect("handler call should not hang")
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_file_rename_edits_are_asked_again_after_a_load() {
+        let result = file_rename_during_a_load(true).await.unwrap();
+
+        assert_eq!(edit_at(&result.changes, 0).edits.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_file_rename_edits_fail_while_the_load_does_not_end() {
+        assert_matches!(
+            file_rename_during_a_load(false).await,
+            Err(Error::WorkspaceIndexing { .. })
+        );
     }
 }

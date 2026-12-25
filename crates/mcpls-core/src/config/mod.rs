@@ -7,6 +7,7 @@ mod bounded_number;
 mod bounded_secs;
 mod command_stem;
 mod host_os;
+mod instances;
 mod language;
 mod language_id;
 mod language_map;
@@ -32,6 +33,8 @@ pub use bounded_secs::{
 };
 pub use command_stem::CommandStem;
 pub use host_os::HostOs;
+pub(crate) use instances::{InstanceScope, MAX_INSTANCES_PER_ENTRY, RootAssignment};
+pub(crate) use language::is_typescript_or_javascript;
 pub use language::{base_language_id, react_variant_language_id};
 pub use language_id::{InvalidLanguageId, LanguageId};
 pub use language_map::{FileKey, LanguageMap};
@@ -49,6 +52,7 @@ pub use routing::{
     EntrySummary, InvalidServerId, InvalidToolSet, NoServerReason, ServerId, ServerSettlement,
     ToolKind, ToolRouter, ToolSet,
 };
+pub(crate) use routing::{RouteTable, check_unique_ids};
 use serde::{Deserialize, Serialize};
 pub(crate) use server::MarkerScan;
 pub use server::{
@@ -63,7 +67,7 @@ pub use server_env::{
 pub use settings::{InitializationOptions, InvalidLspSettings, LspSettings, TomlDatetime};
 use text_newtype::impl_text_newtype;
 pub(crate) use trust::login_home_dir;
-pub use trust::{ServerAllowlist, WorkspaceTrust};
+pub use trust::{RootConsent, ServerAllowlist, ServerNotAllowed, WorkspaceTrust};
 pub use workspace_root::{ConfiguredRoot, InvalidWorkspaceRoot};
 
 use crate::bridge::{ResourceLimits, WorkspaceRoots, probe_root};
@@ -1313,10 +1317,7 @@ impl ServerConfig {
             return Ok(());
         };
         let configured: Vec<ServerId> = servers.iter().map(LspServerConfig::id).collect();
-        let unknown = allowlist
-            .as_slice()
-            .iter()
-            .find(|id| !configured.contains(id));
+        let unknown = allowlist.ids().find(|id| !configured.contains(id));
         unknown.map_or(Ok(()), |unknown| {
             Err(ConfigError::UnknownAllowedServer {
                 server: unknown.clone(),
@@ -2088,12 +2089,12 @@ mod tests {
     }
 
     #[test]
-    fn test_default_config_keeps_typescript_selection_auto_through_toml() {
+    fn test_default_config_keeps_auto_selection_through_toml() {
         let text = toml::to_string(&ServerConfig::default()).unwrap();
-        assert_eq!(text.matches("selection = \"auto\"").count(), 1, "{text}");
+        assert_eq!(text.matches("selection = \"auto\"").count(), 2, "{text}");
         let reloaded: ServerConfig = toml::from_str(&text).unwrap();
         for server in &reloaded.lsp_servers {
-            let expected = if server.language_id == "typescript" {
+            let expected = if server.language_id == "typescript" || server.language_id == "python" {
                 ServerSelection::Auto
             } else {
                 ServerSelection::Explicit

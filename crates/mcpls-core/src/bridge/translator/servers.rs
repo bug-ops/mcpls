@@ -886,7 +886,7 @@ pub(super) enum BeginStart {
     Unavailable,
 }
 
-/// A server taken out by [`Servers::begin_stop`].
+/// A server taken out by [`Servers::begin_stops`].
 pub(super) struct Stopping {
     pub(super) server: LspServer,
     pub(super) init: Box<ServerInitConfig>,

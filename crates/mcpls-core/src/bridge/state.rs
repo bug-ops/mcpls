@@ -758,7 +758,7 @@ pub struct DocumentTracker {
     /// the caller's own LSP round-trip, which `in_flight` covers.
     path_locks: StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     /// Refcount of [`InFlightGuard`]s per path: documents a handler is still
-    /// using across its LSP round-trip, which [`Self::open`]'s LRU eviction
+    /// using across its LSP round-trip, which [`Self::ensure_open`]'s LRU eviction
     /// must not remove (#503). Shared with each guard so it can release
     /// without borrowing the tracker.
     in_flight: InFlightMap,
@@ -807,7 +807,7 @@ impl DocumentTracker {
     }
 
     /// Marks `path` as in use by a handler until the returned guard drops, so
-    /// [`Self::open`]'s LRU eviction skips it (#503).
+    /// [`Self::ensure_open`]'s LRU eviction skips it (#503).
     ///
     /// Take the guard *before* [`Self::ensure_open`] and keep it alive across
     /// the LSP round-trip that follows; guards for the same path stack, and
@@ -988,7 +988,14 @@ impl DocumentTracker {
         lock_std(&self.documents).is_empty()
     }
 
-    /// Open a document and track its state.
+    /// [`Self::open_text`] for plain content.
+    #[cfg(test)]
+    pub(crate) fn open(&self, path: PathBuf, content: String) -> Result<Uri> {
+        self.open_text(path, DocumentText::new(content))
+    }
+
+    /// Tracks `path` as open with `text`, which async callers build off the
+    /// runtime thread.
     ///
     /// Returns the document URI for use in LSP requests.
     ///
@@ -1011,7 +1018,7 @@ impl DocumentTracker {
     /// interleave with the insert below and lose its disk snapshot.
     ///
     /// A document a handler is still using across its LSP round-trip (see
-    /// `mark_in_flight`) is never evicted, so a concurrent `open` cannot take
+    /// `mark_in_flight`) is never evicted, so a concurrent open cannot take
     /// it away mid-request even at a very small `max_documents` (#503).
     ///
     /// # Errors
@@ -1019,13 +1026,6 @@ impl DocumentTracker {
     /// Returns an error if:
     /// - Document limit is exceeded and no document is evictable
     /// - File size limit is exceeded
-    #[cfg(test)]
-    pub(crate) fn open(&self, path: PathBuf, content: String) -> Result<Uri> {
-        self.open_text(path, DocumentText::new(content))
-    }
-
-    /// As [`Self::open`], for content already indexed -- lets async callers
-    /// build the [`DocumentText`] off the runtime thread.
     fn open_text(&self, path: PathBuf, text: DocumentText) -> Result<Uri> {
         self.check_file_size(text.as_str().len() as u64)?;
 
@@ -1653,9 +1653,10 @@ impl DocumentTracker {
             .map_err(io_err)?;
         check_bounded_utf8(buf, max).map_err(|e| match e {
             BoundedUtf8Error::TooLarge(exceeded) => Error::FileSizeLimitExceeded(exceeded),
-            BoundedUtf8Error::InvalidUtf8(e) => {
-                io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            }
+            BoundedUtf8Error::InvalidUtf8(e) => Error::NotUtf8 {
+                path: path.to_path_buf(),
+                valid_up_to: e.utf8_error().valid_up_to(),
+            },
         })
     }
 
@@ -2069,7 +2070,7 @@ where
 /// Per-path count of live [`InFlightGuard`]s.
 type InFlightMap = Arc<StdMutex<HashMap<PathBuf, usize>>>;
 
-/// RAII marker that keeps a document out of [`DocumentTracker::open`]'s LRU
+/// RAII marker that keeps a document out of [`DocumentTracker::ensure_open`]'s LRU
 /// eviction for as long as it is alive (#503).
 ///
 /// Obtained from [`DocumentTracker::mark_in_flight`]. Releases on drop, so
@@ -4925,6 +4926,33 @@ mod tests {
         assert_matches!(
             result,
             Err(Error::FileSizeLimitExceeded(SizeExceeded { size: 11, max })) if max.get() == 10
+        );
+    }
+
+    /// #985: a Latin-1 byte is the caller's limitation to hear about, not an
+    /// internal I/O failure.
+    #[tokio::test]
+    async fn test_read_to_string_checked_names_the_utf8_limitation() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("latin1.rs");
+        std::fs::write(&path, b"// caf\xE9\nfn main() {}\n").unwrap();
+        let tracker = DocumentTracker::new(ResourceLimits::default(), HashMap::new());
+
+        let error = tracker
+            .read_to_string_checked(OpenGate::Ungated(&path))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.mcp_error_kind(),
+            crate::error::McpErrorKind::InvalidParams
+        );
+        let message = error.to_string();
+        assert!(message.contains("latin1.rs"), "{message}");
+        assert!(message.contains("byte offset 6"), "{message}");
+        assert!(
+            message.contains("only UTF-8 files are supported"),
+            "{message}"
         );
     }
 

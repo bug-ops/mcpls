@@ -23,7 +23,7 @@ metadata:
 mcpls is a single Rust binary that bridges the Model Context Protocol (MCP) to the
 Language Server Protocol (LSP). It spawns and speaks LSP to real language servers
 (rust-analyzer, pyright, gopls, clangd, …) and exposes their capabilities to an AI
-agent as 31 MCP tools — hover, go-to-definition, references, diagnostics, rename (with
+agent as 33 MCP tools — hover, go-to-definition, references, diagnostics, rename (with
 `prepare_rename`), completions, symbols, formatting (document and range), call and type
 hierarchy, document highlights, a `get_tool_support` report of which tools work for which
 languages, and more.
@@ -34,7 +34,7 @@ identifiers and command arguments are returned unmodified.
 
 This skill covers operating the **binary**: installing it, choosing CLI flags and
 environment variables, registering it with an MCP client, and writing `mcpls.toml`.
-It does not enumerate the 31 MCP tools themselves or their parameters — for that, see
+It does not enumerate the 33 MCP tools themselves or their parameters — for that, see
 [Tools Reference](https://bug-ops.github.io/mcpls/tools/overview.html).
 If the bridge is configured with `mcp.tool_prefix`, every tool name listed there gains
 that prefix (`{tool_prefix}_{tool}`).
@@ -99,6 +99,7 @@ no environment variable equivalent.
 | `--trust-project-config` | — | `MCPLS_TRUST_PROJECT_CONFIG` | `false` | See [Config trust model](#config-trust-model) below. The env var accepts `1`/`0`, `true`/`false`, `yes`/`no`, `y`/`n`, and `on`/`off` (case-insensitive); any other value is a startup parse error. |
 | `--workspace-trust <MODE>` | — | — | `trusted` | `untrusted` starts only the servers named with `--allow-server` and refuses a config file or server executable inside the workspace; conflicts with `--trust-project-config`. Not a sandbox. |
 | `--allow-server <ID>` | — | — | none | Repeatable; the server's `name`, else its `language_id`. Requires `--workspace-trust untrusted`. |
+| `--allow-root-uri <ID>` | — | — | none | Repeatable; also give this allowed server `rootUri` when its entry asks for one. Consent to run code of the root (phpactor runs PHP of it). A `typescript-language-server` given one needs a `tsserver` pinned outside the workspace. |
 | `--log-level <LEVEL>` | `-l` | `MCPLS_LOG` | `info` | A level (`trace`, `debug`, `info`, `warn`, `error`, `off`) or comma-separated `target=level` directives, e.g. `info,mcpls_core=debug`. A bare word must be a level; an invalid value is a startup error. |
 | `--log-json` | — | `MCPLS_LOG_JSON` | `false` | Output logs in JSON format for structured logging. The env var accepts `1`/`0`, `true`/`false`, `yes`/`no`, `y`/`n`, and `on`/`off` (case-insensitive). |
 | `--listen <ADDR>` | — | `MCPLS_LISTEN` | unset | HTTP transport bind address (e.g. `127.0.0.1:3000`). Only exists when built with `--features transport-http` — see [HTTP transport caveats](#registering-with-an-mcp-client). |

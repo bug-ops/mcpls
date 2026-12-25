@@ -12,9 +12,9 @@ use tracing::{debug, error};
 use crate::bridge::resources::PublishedDiagnosticsUri;
 use crate::bridge::{
     self, DiagnosticsRole, IndexingReset, NotificationCache, Publication, PublicationKind,
-    PublishedPathResolver, PushWrite, WorkspaceRoots,
+    PublishedPathResolver, PushWrite, WorkspaceRoots, uri_to_path,
 };
-use crate::config::ServerId;
+use crate::config::{InstanceScope, ServerId};
 use crate::lsp::{
     BoundedPublish, LostFiles, LspNotification, NotificationInbox, PublishDelivery, PublishReader,
     ServerMessage,
@@ -49,15 +49,33 @@ pub struct PumpShared {
     pub(crate) roles: DiagnosticsRoles,
 }
 
-/// The role of every server's pump, one `watch` sender per server.
+/// The role of every server's pump, one `watch` sender per server, and the
+/// part of the workspace each instance of a `per_root` entry publishes for.
 ///
 /// The sender outlives any one pump: a pump started for a respawned or
 /// restarted server subscribes to the same sender, so a role recomputed while
 /// servers settle reaches whichever pump is live.
 #[derive(Clone, Default)]
-pub struct DiagnosticsRoles(Arc<StdMutex<HashMap<ServerId, watch::Sender<DiagnosticsRole>>>>);
+pub struct DiagnosticsRoles {
+    senders: Arc<StdMutex<HashMap<ServerId, watch::Sender<DiagnosticsRole>>>>,
+    scopes: Arc<HashMap<ServerId, InstanceScope>>,
+}
 
 impl DiagnosticsRoles {
+    /// Roles whose pumps drop the publications of files that `scopes` assigns
+    /// to another instance.
+    pub(crate) fn scoped(scopes: HashMap<ServerId, InstanceScope>) -> Self {
+        Self {
+            senders: Arc::default(),
+            scopes: Arc::new(scopes),
+        }
+    }
+
+    /// The part of the workspace `id` publishes for, when it serves only part.
+    pub(crate) fn scope_of(&self, id: &ServerId) -> Option<InstanceScope> {
+        self.scopes.get(id).cloned()
+    }
+
     /// A receiver of `id`'s role. The sender keeps the role it has: a pump that
     /// starts later follows the role the startup recomputation maintains, and
     /// `role` only seeds a server that has none yet.
@@ -66,7 +84,7 @@ impl DiagnosticsRoles {
         id: &ServerId,
         role: DiagnosticsRole,
     ) -> watch::Receiver<DiagnosticsRole> {
-        let mut senders = lock_std(&self.0);
+        let mut senders = lock_std(&self.senders);
         let sender = senders
             .entry(id.clone())
             .or_insert_with(|| watch::channel(role).0);
@@ -78,12 +96,14 @@ impl DiagnosticsRoles {
     /// The current role of `id`, if a pump was ever started for it.
     #[cfg(test)]
     pub(crate) fn get(&self, id: &ServerId) -> Option<DiagnosticsRole> {
-        lock_std(&self.0).get(id).map(|sender| *sender.borrow())
+        lock_std(&self.senders)
+            .get(id)
+            .map(|sender| *sender.borrow())
     }
 
     /// Sets `id`'s role if a pump was ever started for it.
     pub(crate) fn set(&self, id: &ServerId, role: DiagnosticsRole) {
-        if let Some(sender) = lock_std(&self.0).get(id) {
+        if let Some(sender) = lock_std(&self.senders).get(id) {
             sender.send_if_modified(|current| {
                 let changed = *current != role;
                 *current = role;
@@ -169,6 +189,8 @@ struct Pump {
     notification_cache: Arc<Mutex<NotificationCache>>,
     subs: SubscriptionRegistry,
     workspace_roots: WorkspaceRoots,
+    /// Set for an instance of a `per_root` entry.
+    scope: Option<InstanceScope>,
     resolver: PublishedPathResolver,
 }
 
@@ -254,9 +276,10 @@ async fn diagnostics_pump_with_resolver(
         notification_cache,
         subs,
         workspace_roots,
-        roles: _,
+        roles,
     } = shared;
     let mut pump = Pump {
+        scope: roles.scope_of(&server_id),
         server_id,
         cancel,
         role_rx,
@@ -430,6 +453,7 @@ impl Pump {
             };
             // Re-read after the (possibly slow) resolve: a demotion in the
             // meantime must stop caching and fan-out (#174 s8).
+            let published = published.filter(|published| self.owns(published));
             let role = *self.role_rx.borrow();
             apply_publish(
                 &self.server_id,
@@ -475,7 +499,11 @@ impl Pump {
         if !self.role_rx.borrow().caches() {
             return Flow::Continue;
         }
-        let published: Vec<PublishedDiagnosticsUri> = resolved.into_iter().flatten().collect();
+        let published: Vec<PublishedDiagnosticsUri> = resolved
+            .into_iter()
+            .flatten()
+            .filter(|published| self.owns(published))
+            .collect();
         let changed = self
             .notification_cache
             .lock()
@@ -483,6 +511,13 @@ impl Pump {
             .record_lost_files(&self.server_id, &published);
         publish_invalidated(&self.subs, &changed).await;
         Flow::Continue
+    }
+
+    /// Whether this server is the one that publishes for the file.
+    fn owns(&self, published: &PublishedDiagnosticsUri) -> bool {
+        self.scope.as_ref().is_none_or(|scope| {
+            uri_to_path(published.canonical()).is_none_or(|path| scope.owns(&path))
+        })
     }
 
     /// Evicts every entry the server pushed, since a publish it sent could not
@@ -716,7 +751,7 @@ mod pump_tests {
     use super::*;
     use crate::bridge::resources::DiagnosticsResourceUri;
     use crate::bridge::{IndexingState, Translator};
-    use crate::config::LanguageId;
+    use crate::config::{LanguageId, RootAssignment};
     use crate::runtime::startup::publish_startup_failures;
     use crate::{Error, ProjectConfigStatus, config, mcp};
 
@@ -933,6 +968,83 @@ mod pump_tests {
             !found_outside,
             "diagnostics for a URI outside workspace roots must not be cached"
         );
+    }
+
+    /// An instance of a `per_root` entry publishes only for the files whose
+    /// innermost root is assigned to it, so a sibling that also analyzes a
+    /// nested root cannot overwrite its diagnostics.
+    #[tokio::test]
+    async fn test_pump_drops_diagnostics_of_files_another_instance_owns() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("lib");
+        std::fs::create_dir(&inner).unwrap();
+        for file in [outer.join("a.php"), inner.join("b.php")] {
+            std::fs::write(file, "").unwrap();
+        }
+        let uri = |file: &std::path::Path| crate::bridge::try_path_to_uri(file).unwrap();
+
+        for roots in [
+            [outer.clone(), inner.clone()],
+            [inner.clone(), outer.clone()],
+        ] {
+            let assignment = RootAssignment::new(&roots, &[0, 1]).unwrap();
+            let ids = ["php#1", "php#2"].map(ServerId::from_static);
+            let scopes = ids
+                .iter()
+                .cloned()
+                .zip(InstanceScope::all(assignment))
+                .collect();
+            let of_outer = usize::from(roots[0] != outer);
+            let cache = make_cache();
+            let (tx, rx) = pump_feed();
+            let (_lifecycle_tx, lifecycle_rx) = mpsc::channel(8);
+            let pump = tokio::spawn(diagnostics_pump(
+                ids[of_outer].clone(),
+                rx,
+                lifecycle_rx,
+                CancellationToken::new(),
+                tokio::sync::watch::channel(crate::bridge::DiagnosticsRole::Authoritative).1,
+                None,
+                PumpShared {
+                    roles: DiagnosticsRoles::scoped(scopes),
+                    notification_cache: Arc::clone(&cache),
+                    subs: make_subs(),
+                    workspace_roots: WorkspaceRoots::from_paths(&roots).unwrap(),
+                },
+            ));
+
+            // The nested file first, so its arrival is settled once the outer
+            // one is cached.
+            for file in [inner.join("b.php"), outer.join("a.php")] {
+                tx.send(LspNotification::publish_for_test(
+                    PublishDiagnosticsParams {
+                        uri: uri(&file),
+                        diagnostics: vec![],
+                        version: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while cache
+                    .lock()
+                    .await
+                    .diagnostics(&uri(&outer.join("a.php")))
+                    .is_none()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the owned file was never cached");
+            drop(tx);
+            drop(pump);
+
+            let nested = uri(&inner.join("b.php"));
+            assert!(cache.lock().await.diagnostics(&nested).is_none());
+        }
     }
 
     /// Pump exits cleanly when the cancel token is cancelled.

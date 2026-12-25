@@ -9,6 +9,7 @@
 //! the authoritative enforcement point.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use lsp_types::ServerCapabilities;
@@ -24,7 +25,7 @@ use super::routing::{
 };
 use super::servers::IdleState;
 use crate::bridge::ClientPath;
-use crate::config::{LanguageId, LanguageMap, ServerId, ToolKind, ToolRouter};
+use crate::config::{LanguageId, LanguageMap, RouteTable, ServerId, ToolKind, ToolRouter};
 use crate::error::{Error, ErrorChain, Result, ServerSpawnFailure, StartupFailure};
 use crate::util::lock_std;
 
@@ -203,6 +204,17 @@ pub struct ToolSupportSnapshot {
     registered: HashSet<ServerId>,
     /// Servers that start on demand and do not run.
     idle: HashMap<ServerId, IdleState>,
+    /// The file the report is restricted to, if any.
+    file: Option<ReportFile>,
+}
+
+/// The file a tool-support report is restricted to: its route is the one a
+/// call on that file would take.
+#[derive(Debug, Clone)]
+pub struct ReportFile {
+    language: LanguageId,
+    /// The canonical path, which decides the routes of a `per_root` entry.
+    path: PathBuf,
 }
 
 /// What a running server's capabilities and pull behavior allow, read in one
@@ -214,11 +226,20 @@ struct RunningSupport {
 }
 
 impl ToolSupportSnapshot {
-    /// Every language a file can be detected as that reaches a configured
+    /// The same snapshot answering for `file` only, or unchanged for `None`.
+    pub(crate) fn restricted_to(self, file: Option<ReportFile>) -> Self {
+        Self { file, ..self }
+    }
+
+    /// The language of the file the report is restricted to. Otherwise every
+    /// language a file can be detected as that reaches a configured
     /// route, sorted: a mapped language counts when it, or its React base
     /// language, has a server. A configured language no extension or name maps
     /// to is not listed, since no file can be routed to it.
     pub(crate) fn languages(&self) -> Vec<LanguageId> {
+        if let Some(file) = &self.file {
+            return vec![file.language.clone()];
+        }
         let configured = self.router.configured_languages();
         let mut languages: Vec<LanguageId> = self
             .language_map
@@ -235,31 +256,72 @@ impl ToolSupportSnapshot {
         languages
     }
 
+    /// Support for a per-document `tool` on files of `language`, one entry per
+    /// distinct route, gated on `capability` (`None` for an ungated tool). A
+    /// tool that shares another tool's route but needs a different capability,
+    /// such as `prepare_rename` on the `Rename` route, passes its own.
+    pub(crate) fn document_supports(
+        &self,
+        language: &LanguageId,
+        tool: ToolKind,
+        capability: Option<Capability>,
+    ) -> Vec<RouteSupport> {
+        if let Some(file) = &self.file {
+            let routes = self.router.table_for(&file.path);
+            let configured = self.configured_router.table_for(&file.path);
+            return vec![self.document_support_gated(
+                (routes, configured),
+                language,
+                tool,
+                capability,
+            )];
+        }
+        let candidates = LanguageCandidates::new(language.clone());
+        let route_of = |table: &RouteTable| {
+            candidates
+                .iter()
+                .find_map(|lang| table.resolve(lang, tool).cloned())
+        };
+        let mut seen = Vec::new();
+        self.router
+            .tables()
+            .zip(self.configured_router.tables())
+            .filter(|&(routes, configured)| {
+                let route = (route_of(routes), route_of(configured));
+                let new = !seen.contains(&route);
+                if new {
+                    seen.push(route);
+                }
+                new
+            })
+            .map(|tables| self.document_support_gated(tables, language, tool, capability))
+            .collect()
+    }
+
     /// Support for a per-document `tool` on files of `language`, gated on the
     /// tool's primary capability.
     #[cfg(test)]
     pub(crate) fn document_support(&self, language: &LanguageId, tool: ToolKind) -> RouteSupport {
-        self.document_support_gated(language, tool, Capability::for_tool(tool))
+        self.document_supports(language, tool, Capability::for_tool(tool))
+            .swap_remove(0)
     }
 
-    /// Support for a per-document `tool` on files of `language`, gated on
-    /// `capability` (`None` for an ungated tool). A tool that shares another
-    /// tool's route but needs a different capability, such as `prepare_rename`
-    /// on the `Rename` route, passes its own.
-    pub(crate) fn document_support_gated(
+    /// Support of one route, see [`Self::document_supports`].
+    fn document_support_gated(
         &self,
+        (routes, configured): (&RouteTable, &RouteTable),
         language: &LanguageId,
         tool: ToolKind,
         capability: Option<Capability>,
     ) -> RouteSupport {
         let lookup = lookup_route(
             &LanguageCandidates::new(language.clone()),
-            |lang| self.router.resolve(lang, tool).cloned(),
+            |lang| routes.resolve(lang, tool).cloned(),
             |id| self.registered.contains(id).then_some(()),
             |id| self.expected.contains(id),
             |id| self.idle.get(id).copied(),
             |lang| {
-                self.router
+                routes
                     .catch_all_for(lang)
                     .filter(|id| self.expected.contains(*id))
                     .cloned()
@@ -285,7 +347,7 @@ impl ToolSupportSnapshot {
             }
             RouteLookup::Failed(failure) => Self::not_started(&failure),
             RouteLookup::Unrouted => configured_failure(
-                &self.configured_router,
+                configured,
                 &LanguageCandidates::new(language.clone()),
                 tool,
                 |id| self.failure(id),
@@ -551,20 +613,25 @@ impl Translator {
             running,
             registered,
             idle,
+            file: None,
         }
     }
 
-    /// The language of the file at `path`, after workspace-root validation.
+    /// The file at `path` as a tool-support report is restricted to it, after
+    /// workspace-root validation.
     ///
     /// # Errors
     ///
     /// Returns the same path-validation errors as every document tool.
-    pub(crate) async fn language_for_path(&self, path: &ClientPath) -> Result<LanguageId> {
+    pub(crate) async fn report_file(&self, path: &ClientPath) -> Result<ReportFile> {
         let validated = self.validate_path(path).await?;
-        Ok(self
-            .language_candidates(validated.as_path())
-            .language()
-            .clone())
+        Ok(ReportFile {
+            language: self
+                .language_candidates(validated.as_path())
+                .language()
+                .clone(),
+            path: validated.into_path_buf(),
+        })
     }
 }
 
@@ -576,7 +643,10 @@ mod tests {
 
     use super::super::testing::translator_with_capabilities;
     use super::*;
-    use crate::config::{FileExtension, ServerCommand, ServerSettlement};
+    use crate::config::{
+        FileExtension, InstanceScope, LspServerConfig, RootAssignment, ServerCommand,
+        ServerSettlement,
+    };
     use crate::error::UntrustedRefusal;
     use crate::test_lsp::client_path;
 
@@ -625,6 +695,7 @@ mod tests {
                 .collect(),
             registered: ids(registered),
             idle: HashMap::new(),
+            file: None,
         }
     }
 
@@ -657,6 +728,52 @@ mod tests {
         }
     }
 
+    /// #1144: each instance of a `per_root` entry has its own route, and a
+    /// file takes the route of its root.
+    #[test]
+    fn a_per_root_entry_reports_the_route_of_each_instance() {
+        let roots = [PathBuf::from("/w/one"), PathBuf::from("/w/two")];
+        let ids = ["rust#1", "rust#2"];
+        let configs = ids.map(|id| {
+            let mut config = LspServerConfig::rust_analyzer();
+            config.name = Some(ServerId::new(id).unwrap());
+            config
+        });
+        let assignment = RootAssignment::new(&roots, &[0, 1]).unwrap();
+        let scopes: Vec<InstanceScope> = InstanceScope::all(assignment).collect();
+        let instances = configs.iter().zip(scopes.iter().map(Some));
+        let router = Arc::new(ToolRouter::from_instances(instances, &roots).unwrap());
+        let mut snapshot = snapshot(
+            &ids,
+            &ids,
+            &[("rust#1", rust_caps(true)), ("rust#2", rust_caps(false))],
+        );
+        snapshot.router = Arc::clone(&router);
+        snapshot.configured_router = router;
+        let language = LanguageId::from_static("rust");
+        let hover = |snapshot: &ToolSupportSnapshot| {
+            snapshot.document_supports(
+                &language,
+                ToolKind::Hover,
+                Capability::for_tool(ToolKind::Hover),
+            )
+        };
+        let supported = RouteSupport::Supported {
+            server: ServerId::from_static("rust#1"),
+        };
+        let unadvertised = RouteSupport::CapabilityNotAdvertised {
+            server: ServerId::from_static("rust#2"),
+            capability: Capability::Hover,
+        };
+
+        assert_eq!(hover(&snapshot), [supported, unadvertised.clone()]);
+        snapshot.file = Some(ReportFile {
+            language: language.clone(),
+            path: roots[1].join("a.rs"),
+        });
+        assert_eq!(hover(&snapshot), [unadvertised]);
+    }
+
     #[test]
     fn prepare_rename_shares_the_rename_route_with_its_own_capability() {
         let rename_only = ServerCapabilities {
@@ -681,24 +798,24 @@ mod tests {
             }
         );
         assert_eq!(
-            snap.document_support_gated(
+            snap.document_supports(
                 &LanguageId::from_static("rust"),
                 ToolKind::Rename,
                 Some(Capability::PrepareRename)
             ),
-            RouteSupport::CapabilityNotAdvertised {
+            [RouteSupport::CapabilityNotAdvertised {
                 server: server.clone(),
                 capability: Capability::PrepareRename,
-            }
+            }]
         );
         let snap = snapshot(&["rust"], &[], &[("rust", with_prepare)]);
         assert_eq!(
-            snap.document_support_gated(
+            snap.document_supports(
                 &LanguageId::from_static("rust"),
                 ToolKind::Rename,
                 Some(Capability::PrepareRename)
             ),
-            RouteSupport::Supported { server }
+            [RouteSupport::Supported { server }]
         );
     }
 
@@ -893,6 +1010,7 @@ mod tests {
             running: HashMap::new(),
             registered: HashSet::new(),
             idle: HashMap::new(),
+            file: None,
         };
         assert_eq!(snap.languages(), ["rust"]);
         assert_eq!(
@@ -944,6 +1062,7 @@ mod tests {
             running: HashMap::new(),
             registered: HashSet::new(),
             idle: HashMap::new(),
+            file: None,
         };
         assert_eq!(snap.languages(), ["make", "typescript", "typescriptreact"]);
     }
@@ -960,6 +1079,7 @@ mod tests {
             running: HashMap::new(),
             registered: HashSet::new(),
             idle: HashMap::new(),
+            file: None,
         };
         assert_eq!(snap.languages().len(), 0);
         assert_eq!(
@@ -988,7 +1108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn language_for_path_validates_and_detects() {
+    async fn report_file_validates_and_detects_the_language() {
         let dir = TempDir::new().unwrap();
         let (translator, _fake) = translator_with_capabilities(
             &dir,
@@ -997,16 +1117,17 @@ mod tests {
         );
         let file = dir.path().join("a.rs");
         std::fs::write(&file, "").unwrap();
+        let report_file = translator.report_file(&client_path(&file)).await.unwrap();
         assert_eq!(
             translator
-                .language_for_path(&client_path(&file))
-                .await
-                .unwrap(),
-            "rust"
+                .tool_support_snapshot()
+                .restricted_to(Some(report_file))
+                .languages(),
+            ["rust"]
         );
         assert!(
             translator
-                .language_for_path(&client_path("/definitely/missing.rs"))
+                .report_file(&client_path("/definitely/missing.rs"))
                 .await
                 .is_err()
         );
@@ -1159,6 +1280,7 @@ mod tests {
                 .collect(),
             registered: ids(&registered.iter().map(|(id, _)| *id).collect::<Vec<_>>()),
             idle: HashMap::new(),
+            file: None,
         }
     }
 

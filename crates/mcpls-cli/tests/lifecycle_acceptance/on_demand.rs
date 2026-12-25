@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use mcpls_core::bridge::resources::make_uri;
 use serde_json::{Value, json};
 
 use crate::harness::{FakeServer, Mcp, Workspace, eventually, failed, mcpls};
@@ -129,7 +130,7 @@ fn test_diagnostics_cache_reads_of_a_dormant_server_say_it_is_not_running() {
     wait_dormant(&mut mcp);
 
     let tool = mcp.call("get_cached_diagnostics", &json!({"file_path": file}));
-    let uri = format!("lsp-diagnostics://{}", file.display());
+    let uri = make_uri(&file).expect("resource URI");
     let resource = mcp.request("resources/read", &json!({"uri": uri}));
 
     for response in [tool, resource] {

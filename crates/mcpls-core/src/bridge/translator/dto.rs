@@ -821,6 +821,72 @@ pub struct DocumentDiagnosticsResult {
     pub enrichment: Option<EnrichmentSummary>,
 }
 
+/// Most files `get_workspace_diagnostics` lists in one answer.
+pub const MAX_DIAGNOSTIC_FILES: usize = 200;
+
+/// How many diagnostics of each severity were counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeverityCounts {
+    /// Errors.
+    pub error: usize,
+    /// Warnings.
+    pub warning: usize,
+    /// Informational diagnostics, including those without a severity.
+    pub information: usize,
+    /// Hints.
+    pub hint: usize,
+}
+
+impl SeverityCounts {
+    pub(super) const fn count(&mut self, severity: ReportedSeverity) {
+        let counter = match severity {
+            ReportedSeverity::Error => &mut self.error,
+            ReportedSeverity::Warning => &mut self.warning,
+            ReportedSeverity::Information => &mut self.information,
+            ReportedSeverity::Hint => &mut self.hint,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    pub(super) const fn add(&mut self, other: Self) {
+        self.error = self.error.saturating_add(other.error);
+        self.warning = self.warning.saturating_add(other.warning);
+        self.information = self.information.saturating_add(other.information);
+        self.hint = self.hint.saturating_add(other.hint);
+    }
+
+    pub(super) fn is_zero(self) -> bool {
+        self == Self::default()
+    }
+}
+
+/// The diagnostics counted for one file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileDiagnosticCounts {
+    /// Path of the file, usable as `file_path` of the other tools.
+    pub file_path: String,
+    /// Counts per severity.
+    #[serde(flatten)]
+    pub counts: SeverityCounts,
+}
+
+/// Result of a `get_workspace_diagnostics` request: the published diagnostics
+/// of every file, as counts only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceDiagnosticsResult {
+    /// Files with diagnostics, most errors first, then by path.
+    pub files: Vec<FileDiagnosticCounts>,
+    /// Counts over every matching file, including those not listed.
+    pub totals: SeverityCounts,
+    /// How many files matched.
+    pub total_files: usize,
+    /// Whether `files` lists fewer than `total_files`.
+    pub truncated: bool,
+    /// Set when the cache dropped diagnostics to make room, so some files are missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evicted: bool,
+}
+
 /// A text edit operation.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TextEdit {
@@ -2079,6 +2145,21 @@ impl ServerText for DocumentDiagnosticsResult {
             positions_degraded: _,
             enrichment: _,
         } = self;
+    }
+}
+
+impl ServerText for WorkspaceDiagnosticsResult {
+    fn redact_server_text(&mut self, redactions: &Redactions) {
+        let Self {
+            files,
+            totals: _,
+            total_files: _,
+            truncated: _,
+            evicted: _,
+        } = self;
+        for file in files {
+            redactions.note_payload(&file.file_path);
+        }
     }
 }
 

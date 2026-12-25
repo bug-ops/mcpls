@@ -19,6 +19,7 @@ Without a subcommand mcpls serves MCP; with no options at all it does so over st
 | `--trust-project-config` | `MCPLS_TRUST_PROJECT_CONFIG` | off | Load a `./mcpls.toml` found in the current directory |
 | `--workspace-trust <MODE>` | none | `trusted` | `trusted` or `untrusted`; command line only |
 | `--allow-server <ID>` | none | none | Server to start in untrusted mode; repeatable; command line only |
+| `--allow-root-uri <ID>` | none | none | Allowed server that is also given `rootUri` in untrusted mode; repeatable; command line only |
 | `-l`, `--log-level <LEVEL>` | `MCPLS_LOG` | `info` | A level or comma-separated `target=level` directives |
 | `--log-json` | `MCPLS_LOG_JSON` | off | Output logs as JSON lines. Without it, text logs are coloured only when standard error is a terminal and `NO_COLOR` is unset or empty |
 | `--listen <ADDR>` (HTTP) | `MCPLS_LISTEN` | none | Serve Streamable HTTP on this address instead of stdio |
@@ -51,7 +52,7 @@ A `mcpls.toml` in the current directory can name the program mcpls runs, so it i
 
 ### `--workspace-trust` and `--allow-server`
 
-With `untrusted`, only the servers named by `--allow-server` start, and the executable, configuration and environment checks apply. `--allow-server` without `untrusted` is a usage error, as is combining `untrusted` with `--trust-project-config`. See [Untrusted-Workspace Mode](../advanced/untrusted-mode.md).
+With `untrusted`, only the servers named by `--allow-server` start, and the executable, configuration and environment checks apply. `--allow-root-uri` additionally gives an allowed server `rootUri`, when its entry asks for one; [this is consent to run code of the root](../advanced/untrusted-mode.md#consenting-to-rooturi). `--allow-server` or `--allow-root-uri` without `untrusted` is a usage error, as are `--allow-root-uri` for a server `--allow-server` does not name and combining `untrusted` with `--trust-project-config`. See [Untrusted-Workspace Mode](../advanced/untrusted-mode.md).
 
 ### `--log-level`
 

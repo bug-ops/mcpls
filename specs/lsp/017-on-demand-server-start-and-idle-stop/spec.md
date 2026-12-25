@@ -51,7 +51,7 @@ a period without requests, while every answer stays honest about a server that i
 ### Out of Scope
 
 - Changing the default: servers still start with mcpls.
-- Starting a server from a fan-out search or a cache read.
+- Starting a server from a cache read, or from a fan-out search (except the servers of a `per_root` entry that runs several, [[lsp/018-per-root-server-instances/spec|lsp/018]]).
 - Keeping a server alive because a client subscribes to its diagnostics.
 - Any key that relaxes untrusted-workspace mode.
 
@@ -96,7 +96,7 @@ THEN the server is stopped, its subscribers are told once per subscribed file,
 | FR-006 | WHEN a server has been idle longer than its `idle_stop_seconds` THE SYSTEM SHALL stop it only if it is running, no call holds it, no request to it is in progress and no respawn or restart is in flight. A request sent or completed counts as activity; document synchronization and file-change notifications do not. The check runs every quarter of the shortest bound, between 5 and 60 s, and no check runs when no server sets a bound | must |
 | FR-007 | A call arriving while a server is stopping SHALL wait for the stop and then start it. Every request of one tool call is covered by one hold on the server | must |
 | FR-008 | AFTER an idle stop THE SYSTEM SHALL drop the server's tracked documents, cached diagnostics, indexing state and file-watch registrations and publish one update per subscribed file | must |
-| FR-009 | A fan-out SHALL NOT start a dormant server: `workspace_symbol_search` lists it with the outcome `not_started` (one starting reads `initializing`) | must |
+| FR-009 | A fan-out SHALL NOT start a dormant server: `workspace_symbol_search` lists it with the outcome `not_started` (one starting reads `initializing`). The servers of a `per_root` entry that runs several are the exception: the search starts them ([[lsp/018-per-root-server-instances/spec\|lsp/018]] FR-009) | must |
 | FR-010 | `get_tool_support` SHALL report a dormant route as `not_started` with reason `on_demand` and SHALL treat its capabilities as unknown: the tool coverage is `unknown` when no route supports the tool, `some` when another route does. Routes that failed to start or were refused still count as unsupported | must |
 | FR-011 | `get_cached_diagnostics` and the diagnostics resource of a file whose server is dormant SHALL fail with the retryable error `-32055` naming the server and how to start it, and SHALL NOT start it. Subscriptions treat a dormant server as one that is still initializing | must |
 | FR-012 | `restart_server` without `servers` SHALL leave dormant servers alone and report them `not_running`. Naming a dormant server starts it: the crash-loop backoff is bypassed ([[mcp/008-manual-lsp-server-restart/spec\|mcp/008]] FR-008), and the manual restart cooldown applies, so the answer can be `throttled`. A start already under way is joined without throttling; a start past the deadline reads `initializing`; a failure reports the underlying cause | must |
@@ -141,7 +141,7 @@ THEN the server is stopped, its subscribers are told once per subscribed file,
 |----|--------|--------|
 | SC-001 | Processes spawned at startup for on-demand servers | 0 |
 | SC-002 | Processes spawned by concurrent first calls to one server | 1 |
-| SC-003 | Fan-out searches and cache reads that spawn a process | 0 |
+| SC-003 | Fan-out searches and cache reads that spawn a process, outside `per_root` entries that run several servers | 0 |
 | SC-004 | Child processes left after shutdown during a start or stop | 0 |
 
 ## 8. Agent Boundaries

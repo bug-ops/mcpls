@@ -10,7 +10,7 @@ In this chapter you learn the four tools that look at the language servers thems
 
 Reports which tools are usable for which languages in the current session, without making a call that is certain to fail. Call it before using a tool on a language you have not used yet.
 
-Argument: optional `file_path`, which restricts the report to that file's language.
+Argument: optional `file_path`, which restricts the report to that file's language. For a [`per_root`](../reference/config.md#one-server-per-root) entry it also restricts the report to the instance that serves the file's root.
 
 ```json
 { "file_path": "/work/app/src/main.rs" }
@@ -73,7 +73,7 @@ When more than `limit` messages match, the newest are returned, listed oldest fi
 
 Restarts language servers: it stops the old process (a graceful shutdown, then a kill of its whole process group) and starts a fresh one, discarding its in-memory state. Use it when a server is wedged or serves a stale index, for example after editing `Cargo.toml` or `package.json`.
 
-Give either `servers` (a list of server ids, taken from `name` or `language_id`) or `all: true`.
+Give either `servers` (a list of server ids, taken from `name` or `language_id`) or `all: true`. An entry that [runs one server per root](../reference/config.md#one-server-per-root) has the instance ids `<id>#1`, `<id>#2` and so on: name one instance, or the entry's `<id>` to restart all of them. The `server` filter of `get_server_logs` and `get_server_messages` takes the instance ids only.
 
 ```json
 { "servers": ["rust"] }

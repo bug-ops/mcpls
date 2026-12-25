@@ -78,3 +78,31 @@ jobs:
         run: cargo nextest run --workspace --all-features
       - name: Check fuzz crate
         run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
+
+  # Not a required check: CI pins typescript-language-server, so only this run
+  # notices a release that takes tsserver from `workspaceFolders` (#1146).
+  latest-typescript-server:
+    name: Latest TypeScript Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: nextest
+      - name: Install the latest typescript-language-server
+        run: |
+          npm install --global --ignore-scripts typescript-language-server@latest typescript@6
+          typescript-language-server --version
+          tsc --version
+      - name: Check that workspaceFolders does not select the workspace tsserver
+        run: cargo nextest run --run-ignored ignored-only -E 'binary(typescript_workspace_folders)'

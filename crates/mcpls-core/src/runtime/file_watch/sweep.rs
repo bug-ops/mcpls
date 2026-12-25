@@ -32,6 +32,9 @@ pub enum SweepCause {
     Registered,
     /// A root is not watched whole.
     Partial,
+    /// The periodic sweep of a fully watched root, where the watcher can lose
+    /// an event without saying so.
+    Backstop,
     /// The listing of a directory that appeared was cut short; sweeps that
     /// directory only, once.
     Cut,
@@ -47,7 +50,10 @@ impl SweepCause {
     /// Whether known files that are gone are reported as deleted: after a
     /// loss, and where events may never come.
     const fn recovers_deletions(self) -> bool {
-        matches!(self, Self::Rescan | Self::Lost | Self::Partial)
+        matches!(
+            self,
+            Self::Rescan | Self::Lost | Self::Partial | Self::Backstop
+        )
     }
 }
 
@@ -127,6 +133,8 @@ pub enum SweepKind {
     Registered(RegisteredSince),
     /// The root is not watched whole.
     Partial { since: SystemTime },
+    /// The root is watched whole, but an event may have been lost silently.
+    Backstop { since: SystemTime },
     /// A directory that appeared; `already` holds the files its listing
     /// reported, with the modification time they had.
     Cut {
@@ -185,6 +193,14 @@ impl SweepPlan {
         }
     }
 
+    /// The periodic sweep of a fully watched root.
+    pub const fn backstop(root: PathBuf, since: SystemTime) -> Self {
+        Self {
+            root,
+            kind: SweepKind::Backstop { since },
+        }
+    }
+
     /// The sweep of directory `root` that appeared, which a listing left short.
     pub const fn cut(
         root: PathBuf,
@@ -201,6 +217,15 @@ impl SweepPlan {
         &self.root
     }
 
+    /// The same walk anew if it is periodic, to queue should this run fail.
+    pub fn periodic_again(&self) -> Option<Self> {
+        match self.kind {
+            SweepKind::Partial { since } => Some(Self::partial(self.root.clone(), since)),
+            SweepKind::Backstop { since } => Some(Self::backstop(self.root.clone(), since)),
+            _ => None,
+        }
+    }
+
     /// Why the sweep runs.
     pub const fn cause(&self) -> SweepCause {
         match self.kind {
@@ -208,6 +233,7 @@ impl SweepPlan {
             SweepKind::Lost { .. } => SweepCause::Lost,
             SweepKind::Registered(_) => SweepCause::Registered,
             SweepKind::Partial { .. } => SweepCause::Partial,
+            SweepKind::Backstop { .. } => SweepCause::Backstop,
             SweepKind::Cut { .. } => SweepCause::Cut,
         }
     }
@@ -218,7 +244,8 @@ impl SweepPlan {
         match &self.kind {
             SweepKind::Rescan { since }
             | SweepKind::Lost { since, .. }
-            | SweepKind::Partial { since } => *since,
+            | SweepKind::Partial { since }
+            | SweepKind::Backstop { since } => *since,
             SweepKind::Registered(each) => each.earliest(),
             SweepKind::Cut { .. } => SystemTime::UNIX_EPOCH,
         }
@@ -231,6 +258,7 @@ impl SweepPlan {
             self.kind,
             SweepKind::Rescan { .. }
                 | SweepKind::Partial { .. }
+                | SweepKind::Backstop { .. }
                 | SweepKind::Cut {
                     audience: CutAudience::All,
                     ..
@@ -244,7 +272,8 @@ impl SweepPlan {
             && match (&self.kind, &other.kind) {
                 (SweepKind::Rescan { .. }, SweepKind::Rescan { .. })
                 | (SweepKind::Registered(_), SweepKind::Registered(_))
-                | (SweepKind::Partial { .. }, SweepKind::Partial { .. }) => true,
+                | (SweepKind::Partial { .. }, SweepKind::Partial { .. })
+                | (SweepKind::Backstop { .. }, SweepKind::Backstop { .. }) => true,
                 (SweepKind::Lost { connection: a, .. }, SweepKind::Lost { connection: b, .. }) => {
                     a == b
                 }
@@ -257,7 +286,8 @@ impl SweepPlan {
     pub fn absorb(&mut self, other: Self) {
         match (&mut self.kind, other.kind) {
             (SweepKind::Rescan { since: mine }, SweepKind::Rescan { since })
-            | (SweepKind::Partial { since: mine }, SweepKind::Partial { since }) => {
+            | (SweepKind::Partial { since: mine }, SweepKind::Partial { since })
+            | (SweepKind::Backstop { since: mine }, SweepKind::Backstop { since }) => {
                 *mine = (*mine).min(since);
             }
             (SweepKind::Registered(mine), SweepKind::Registered(theirs)) => mine.merge(theirs),
@@ -290,7 +320,9 @@ impl SweepPlan {
     /// Each one to tell, with the time its news starts.
     pub fn recipients(&self) -> Vec<(Recipient, SystemTime)> {
         match &self.kind {
-            SweepKind::Rescan { since } | SweepKind::Partial { since } => {
+            SweepKind::Rescan { since }
+            | SweepKind::Partial { since }
+            | SweepKind::Backstop { since } => {
                 vec![(Recipient::Every, *since)]
             }
             SweepKind::Lost {
@@ -334,6 +366,7 @@ impl SweepPlan {
         match &mut self.kind {
             SweepKind::Rescan { .. }
             | SweepKind::Partial { .. }
+            | SweepKind::Backstop { .. }
             | SweepKind::Cut {
                 audience: CutAudience::All,
                 ..
@@ -545,6 +578,7 @@ mod tests {
             SweepCause::Lost => SweepPlan::lost(root, ConnectionId::next(), since, Vec::new()),
             SweepCause::Registered => SweepPlan::registered(root, ConnectionId::next(), since),
             SweepCause::Partial => SweepPlan::partial(root, since),
+            SweepCause::Backstop => SweepPlan::backstop(root, since),
             SweepCause::Cut => SweepPlan::cut(root, CutAudience::All, BTreeMap::new()),
         }
     }

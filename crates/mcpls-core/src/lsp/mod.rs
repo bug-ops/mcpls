@@ -13,6 +13,7 @@ mod publish_mailbox;
 mod stderr;
 mod transport;
 pub(crate) mod tsserver_pin;
+pub(crate) mod ty_fallback;
 pub(crate) mod types;
 pub(crate) mod vetting;
 pub(crate) mod watch_baseline;

@@ -54,11 +54,11 @@ Each entry defines one language server; a language may have multiple entries (se
 | `env` | table | no | `{}` | See [Environment passthrough](#environment-passthrough-env) below. |
 | `heuristics.project_markers` | array of strings | no | unset | Marker files/directories that make this server applicable. mcpls searches for them recursively through the workspace tree up to `heuristics_max_depth` levels, skipping `node_modules`, `target`, and `.git`, e.g. `["pyproject.toml"]`. |
 | `indexing` | `"disabled"` | no | unset | Exempts this server from indexing-readiness gating, for a server whose readiness signal is unreliable or too slow. It also turns off the cold window and load waits of rename, references and the hierarchy walks, so their answers are returned as the server gives them. |
-| `selection` | `"explicit"` or `"auto"` | no | `"explicit"` | Valid only on a `typescript-language-server` command. `"auto"` lets mcpls replace `command` and `args` with the native TypeScript 7 server. |
+| `selection` | `"explicit"` or `"auto"` | no | `"explicit"` | Valid only on a `typescript-language-server` or `pyright-langserver` command. `"auto"` lets mcpls replace `command` and `args`: with the native TypeScript 7 server, or with `ty server` when pyright is not on `PATH`. |
 | `start` | `"eager"` or `"on_demand"` | no | `"eager"` | `"on_demand"` starts the server on the first tool call routed to it (or `restart_server` naming it), not at startup. Cache and resource reads and a fanned-out `workspace_symbol_search` do not start it. `get_tool_support` reports it as `not_started` (`on_demand`), with coverage `unknown` for tools only it serves; call the tool to start it. |
 | `idle_stop_seconds` | integer | no | unset (never) | Stops a server, eager or on-demand, that has had no request for this long; the next request starts it again. Its open documents and cached diagnostics are discarded. Must be 60 to 86400. |
 | `client_file_watching` | `"enabled"` or `"disabled"` | no | enabled for every command but `rust-analyzer` | Whether mcpls offers `workspace/didChangeWatchedFiles` and reports on-disk changes to servers that register watchers. Linux, macOS and Windows only; always off in an untrusted workspace. |
-| `root_uri` | `"workspace"` or `"none"` | no | `"none"` for TypeScript and JavaScript, else `"workspace"` | Whether `initialize` carries the first workspace root as `rootUri`, which a server without workspace folder support needs; such a server sees only the first root. TypeScript and JavaScript `language_id` values, including the react ones and in any letter case, default to `"none"`, because an unpinned `typescript-language-server` uses `rootUri` to run the workspace's `tsserver`. Never sent in an untrusted workspace. |
+| `root_uri` | `"workspace"`, `"none"` or `"per_root"` | no | `"none"` for TypeScript and JavaScript, `"per_root"` for phpactor, else `"workspace"` | Whether `initialize` carries a workspace root as `rootUri`, which a server without workspace folder support needs. `"per_root"` runs one server for each root holding the entry's `project_markers` (at most 8), named `<id>#1`, `<id>#2`, ... when there are several; give such an entry markers. TypeScript and JavaScript `language_id` values, including the react ones and in any letter case, default to `"none"`, because an unpinned `typescript-language-server` uses `rootUri` to run the workspace's `tsserver`. Sent in an untrusted workspace only with `--allow-root-uri`. |
 
 ## Tool routing (`handles`)
 
@@ -74,7 +74,7 @@ a few map many-to-one:
 | `implementation` | `go_to_implementation` |
 | `references` | `get_references` |
 | `diagnostics` | `get_diagnostics` (pull) **and** `get_cached_diagnostics` (same route serves both) |
-| `rename` | `rename_symbol`, `prepare_rename` |
+| `rename` | `rename_symbol`, `prepare_rename`, `get_file_rename_edits` |
 | `completions` | `get_completions` |
 | `signature_help` | `get_signature_help` |
 | `document_symbols` | `get_document_symbols` |

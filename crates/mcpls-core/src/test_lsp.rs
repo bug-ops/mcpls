@@ -288,9 +288,26 @@ pub struct CapturedEvent {
 /// also records the event's [`tracing::Level`], needed to assert that a
 /// log line is or is not at `error!` severity, not just that it contains
 /// certain text) so it replaces all of them.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CapturedLogs {
     events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+}
+
+/// With a single registered dispatcher, `tracing-core` caches a callsite's
+/// interest from whichever thread hits it first, which disables it for a
+/// capturing thread too (#1096). Two live ones make it ask every dispatcher.
+static INTEREST_PINS: std::sync::LazyLock<[tracing::Dispatch; 2]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|_| tracing::Dispatch::new(tracing_subscriber::registry()))
+    });
+
+impl Default for CapturedLogs {
+    fn default() -> Self {
+        std::sync::LazyLock::force(&INTEREST_PINS);
+        Self {
+            events: std::sync::Arc::default(),
+        }
+    }
 }
 
 impl CapturedEvent {
@@ -789,5 +806,30 @@ mod gated_wiring_tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(wiring.published(), 1);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::CapturedLogs;
+
+    /// #1096: a callsite first hit on a thread without a subscriber stayed
+    /// disabled for the capturing thread too.
+    #[test]
+    fn test_captured_logs_see_a_callsite_first_hit_on_another_thread() {
+        fn emit() {
+            tracing::error!("first hit elsewhere");
+        }
+
+        let captured = CapturedLogs::default();
+        let subscriber = tracing_subscriber::registry().with(captured.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        std::thread::spawn(emit).join().unwrap();
+        emit();
+
+        assert_eq!(captured.messages(), ["first hit elsewhere"]);
     }
 }

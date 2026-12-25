@@ -529,24 +529,30 @@ pub(super) trait SettledRequest: lsp_types::Request {
     /// Whether `result` names nothing: `null`, or an empty list or edit.
     fn is_empty(result: &Self::Result) -> bool;
 
-    /// The work-done progress fields of `params`, where the request token goes.
-    fn work_done(params: &mut Self::Params) -> &mut WorkDoneProgressParams;
+    /// The work-done progress fields of `params`, where the request token goes;
+    /// `None` when the params carry none.
+    fn work_done(params: &mut Self::Params) -> Option<&mut WorkDoneProgressParams>;
+}
+
+/// Whether a workspace edit answer names nothing.
+pub(super) fn edit_is_empty(edit: Option<&lsp_types::WorkspaceEdit>) -> bool {
+    edit.is_none_or(|edit| {
+        edit.changes
+            .as_ref()
+            .is_none_or(|changes| changes.values().all(Vec::is_empty))
+            && edit.document_changes.as_ref().is_none_or(Vec::is_empty)
+    })
 }
 
 impl SettledRequest for lsp_types::RenameRequest {
     const UNSETTLED: Unsettled = Unsettled::Fail;
 
-    fn work_done(params: &mut Self::Params) -> &mut WorkDoneProgressParams {
-        &mut params.work_done_progress_params
+    fn work_done(params: &mut Self::Params) -> Option<&mut WorkDoneProgressParams> {
+        Some(&mut params.work_done_progress_params)
     }
 
     fn is_empty(result: &Self::Result) -> bool {
-        result.as_ref().is_none_or(|edit| {
-            edit.changes
-                .as_ref()
-                .is_none_or(|changes| changes.values().all(Vec::is_empty))
-                && edit.document_changes.as_ref().is_none_or(Vec::is_empty)
-        })
+        edit_is_empty(result.as_ref())
     }
 }
 
@@ -559,8 +565,8 @@ macro_rules! settled_lists {
                 result.as_ref().is_none_or(Vec::is_empty)
             }
 
-            fn work_done(params: &mut Self::Params) -> &mut WorkDoneProgressParams {
-                &mut params.work_done_progress_params
+            fn work_done(params: &mut Self::Params) -> Option<&mut WorkDoneProgressParams> {
+                Some(&mut params.work_done_progress_params)
             }
         }
     )+};
@@ -1074,7 +1080,9 @@ const fn wait_basis(unsettled: Unsettled) -> LoadBasis {
 /// `params` with a fresh work-done token, so that the progress a server wraps
 /// around this one request is told from a project load (#1023).
 fn tokened<R: SettledRequest>(mut params: R::Params) -> R::Params {
-    R::work_done(&mut params).work_done_token = Some(LspClient::request_progress_token());
+    if let Some(work_done) = R::work_done(&mut params) {
+        work_done.work_done_token = Some(LspClient::request_progress_token());
+    }
     params
 }
 

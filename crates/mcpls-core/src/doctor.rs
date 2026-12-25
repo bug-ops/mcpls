@@ -212,6 +212,7 @@ pub async fn doctor(config: ServerConfig) -> Result<DoctorReport, Error> {
         snapshot: translator.tool_support_snapshot(),
         redactions: translator.server_text_redactions(),
         not_applicable: assembly.not_applicable,
+        aliases: assembly.aliases,
         executables,
         failures,
         refusals: assembly.refusals,
@@ -251,6 +252,7 @@ struct Findings {
     snapshot: ToolSupportSnapshot,
     redactions: Arc<Redactions>,
     not_applicable: BTreeSet<EntryIndex>,
+    aliases: HashMap<ServerId, Vec<ServerId>>,
     executables: HashMap<ServerId, Option<PathBuf>>,
     failures: Vec<ServerSpawnFailure>,
     refusals: Vec<ServerSpawnFailure>,
@@ -258,13 +260,21 @@ struct Findings {
 
 impl Findings {
     fn into_report(self, configured: &[LspServerConfig]) -> DoctorReport {
-        let servers: Vec<ServerReport> = entries(configured)
-            .map(|(position, server)| ServerReport {
-                id: server.id(),
+        let mut servers = Vec::with_capacity(configured.len());
+        for (position, server) in entries(configured) {
+            let entry = server.id();
+            let applicable = !self.not_applicable.contains(&position);
+            let ids = self
+                .aliases
+                .get(&entry)
+                .filter(|_| applicable)
+                .map_or_else(|| std::slice::from_ref(&entry), Vec::as_slice);
+            servers.extend(ids.iter().map(|id| ServerReport {
+                id: id.clone(),
                 language: server.language_id.clone(),
-                applicability: self.applicability(position, server),
-            })
-            .collect();
+                applicability: self.applicability(position, id),
+            }));
+        }
         let verdict = if self.failures.is_empty() {
             Verdict::Healthy
         } else {
@@ -275,23 +285,22 @@ impl Findings {
 
     /// Ids are unique among applicable entries only, so applicability is
     /// decided per entry before anything is looked up by id.
-    fn applicability(&self, position: EntryIndex, server: &LspServerConfig) -> Applicability {
+    fn applicability(&self, position: EntryIndex, id: &ServerId) -> Applicability {
         if self.not_applicable.contains(&position) {
             return Applicability::NotApplicable;
         }
-        let id = server.id();
-        let of_this = |failure: &&ServerSpawnFailure| failure.server_id == id;
+        let of_this = |failure: &&ServerSpawnFailure| &failure.server_id == id;
         if let Some(refusal) = self.refusals.iter().find(of_this) {
             return Applicability::Refused {
                 reason: self.shown(refusal.failed_to_start().to_string()),
             };
         }
-        let Some(executable) = self.executables.get(&id) else {
+        let Some(executable) = self.executables.get(id) else {
             return Applicability::NotApplicable;
         };
         let initialize = self.failures.iter().find(of_this).map_or_else(
             || InitializeOutcome::Succeeded {
-                coverage: coverage(&self.snapshot, &id),
+                coverage: coverage(&self.snapshot, id),
             },
             |failure| InitializeOutcome::Failed {
                 error: self.shown(failure.reason.to_string()),
@@ -320,12 +329,10 @@ fn coverage(snapshot: &ToolSupportSnapshot, id: &ServerId) -> Coverage {
                 .iter()
                 .filter(|&&tool| tool != ToolKind::WorkspaceSymbols)
                 .filter_map(|&tool| {
-                    let support = snapshot.document_support_gated(
-                        &language,
-                        tool,
-                        Capability::for_tool(tool),
-                    );
-                    let status = status_on(&support, id)?;
+                    let status = snapshot
+                        .document_supports(&language, tool, Capability::for_tool(tool))
+                        .iter()
+                        .find_map(|support| status_on(support, id))?;
                     Some(ToolStatus { tool, status })
                 })
                 .collect();
@@ -385,4 +392,51 @@ fn serialize_path<S: Serializer>(path: &Option<PathBuf>, serializer: S) -> Resul
     path.as_deref()
         .map(Path::to_string_lossy)
         .serialize(serializer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ConfiguredRoot;
+
+    #[tokio::test]
+    async fn doctor_reports_each_instance_of_a_per_root_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config: ServerConfig = toml::from_str(
+            r#"
+            [[lsp_servers]]
+            language_id = "php"
+            command = "mcpls-no-such-server"
+            root_uri = "per_root"
+            [lsp_servers.heuristics]
+            project_markers = ["composer.json"]
+            "#,
+        )
+        .unwrap();
+        for name in ["one", "two"] {
+            let root = dir.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("composer.json"), "{}").unwrap();
+            let root = ConfiguredRoot::new(root.to_str().unwrap()).unwrap();
+            config.workspace.roots.push(root);
+        }
+
+        let report = doctor(config).await.unwrap();
+
+        let servers: Vec<(&str, bool)> = report
+            .servers
+            .iter()
+            .map(|server| {
+                let failed = matches!(
+                    server.applicability,
+                    Applicability::Admitted {
+                        initialize: InitializeOutcome::Failed { .. },
+                        ..
+                    }
+                );
+                (server.id.as_str(), failed)
+            })
+            .collect();
+        assert_eq!(servers, [("php#1", true), ("php#2", true)]);
+    }
 }

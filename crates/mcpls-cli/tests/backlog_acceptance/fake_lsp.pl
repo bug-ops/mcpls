@@ -17,7 +17,7 @@ my $script = do {
     $json->decode(<$file>);
 };
 my %seen;
-$SIG{CHLD} = 'IGNORE';
+$SIG{CHLD} = 'IGNORE' unless $^O eq 'MSWin32';
 
 sub send_message {
     my ($message, $uri) = @_;
@@ -59,7 +59,8 @@ sub notify {
             select(undef, undef, undef, $delay / 1000);
             print $log $json->encode({ sent => $copy{method} }), "\n";
             send_message({ jsonrpc => '2.0', %copy }, $uri);
-            POSIX::_exit(0);
+            # A child forked on Windows is a thread, and `_exit` would end the whole process.
+            $^O eq 'MSWin32' ? exit(0) : POSIX::_exit(0);
         }
         send_message({ jsonrpc => '2.0', %copy }, $uri);
     }

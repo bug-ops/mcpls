@@ -1,6 +1,6 @@
 //! Bookkeeping of one connection's `$/progress` work and `serverStatus` readings.
 //!
-//! [`IndexingTracker`](super::IndexingTracker) (fed by the diagnostics pump) and
+//! [`IndexingTracker`](crate::bridge::indexing::IndexingTracker) (fed by the diagnostics pump) and
 //! `LoadWindow` (fed by the reader loop) read the same frames of a server.
 //! They differ in policy, not in bookkeeping, so the open-token table, the
 //! token bound, the cap, the staleness bound and the status precedence live

@@ -30,6 +30,7 @@ fn native_setup(
         }),
         roots: vec![root.to_path_buf()],
         mode: WatchMode::of_platform(),
+        backstop: None,
         active: Arc::clone(active),
     }
 }

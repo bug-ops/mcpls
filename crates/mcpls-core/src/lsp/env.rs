@@ -33,16 +33,20 @@ pub enum ManagedEnvVar {
     /// `NoDefaultCurrentDirectoryInExePath`, which stops Windows from
     /// searching the current directory for an executable started by name.
     NoDefaultCurrentDirectoryInExePath,
+    /// `TY_UV`, which decides whether `ty` runs `uv` whatever a config file in
+    /// the checkout asks for.
+    TyUv,
 }
 
 impl ManagedEnvVar {
     /// Every managed variable.
     #[cfg(test)]
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Path,
         Self::Home,
         Self::UserProfile,
         Self::NoDefaultCurrentDirectoryInExePath,
+        Self::TyUv,
     ];
 
     /// The variable's name as an [`EnvKey`].
@@ -59,6 +63,7 @@ impl ManagedEnvVar {
             Self::Home => HomeVariable::Home.as_str(),
             Self::UserProfile => HomeVariable::UserProfile.as_str(),
             Self::NoDefaultCurrentDirectoryInExePath => "NoDefaultCurrentDirectoryInExePath",
+            Self::TyUv => "TY_UV",
         }
     }
 }

@@ -37,16 +37,17 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 015 | [[lsp/015-workspace-did-change-watched-files/spec\|workspace-did-change-watched-files]] | enhancement (competitor-gap) | P3 | implemented (CI on Linux, macOS, Windows; Linux 50,000-directory criterion verified in a Linux VM; SC-008 clock clause open) | #889; #1051; #1049 (FR-035), #1088 (FR-036), #1089 (NFR-012), #1073, #1074, #1078, #1092, #1093 |
 | 016 | [[lsp/016-doctor-command/spec\|doctor-command]] | enhancement | P3 | implemented | #976 |
 | 017 | [[lsp/017-on-demand-server-start-and-idle-stop/spec\|on-demand-server-start-and-idle-stop]] | enhancement | P3 | implemented | #975 |
+| 018 | [[lsp/018-per-root-server-instances/spec\|per-root-server-instances]] | enhancement | P2 | implemented | #1144, #1145 |
 
 ## mcp
 
 | # | Slug | Type | Priority | Status | Issue |
 |---|------|------|----------|--------|-------|
-| 001 | [[mcp/001-mcp-tool-surface-and-routing/spec\|mcp-tool-surface-and-routing]] | enhancement | P1 | implemented (retroactive; FR-013 five-level `LogLevel`, FR-014 typed `Uri` DTO fields) | #934, #937; #1011 (FR-015), #1012 (FR-016) |
+| 001 | [[mcp/001-mcp-tool-surface-and-routing/spec\|mcp-tool-surface-and-routing]] | enhancement | P1 | implemented (retroactive; FR-013 five-level `LogLevel`, FR-014 typed `Uri` DTO fields) | #934, #937; #1011 (FR-015), #1012 (FR-016); #981, #982 |
 | 002 | [[mcp/002-mcp-resources-diagnostics/spec\|mcp-resources-diagnostics]] | enhancement | P3 | implemented (host paths unlisted: #1020) | #115; #468 (FR-006, FR-007); #521 (FR-008); #535 (FR-009); #544, #545 (FR-009..FR-012); #908, #920 (FR-014 permanent refusals, FR-016 supervised delivery); #955, #988, #1000 (FR-017..FR-020); #1020 |
 | 003 | [[mcp/003-mcp-2026-stateless-adoption/spec\|mcp-2026-stateless-adoption]] | research | P3 | draft | #298; #493 (stateless subscriptions, closed as research); #522 (subscriptions/listen implemented); #593 (paced replay, bounded eviction record); #992, #993 |
 | 004 | [[mcp/004-mcp-tasks-sep2663-adoption/spec\|mcp-tasks-sep2663-adoption]] | research | P4 | draft | #119 |
-| 005 | [[mcp/005-tool-capability-discoverability/spec\|tool-capability-discoverability]] | research | P4 | implemented (#540) | #461; #851 (FR-007); #908 (FR-008, schema-conformant routes); #1002 (FR-009) |
+| 005 | [[mcp/005-tool-capability-discoverability/spec\|tool-capability-discoverability]] | research | P4 | implemented (#540) | #461; #851 (FR-007); #908 (FR-008, schema-conformant routes); #1002 (FR-009); #982, #1144 |
 | 006 | [[mcp/006-http-stream-liveness/spec\|http-stream-liveness]] | enhancement | P3 | implemented | #543; #1008 (FR-007) |
 | 007 | [[mcp/007-symbol-name-addressing/spec\|symbol-name-addressing]] | research | P2 | implemented (MVP, signature help deferred; FR-016: #1021) | #563; #974, #1013 (FR-014, FR-015); #1021 |
 | 008 | [[mcp/008-manual-lsp-server-restart/spec\|manual-lsp-server-restart]] | enhancement | P2 | implemented | #564 |
@@ -55,11 +56,11 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | 011 | [[mcp/011-client-path-boundary-parsing/spec\|client-path-boundary-parsing]] | bug | P2 | implemented (#580) | #575 |
 | 012 | [[mcp/012-http-typed-limits-origins-stream-deadline/spec\|http-typed-limits-origins-stream-deadline]] | enhancement | P3 | implemented | #584, #585, #587; #597, #600, #602; #1010 (FR-018..FR-020) |
 | 013 | [[mcp/013-http-allowed-host-default-port-rejection/spec\|http-allowed-host-default-port-rejection]] | enhancement | P3 | implemented | #629 |
-| 014 | [[mcp/014-tools-list-payload-size/spec\|tools-list-payload-size]] | enhancement | P3 | implemented (151,000 B total and 9,500 B per-tool tools/list budgets, #654 kind filter schemas, #705 closed input schemas); FR-019..FR-023 done | #630; #654; #909, #919, #934; #979, #977, #980, #995, #1019 |
+| 014 | [[mcp/014-tools-list-payload-size/spec\|tools-list-payload-size]] | enhancement | P3 | implemented (158,500 B total and 9,500 B per-tool tools/list budgets, #654 kind filter schemas, #705 closed input schemas); FR-019..FR-023 done | #630; #654; #909, #919, #934; #979, #977, #980, #995, #1019; #981, #982, #1144 |
 | 015 | [[mcp/015-request-cancellation-propagation/spec\|request-cancellation-propagation]] | enhancement | P3 | implemented | #687 |
 | 016 | [[mcp/016-reject-unknown-tool-arguments/spec\|reject-unknown-tool-arguments]] | enhancement | P3 | implemented | #705 |
 | 017 | [[mcp/017-bounded-client-string-echoes/spec\|bounded-client-string-echoes]] | enhancement (hardening) | P3 | implemented (`ResourceUriError` variants: #958) | #749; #958; #1033 (FR-019, FR-020) |
-| 018 | [[mcp/018-bounded-tool-inputs-and-results/spec\|bounded-tool-inputs-and-results]] | enhancement (retroactive) | P3 | implemented | #519, #606, #607, #730; #845 (FR-013), #848 (FR-014..FR-016); #857 (FR-017, undecodable stdio requests); #930, #932 (FR-018, `WorkspaceQuery` and typed input errors); #971, #998, #1007; #1091 (FR-022 `replace_range`) |
+| 018 | [[mcp/018-bounded-tool-inputs-and-results/spec\|bounded-tool-inputs-and-results]] | enhancement (retroactive) | P3 | implemented | #519, #606, #607, #730; #845 (FR-013), #848 (FR-014..FR-016); #857 (FR-017, undecodable stdio requests); #930, #932 (FR-018, `WorkspaceQuery` and typed input errors); #971, #998, #1007; #1091 (FR-022 `replace_range`); #981, #982 |
 | 019 | [[mcp/019-mcp-registry-listing/spec\|mcp-registry-listing]] | research (competitor-gap) | P4 | implemented (publish-registry enabled; 0.10.0 listed) | #813; #843; #990 (FR-022) |
 | 020 | [[mcp/020-tool-usage-skill/spec\|tool-usage-skill]] | enhancement | P3 | implemented | #980 |
 | 021 | [[mcp/021-operator-tool-selection/spec\|operator-tool-selection]] | enhancement | P3 | implemented | #995 |
@@ -70,7 +71,7 @@ rather than one subsystem). Numbering restarts at 001 within each block.
 | # | Slug | Type | Priority | Status | Issue |
 |---|------|------|----------|--------|-------|
 | 001 | [[bridge/001-position-encoding-layer/spec\|position-encoding-layer]] | enhancement | P1 | implemented (retroactive; typed columns and private `Position2D` fields, FR-015..FR-018, #913, #921, #929, #908) | #994 (FR-019, FR-020) |
-| 002 | [[bridge/002-document-tracker-synchronization/spec\|document-tracker-synchronization]] | enhancement | P1 | implemented (retroactive) | #1000 (FR-013..FR-015) |
+| 002 | [[bridge/002-document-tracker-synchronization/spec\|document-tracker-synchronization]] | enhancement | P1 | implemented (retroactive) | #1000 (FR-013..FR-015); #985 |
 | 003 | [[bridge/003-rwlock-translator/spec\|rwlock-translator]] | enhancement | P2 | superseded | #114 |
 | 004 | [[bridge/004-get-diagnostics-flycheck-gap/spec\|get-diagnostics-flycheck-gap]] | bug | P1 | implemented | — |
 | 005 | [[bridge/005-expose-document-tracker-limits/spec\|expose-document-tracker-limits]] | enhancement | P2 | implemented (#324) | — |
@@ -110,7 +111,7 @@ subsystem.
 | # | Slug | Type | Priority | Status | Issue |
 |---|------|------|----------|--------|-------|
 | 001 | [[testing/001-e2e-rust-analyzer-testing/spec\|e2e-rust-analyzer-testing]] | enhancement | P2 | implemented (#125, #126, #139, #225) | — |
-| 002 | [[testing/002-release-and-ci-gates/spec\|release-and-ci-gates]] | enhancement (retroactive) | P3 | implemented | #904, #905; #1014; #1041, #1044, #1040 |
+| 002 | [[testing/002-release-and-ci-gates/spec\|release-and-ci-gates]] | enhancement (retroactive) | P3 | implemented | #904, #905; #1014; #1041, #1044, #1040; #1097, #1099, #1146 |
 
 ## Project Foundation
 

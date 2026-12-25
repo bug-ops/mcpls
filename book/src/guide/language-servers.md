@@ -29,7 +29,7 @@ Confirm each server runs by itself before you debug mcpls, for example `rust-ana
 
 Replace or add servers with `[[lsp_servers]]` entries. Each example below is a complete entry.
 
-**Python with ty instead of pyright:**
+**Python with ty instead of pyright:** the default `python` entry already runs `ty server` when `pyright-langserver` is not on `PATH` and `ty` is ([`selection`](../reference/config.md#selection)). To use ty even with pyright installed, configure it:
 
 ```toml
 [[lsp_servers]]
@@ -64,7 +64,7 @@ file_patterns = ["**/*.php"]
 project_markers = ["composer.json"]
 ```
 
-phpactor reads only the first workspace root, so list its project first in `workspace.roots`; mcpls logs a warning when there are more roots. It does not start in [untrusted-workspace mode](../advanced/untrusted-mode.md).
+phpactor analyzes only the project named by `rootUri`, so by default mcpls runs [one phpactor for each workspace root](../reference/config.md#one-server-per-root) that has a `composer.json`, and phpactor runs PHP code of each of those roots ([Security and Trust](../advanced/security.md)). In [untrusted-workspace mode](../advanced/untrusted-mode.md#consenting-to-rooturi) it starts only with `--allow-root-uri`.
 
 **Shell scripts with bash-language-server:**
 
@@ -152,4 +152,4 @@ Not every server supports every tool. rust-analyzer advertises neither type hier
 
 ## What's Next
 
-Now tour [what the 31 tools can do](../tools/overview.md).
+Now tour [what the 33 tools can do](../tools/overview.md).
