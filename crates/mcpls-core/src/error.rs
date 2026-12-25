@@ -53,9 +53,9 @@ mod stderr;
 mod symbols;
 
 pub use codes::{
-    LISTEN_STREAMS_EXHAUSTED_ERROR_CODE, McpErrorKind, RetryableErrorData,
-    SERVER_INITIALIZING_ERROR_CODE, SERVER_NOT_STARTED_ERROR_CODE, SERVER_RESTARTED_ERROR_CODE,
-    STATELESS_SUBSCRIPTION_ERROR_CODE, WORKSPACE_INDEXING_ERROR_CODE,
+    DOCUMENTS_OUT_OF_SYNC_ERROR_CODE, LISTEN_STREAMS_EXHAUSTED_ERROR_CODE, McpErrorKind,
+    RetryableErrorData, SERVER_INITIALIZING_ERROR_CODE, SERVER_NOT_STARTED_ERROR_CODE,
+    SERVER_RESTARTED_ERROR_CODE, STATELESS_SUBSCRIPTION_ERROR_CODE, WORKSPACE_INDEXING_ERROR_CODE,
 };
 use echo::BoundedDebugPath;
 pub use echo::{EchoedArgument, EchoedPath, EchoedUri};
@@ -441,6 +441,8 @@ pub enum BackgroundTask {
     EditPathCheck,
     /// Checking whether tracked files still exist.
     VanishedFileCheck,
+    /// Checking whether tracked files changed on disk.
+    StaleDocumentCheck,
     /// The reaper that expires idle HTTP sessions.
     IdleSessionReaper,
     /// The task that delivers `resources/updated` notifications to one session.
@@ -462,6 +464,7 @@ impl fmt::Display for BackgroundTask {
             Self::PublishedPathResolution => "published path resolution",
             Self::EditPathCheck => "edit path check",
             Self::VanishedFileCheck => "vanished file check",
+            Self::StaleDocumentCheck => "stale document check",
             Self::IdleSessionReaper => "idle HTTP session reaper",
             Self::SessionDelivery => "resources/updated delivery",
             Self::FileWatch => "file watching",
@@ -818,6 +821,19 @@ pub enum Error {
     ServerRestarted {
         /// Routing identity of the restarted server.
         server_id: ServerId,
+    },
+
+    /// Edits were asked of a server that may still hold old content of a file
+    /// changed on disk, so none were computed.
+    #[error(
+        "LSP server '{server_id}' may still hold old content of {}, so its edits could be wrong; retry the request, or restart the server if this persists",
+        EchoedPath::new(.path)
+    )]
+    DocumentsOutOfSync {
+        /// Routing identity of the server.
+        server_id: ServerId,
+        /// One of the files it could not be brought up to date with.
+        path: PathBuf,
     },
 
     /// A symbol name could not be resolved to exactly one position.
@@ -1237,6 +1253,7 @@ impl Error {
     /// assert_eq!(data.code(), mcpls_core::error::WORKSPACE_INDEXING_ERROR_CODE);
     /// ```
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one match arm per variant")]
     pub fn mcp_error_kind(&self) -> McpErrorKind {
         match self {
             Self::InvalidKindFilter(_)
@@ -1297,6 +1314,11 @@ impl Error {
             }
             Self::ServerInitializing { server_id } => {
                 McpErrorKind::Retryable(RetryableErrorData::ServerInitializing {
+                    server_id: server_id.clone(),
+                })
+            }
+            Self::DocumentsOutOfSync { server_id, .. } => {
+                McpErrorKind::Retryable(RetryableErrorData::DocumentsOutOfSync {
                     server_id: server_id.clone(),
                 })
             }
@@ -1430,6 +1452,7 @@ impl Error {
             | Self::NotUtf8 { .. }
             | Self::AllServersFailedToInit { .. }
             | Self::CapabilityNotSupported { .. }
+            | Self::DocumentsOutOfSync { .. }
             | Self::RenameNotCovered { .. }
             | Self::WorkspaceIndexing { .. } => false,
         }

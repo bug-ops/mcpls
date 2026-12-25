@@ -90,9 +90,15 @@ impl Default for State {
 struct Enumeration {
     open: u8,
     armed: Instant,
-    /// Whether the log level let a configuration line through since the first
-    /// of the open starts, so the end will be logged as well.
-    confirmed: bool,
+    logging: EndLogging,
+}
+
+/// Whether the ends of the open enumerations will be logged: a configuration
+/// line that the log level let through since the first of their starts says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndLogging {
+    Confirmed,
+    Unconfirmed,
 }
 
 impl From<LoadBasis> for TokenAge {
@@ -132,18 +138,20 @@ impl State {
     fn observe_enumeration(&mut self, marker: EnumerationMarker) {
         match marker {
             EnumerationMarker::Started => {
-                let (open, confirmed) = self.open_enumerations();
-                self.arm(open.saturating_add(1), confirmed);
+                let (open, logging) = self.open_enumerations();
+                self.arm(open.saturating_add(1), logging);
             }
             // A reload replaces that service's unfinished enumeration, which
             // then logs no end of its own.
             EnumerationMarker::Reloaded => {
                 let (open, _) = self.open_enumerations();
-                self.arm(open.max(1), true);
+                self.arm(open.max(1), EndLogging::Confirmed);
             }
             EnumerationMarker::LevelConfirmed => {
-                if let Some(enumeration) = &mut self.enumeration {
-                    enumeration.confirmed |= enumeration.open > 0;
+                if let Some(enumeration) = &mut self.enumeration
+                    && enumeration.open > 0
+                {
+                    enumeration.logging = EndLogging::Confirmed;
                 }
             }
             EnumerationMarker::Finished => {
@@ -155,16 +163,19 @@ impl State {
     }
 
     /// How many enumerations are open, and whether their ends will be logged.
-    fn open_enumerations(&self) -> (u8, bool) {
+    fn open_enumerations(&self) -> (u8, EndLogging) {
         self.enumeration
-            .map_or((0, false), |e| (e.open, e.confirmed && e.open > 0))
+            .filter(|enumeration| enumeration.open > 0)
+            .map_or((0, EndLogging::Unconfirmed), |enumeration| {
+                (enumeration.open, enumeration.logging)
+            })
     }
 
-    fn arm(&mut self, open: u8, confirmed: bool) {
+    fn arm(&mut self, open: u8, logging: EndLogging) {
         self.enumeration = Some(Enumeration {
             open: open.min(ENUMERATION_OPEN_CAP),
             armed: Instant::now(),
-            confirmed,
+            logging,
         });
     }
 
@@ -173,7 +184,7 @@ impl State {
             Some(Enumeration { open: 0, .. }) => EnumerationReading::Complete,
             Some(Enumeration {
                 armed,
-                confirmed: true,
+                logging: EndLogging::Confirmed,
                 ..
             }) if is_live(armed) => EnumerationReading::Pending,
             Some(_) | None => EnumerationReading::Unannounced,

@@ -17,7 +17,7 @@ use tokio_util::task::TaskTracker;
 use self::encoding_ctx::EncodingCtx;
 use self::servers::{Backend, Phase, Servers};
 use crate::bridge::encoding::PositionEncoding;
-use crate::bridge::indexing::IndexingReset;
+use crate::bridge::indexing::{COLD_WINDOW, IndexingReset};
 use crate::bridge::state::ResourceLimits;
 use crate::bridge::{DocumentOpenState, DocumentTracker, NotificationCache, WorkspaceRoots};
 use crate::config::{
@@ -289,7 +289,7 @@ impl Translator {
             transitions: TaskTracker::new(),
             abort_transitions: CancellationToken::new(),
             indexing_ready_timeout: navigation::INDEXING_READY_TIMEOUT,
-            cold_window: positioned::COLD_WINDOW,
+            cold_window: COLD_WINDOW,
             workspace_trust: WorkspaceTrust::default(),
         }
     }
@@ -397,13 +397,7 @@ impl Translator {
     /// registered, dropping or redirecting routes to every other server as if
     /// it had failed to spawn. See [`ToolRouter::rebind`] for the semantics.
     pub fn rebind_router(&self, registered: &HashSet<ServerId>) {
-        self.install_router(|id| {
-            if registered.contains(id) {
-                ServerSettlement::Registered
-            } else {
-                ServerSettlement::Failed
-            }
-        });
+        self.install_router(|id| ServerSettlement::after_startup(id, registered));
     }
 
     /// Re-derive the routing table from the configured one and what has

@@ -9,6 +9,7 @@ use super::Translator;
 use super::positioned::DisclosedDocument;
 use super::respawn::BackoffPolicy;
 use super::servers::{IdleState, RouteLease};
+use super::watching::Refreshed;
 use crate::bridge::resources::{DiagnosticsResourceUri, parse_uri};
 use crate::bridge::state::Forget;
 use crate::bridge::{
@@ -143,9 +144,9 @@ enum IndexingWait {
 /// decision at all:
 /// - `handle_workspace_symbol` (`workspace_symbol_search`) has no per-file
 ///   document to resolve or open (it resolves via `resolve_any` instead), so
-///   it cannot be routed through this chokepoint as-is. Whether/how to gate
-///   it on indexing readiness was deferred as a separate open question (spec
-///   FR-008) and remains a known, deliberate limitation -- see #423.
+///   it cannot be routed through this chokepoint as-is. It only waits for a
+///   freshly started server to enumerate its files; gating it on indexing
+///   readiness stays a deliberate limitation (spec FR-008, #423).
 /// - `handle_diagnostics` calls the ungated `Translator::prepare_document`
 ///   sibling directly, so it gets neither an indexing-readiness decision nor
 ///   a capability check. The indexing-readiness half of that is deliberate,
@@ -379,6 +380,33 @@ impl Capability {
                 | Self::CallHierarchy
                 | Self::TypeHierarchy
                 | Self::WillRenameFiles
+        )
+    }
+
+    /// Whether the server computes the answer from the content of every
+    /// document it has open, so stale ones must be resynced first.
+    pub(crate) const fn reads_open_documents(self) -> bool {
+        self.is_cross_file()
+            || matches!(
+                self,
+                Self::CodeActions
+                    | Self::Hover
+                    | Self::Completions
+                    | Self::SignatureHelp
+                    | Self::Definition
+                    | Self::Declaration
+                    | Self::Implementation
+                    | Self::TypeDefinition
+                    | Self::InlayHints
+            )
+    }
+
+    /// Whether the answer is a set of edits, which must not be computed from
+    /// content the disk no longer holds.
+    pub(crate) const fn produces_edits(self) -> bool {
+        matches!(
+            self,
+            Self::Rename | Self::CodeActions | Self::WillRenameFiles
         )
     }
 
@@ -997,21 +1025,7 @@ impl Translator {
         tool: ToolKind,
     ) -> Result<(ServerId, LspClient)> {
         let candidates = self.language_candidates(path);
-        let router = self.router_snapshot();
-        let table = router.table_for(path);
-        let lookup = {
-            let servers = lock_std(&self.servers);
-            lookup_route(
-                &candidates,
-                |lang| table.resolve(lang, tool).cloned(),
-                |id| servers.client(id),
-                |id| servers.is_expected(id),
-                |id| servers.idle_state(id),
-                |lang| pending_catch_all(table, &servers, lang),
-                |id| servers.failure(id).cloned(),
-            )
-        };
-        match lookup {
+        match self.lookup(&candidates, path, tool) {
             RouteLookup::Registered(id, client) => Ok((id, client)),
             // A route naming a server that is still initializing (e.g. a
             // large Unity solution loading via OmniSharp) -- tell the caller
@@ -1068,6 +1082,28 @@ impl Translator {
         }
     }
 
+    /// The route of `path` for `tool`, with every answer about a server read
+    /// from one `servers` guard.
+    fn lookup(
+        &self,
+        candidates: &LanguageCandidates,
+        path: &Path,
+        tool: ToolKind,
+    ) -> RouteLookup<LspClient> {
+        let router = self.router_snapshot();
+        let table = router.table_for(path);
+        let servers = lock_std(&self.servers);
+        lookup_route(
+            candidates,
+            |lang| table.resolve(lang, tool).cloned(),
+            |id| servers.client(id),
+            |id| servers.is_expected(id),
+            |id| servers.idle_state(id),
+            |lang| pending_catch_all(table, &servers, lang),
+            |id| servers.failure(id).cloned(),
+        )
+    }
+
     /// The detected language of `path` plus its React base-language fallback.
     pub(super) fn language_candidates(&self, path: &Path) -> LanguageCandidates {
         LanguageCandidates::new(self.language_map.detect(path))
@@ -1102,22 +1138,8 @@ impl Translator {
     #[must_use]
     pub(crate) fn diagnostics_route_for_path(&self, path: &Path) -> DiagnosticsRoute {
         let candidates = self.language_candidates(path);
-        let router = self.router_snapshot();
-        let table = router.table_for(path);
-        let lookup = {
-            let servers = lock_std(&self.servers);
-            lookup_route(
-                &candidates,
-                |lang| table.resolve(lang, ToolKind::Diagnostics).cloned(),
-                |id| servers.client(id).map(|_| ()),
-                |id| servers.is_expected(id),
-                |id| servers.idle_state(id),
-                |lang| pending_catch_all(table, &servers, lang),
-                |id| servers.failure(id).cloned(),
-            )
-        };
-        match lookup {
-            RouteLookup::Registered(id, ()) => DiagnosticsRoute::Live(id),
+        match self.lookup(&candidates, path, ToolKind::Diagnostics) {
+            RouteLookup::Registered(id, _) => DiagnosticsRoute::Live(id),
             RouteLookup::Initializing(id) | RouteLookup::Dormant(id, IdleState::Starting) => {
                 DiagnosticsRoute::Initializing(id)
             }
@@ -1552,8 +1574,14 @@ impl Translator {
         if wait == IndexingWait::Wait {
             self.wait_for_indexing_ready(&server_id).await?;
         }
-        if capability.is_cross_file() {
+        if capability.reads_open_documents() {
             self.prune_vanished_documents().await;
+            let refreshed = self.refresh_for_request(&server_id, &client).await;
+            if let Refreshed::Behind(path) = refreshed
+                && capability.produces_edits()
+            {
+                return Err(Error::DocumentsOutOfSync { server_id, path });
+            }
         }
         self.open_prepared(server_id, client, &path, Access::Use, Some(lease))
             .await
@@ -1752,6 +1780,8 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::bridge::notifications::ReportedSeverity;
+    use crate::bridge::state::Saves;
     use crate::bridge::translator::dto::{Position, WorkspaceQuery};
     use crate::bridge::translator::testing::*;
     use crate::bridge::{LocationContext, NotificationCache, ResultContext, WorkspaceRoots};
@@ -4483,7 +4513,8 @@ mod tests {
     }
 
     /// Answers every `textDocument/references` with one location in each file
-    /// the server holds open, recording the wire traffic as `(method, uri)`.
+    /// the server holds open and every diagnostic pull with nothing, recording
+    /// the wire traffic as `(method, uri)`.
     fn spawn_references_server(
         mut server: crate::test_lsp::FakeServer,
     ) -> Arc<StdMutex<Vec<(String, String)>>> {
@@ -4523,6 +4554,14 @@ mod tests {
                         &mut server.read_half_stdin,
                         &message["id"],
                         JsonValue::Array(locations),
+                    )
+                    .await;
+                }
+                if method == "textDocument/diagnostic" {
+                    write_response(
+                        &mut server.read_half_stdin,
+                        &message["id"],
+                        serde_json::json!({"kind": "full", "items": []}),
                     )
                     .await;
                 }
@@ -4574,6 +4613,543 @@ mod tests {
             let answer = serde_json::to_string(&result).unwrap();
             assert!(!answer.contains(uri.as_ref() as &str), "{uri:?}");
         }
+    }
+
+    /// Runs references on `anchor` and returns the wire traffic that preceded
+    /// the request.
+    async fn traffic_before_references(
+        translator: &Translator,
+        anchor: &WorkspacePath,
+        log: &StdMutex<Vec<(String, String)>>,
+    ) -> Vec<(String, String)> {
+        lock_std(log).clear();
+        traffic_up_to_references(translator, anchor, log).await
+    }
+
+    /// The traffic logged so far up to the preparation of a references request.
+    async fn traffic_up_to_references(
+        translator: &Translator,
+        anchor: &WorkspacePath,
+        log: &StdMutex<Vec<(String, String)>>,
+    ) -> Vec<(String, String)> {
+        translator
+            .handle_references(
+                client_path(anchor.as_path().to_string_lossy().into_owned()),
+                pos(1, 1),
+                true,
+                LocationContext::None,
+            )
+            .await
+            .unwrap();
+        let log = lock_std(log);
+        let requested = log
+            .iter()
+            .rposition(|(method, _)| method == "textDocument/references")
+            .expect("the request was sent");
+        log[..requested].to_vec()
+    }
+
+    /// #1161: the server answers from its own copy, so an edit of a file no
+    /// call names must reach it before the request.
+    #[tokio::test]
+    async fn test_edited_documents_are_resynced_before_the_references_request() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let edited = open_document(&translator, &dir, "edited.aa").await;
+        let untouched = open_document(&translator, &dir, "untouched.aa").await;
+        let uri = |path: &WorkspacePath| {
+            let uri = crate::bridge::state::path_to_uri(path.as_path()).unwrap();
+            uri.as_ref().to_owned()
+        };
+        fs::write(edited.as_path(), "inserted\ncontent").unwrap();
+
+        let sent = traffic_before_references(&translator, &anchor, &log).await;
+
+        let changed = ("textDocument/didChange".to_owned(), uri(&edited));
+        assert!(sent.contains(&changed), "{sent:?}");
+        let spurious = ("textDocument/didChange".to_owned(), uri(&untouched));
+        assert!(!sent.contains(&spurious), "{sent:?}");
+        assert_eq!(
+            translator.document_tracker.text(edited.as_path()).unwrap(),
+            "inserted\ncontent"
+        );
+    }
+
+    /// What these answer with can be declared in any open document, so those
+    /// are resynced for them too.
+    #[tokio::test]
+    async fn test_positioned_requests_resync_edited_documents() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let edited = open_document(&translator, &dir, "edited.aa").await;
+        let uri = crate::bridge::state::path_to_uri(edited.as_path()).unwrap();
+        let changed = ("textDocument/didChange".to_owned(), uri.as_ref().to_owned());
+
+        for (round, capability) in [
+            Capability::Definition,
+            Capability::Declaration,
+            Capability::Implementation,
+            Capability::TypeDefinition,
+            Capability::Hover,
+            Capability::Completions,
+            Capability::SignatureHelp,
+            Capability::CodeActions,
+            Capability::InlayHints,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fs::write(edited.as_path(), "x".repeat(round + 20)).unwrap();
+            lock_std(&log).clear();
+
+            let _document = translator
+                .prepare_gated_document(
+                    &client_path(anchor.as_path().to_string_lossy().into_owned()),
+                    IndexingGate::Required(capability),
+                )
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !lock_std(&log).contains(&changed) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{capability:?} did not resync the edited file"));
+        }
+    }
+
+    async fn prepare_for(
+        translator: &Translator,
+        anchor: &WorkspacePath,
+        capability: Capability,
+    ) -> Result<()> {
+        let anchor = client_path(anchor.as_path().to_string_lossy().into_owned());
+        translator
+            .prepare_gated_document(&anchor, IndexingGate::Required(capability))
+            .await
+            .map(drop)
+    }
+
+    fn wire_entry(method: &str, path: &WorkspacePath) -> (String, String) {
+        let uri = crate::bridge::state::path_to_uri(path.as_path()).unwrap();
+        (method.to_owned(), uri.as_ref().to_owned())
+    }
+
+    /// A link out of the roots cannot be sent, and closing the document would
+    /// make the server read the target itself, so no edit is computed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_edits_are_refused_while_a_server_holds_old_content() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let linked = open_document(&translator, &dir, "linked.aa").await;
+        let target = outside.path().join("secret.aa");
+        fs::write(&target, "outside").unwrap();
+        fs::remove_file(linked.as_path()).unwrap();
+        std::os::unix::fs::symlink(&target, linked.as_path()).unwrap();
+
+        lock_std(&log).clear();
+        for capability in [
+            Capability::Rename,
+            Capability::CodeActions,
+            Capability::WillRenameFiles,
+        ] {
+            assert_matches!(
+                prepare_for(&translator, &anchor, capability).await,
+                Err(Error::DocumentsOutOfSync { path, .. }) if path == linked.as_path(),
+                "{capability:?}"
+            );
+        }
+        prepare_for(&translator, &anchor, Capability::Hover)
+            .await
+            .unwrap();
+        let sent = traffic_up_to_references(&translator, &anchor, &log).await;
+
+        assert!(!sent.contains(&wire_entry("textDocument/didClose", &linked)));
+        assert_eq!(
+            translator.document_tracker.open_state(linked.as_path()),
+            crate::bridge::DocumentOpenState::Open
+        );
+    }
+
+    /// A path that names no file any more is forgotten like a deleted one, so
+    /// it does not block edits for good.
+    #[tokio::test]
+    async fn test_a_path_that_stops_naming_a_file_does_not_block_edits() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let orphaned = open_document(&translator, &dir, "sub/orphaned.aa").await;
+        let replaced = open_document(&translator, &dir, "replaced.aa").await;
+        fs::remove_file(replaced.as_path()).unwrap();
+        fs::create_dir(replaced.as_path()).unwrap();
+        fs::remove_dir_all(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub"), "now a file").unwrap();
+        lock_std(&log).clear();
+
+        prepare_for(&translator, &anchor, Capability::Rename)
+            .await
+            .unwrap();
+        let sent = traffic_up_to_references(&translator, &anchor, &log).await;
+
+        for gone in [&orphaned, &replaced] {
+            assert_eq!(
+                translator.document_tracker.open_state(gone.as_path()),
+                crate::bridge::DocumentOpenState::NotOpen,
+                "{sent:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_file_replaced_by_a_link_inside_the_roots_is_closed() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let linked = open_document(&translator, &dir, "linked.aa").await;
+        let target = canonical_dir(&dir).join("target.aa");
+        fs::write(&target, "moved\ncontent").unwrap();
+        fs::remove_file(linked.as_path()).unwrap();
+        std::os::unix::fs::symlink(&target, linked.as_path()).unwrap();
+        lock_std(&log).clear();
+
+        prepare_for(&translator, &anchor, Capability::Rename)
+            .await
+            .unwrap();
+        let sent = traffic_up_to_references(&translator, &anchor, &log).await;
+
+        assert_eq!(
+            translator.document_tracker.open_state(linked.as_path()),
+            crate::bridge::DocumentOpenState::NotOpen,
+            "{sent:?}"
+        );
+    }
+
+    /// A file that still exists keeps its diagnostics and is not announced as
+    /// vanished, whatever stops its content from being sent.
+    #[tokio::test]
+    async fn test_a_document_that_cannot_be_sent_keeps_its_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let _log = spawn_references_server(server);
+        let broken = open_document(&translator, &dir, "broken.aa").await;
+        let (cache, uri) = diagnostics_cache_for(broken.as_path());
+        let translator =
+            translator.reconfigured(|builder| builder.with_notification_cache(Arc::clone(&cache)));
+        fs::write(broken.as_path(), [0xff, 0xfe, 0xfd]).unwrap();
+
+        translator.refresh_all_open_documents().await;
+
+        assert_eq!(
+            translator.document_tracker.open_state(broken.as_path()),
+            crate::bridge::DocumentOpenState::NotOpen
+        );
+        assert!(
+            cache
+                .lock()
+                .await
+                .diagnostic_sources(&uri)
+                .merge()
+                .is_some()
+        );
+        assert_eq!(translator.take_vanished(), [] as [PathBuf; 0]);
+    }
+
+    /// A server whose connection is gone is left alone: the document and its
+    /// diagnostics belong to the other servers too.
+    #[tokio::test]
+    async fn test_a_dead_server_does_not_cost_a_live_one_its_diagnostics() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let shared = open_document(&translator, &dir, "shared.aa").await;
+        let (cache, uri) = diagnostics_cache_for(shared.as_path());
+        let translator =
+            translator.reconfigured(|builder| builder.with_notification_cache(Arc::clone(&cache)));
+        let other = ServerId::from_static("other");
+        let (client, dead) = fake_lsp_client();
+        translator.register_client(other.clone(), client.clone());
+        drop(
+            translator
+                .open_prepared(other.clone(), client.clone(), &shared, Access::Use, None)
+                .await
+                .unwrap(),
+        );
+        drop(dead);
+        timeout(Duration::from_secs(5), async {
+            while !client.is_message_loop_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::write(shared.as_path(), "inserted\ncontent").unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let refreshed = translator
+            .refresh_open_documents(&other, &client, Saves::Withhold, deadline)
+            .await;
+        translator.refresh_all_open_documents().await;
+
+        assert_eq!(refreshed, Refreshed::Behind(shared.as_path().to_path_buf()));
+        assert!(
+            cache
+                .lock()
+                .await
+                .diagnostic_sources(&uri)
+                .merge()
+                .is_some()
+        );
+        assert_eq!(
+            translator.document_tracker.open_state(shared.as_path()),
+            crate::bridge::DocumentOpenState::Open
+        );
+        timeout(Duration::from_secs(5), async {
+            while !lock_std(&log).contains(&wire_entry("textDocument/didChange", &shared)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn advertise_save(translator: &Translator) {
+        translator.register_server(
+            ServerId::from_static("lang_a"),
+            LspServer::new_for_test(lsp_types::ServerCapabilities {
+                text_document_sync: Some(lsp_types::TextDocumentSync::Options(
+                    lsp_types::TextDocumentSyncOptions {
+                        save: Some(lsp_types::Save::Bool(true)),
+                        ..Default::default()
+                    },
+                )),
+                references_provider: Some(lsp_types::ReferencesProvider::Bool(true)),
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// A save given up on while it waits for room is still owed.
+    #[tokio::test]
+    async fn test_a_dropped_did_save_is_still_owed() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        advertise_save(&translator);
+        let log = spawn_references_server(server);
+        let path = open_document(&translator, &dir, "edited.aa").await;
+        fs::write(path.as_path(), "inserted\ncontent").unwrap();
+        let doc = translator
+            .prepare_document_for_path(&path, ToolKind::Hover)
+            .await
+            .unwrap();
+        let changed = wire_entry("textDocument/didChange", &path);
+        timeout(Duration::from_secs(5), async {
+            while !lock_std(&log).contains(&changed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let queue = doc.client().occupy_queue_for_test();
+
+        let sent = timeout(Duration::from_millis(50), translator.send_did_save(&doc)).await;
+
+        assert_matches!(sent, Err(_));
+        assert!(
+            translator
+                .document_tracker
+                .is_unsaved(doc.path(), doc.server_id())
+        );
+        drop(queue);
+    }
+
+    /// A request-time resync sends no `didSave`; the workspace read sends the
+    /// one still owed, and none for a file whose time alone changed.
+    #[tokio::test]
+    async fn test_saves_are_announced_only_for_the_workspace_read() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        advertise_save(&translator);
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let edited = open_document(&translator, &dir, "edited.aa").await;
+        let touched = open_document(&translator, &dir, "touched.aa").await;
+        fs::write(edited.as_path(), "inserted\ncontent").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(touched.as_path())
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        let saved = wire_entry("textDocument/didSave", &edited);
+
+        let before_request = traffic_before_references(&translator, &anchor, &log).await;
+        lock_std(&log).clear();
+        translator.refresh_all_open_documents().await;
+        translator.refresh_all_open_documents().await;
+        let after = traffic_up_to_references(&translator, &anchor, &log).await;
+
+        let save_traffic = |sent: &[(String, String)]| {
+            sent.iter()
+                .filter(|(method, _)| method == "textDocument/didSave")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(before_request.contains(&wire_entry("textDocument/didChange", &edited)));
+        assert_eq!(save_traffic(&before_request), []);
+        assert_eq!(save_traffic(&after), [saved]);
+    }
+
+    /// A resync that cannot be sent in time leaves the server behind, so no
+    /// edit is computed and the workspace read gives up on its own budget.
+    #[tokio::test]
+    async fn test_a_resync_that_misses_its_deadline_refuses_edits() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let edited = open_document(&translator, &dir, "edited.aa").await;
+        let opened = wire_entry("textDocument/didOpen", &edited);
+        timeout(Duration::from_secs(5), async {
+            while !lock_std(&log).contains(&opened) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        fs::write(edited.as_path(), "inserted\ncontent").unwrap();
+        let client = lock_std(&translator.servers)
+            .client(&ServerId::from_static("lang_a"))
+            .unwrap();
+        let queue = client.occupy_queue_for_test();
+        tokio::time::pause();
+
+        let started = tokio::time::Instant::now();
+        translator.refresh_all_open_documents().await;
+        let waited = started.elapsed();
+        let rename = prepare_for(&translator, &anchor, Capability::Rename).await;
+
+        assert!(
+            (Duration::from_secs(2)..Duration::from_secs(3)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_matches!(
+            rename,
+            Err(Error::DocumentsOutOfSync { path, .. }) if path == edited.as_path()
+        );
+        drop(queue);
+    }
+
+    /// A server checks a file against the others it has open.
+    #[tokio::test]
+    async fn test_edited_documents_are_resynced_before_a_diagnostics_pull() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let edited = open_document(&translator, &dir, "edited.aa").await;
+        fs::write(edited.as_path(), "inserted\ncontent").unwrap();
+        lock_std(&log).clear();
+
+        translator
+            .handle_diagnostics(
+                client_path(anchor.as_path().to_string_lossy().into_owned()),
+                ResultContext::None,
+                &Mutex::new(NotificationCache::new()),
+            )
+            .await
+            .unwrap();
+
+        let sent = lock_std(&log).clone();
+        let position = |entry: &(String, String)| sent.iter().position(|one| one == entry);
+        let changed = position(&wire_entry("textDocument/didChange", &edited));
+        let pulled = position(&wire_entry("textDocument/diagnostic", &anchor));
+        assert!(changed.is_some() && changed < pulled, "{sent:?}");
+    }
+
+    /// `touch` must not leave a file marked stale for good, and an edit must
+    /// mark it until the server reports again.
+    #[tokio::test]
+    async fn test_an_open_document_is_stale_only_once_its_content_changed() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let _log = spawn_references_server(server);
+        let file = open_document(&translator, &dir, "file.aa").await;
+        let uri = crate::bridge::state::path_to_uri(file.as_path()).unwrap();
+        let mut cache = NotificationCache::new();
+        cache.store_diagnostics(
+            &ServerId::from_static("lang_a"),
+            &uri,
+            None,
+            vec![lsp_diag(
+                0,
+                1,
+                lsp_types::DiagnosticSeverity::Error,
+                "broken",
+                None,
+            )],
+        );
+        let cache = Mutex::new(cache);
+        let roots = WorkspaceRoots::from_paths(&[dir.path().to_path_buf()]).unwrap();
+        let stale = async || {
+            translator.refresh_all_open_documents().await;
+            let result = translator
+                .handle_workspace_diagnostics(&cache, &roots, ReportedSeverity::Hint, 10)
+                .await;
+            result.files[0].stale
+        };
+
+        fs::File::options()
+            .write(true)
+            .open(file.as_path())
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert!(!stale().await, "only the time changed");
+
+        fs::write(file.as_path(), "other\ncontent").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(file.as_path())
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(120))
+            .unwrap();
+        assert!(stale().await, "the content changed");
+    }
+
+    /// A changed file that cannot be sent is closed, so the server reads it
+    /// from disk instead of answering from the old content.
+    #[tokio::test]
+    async fn test_a_document_that_cannot_be_resynced_is_closed_before_the_request() {
+        let dir = TempDir::new().unwrap();
+        let (translator, server) = single_server_translator(&dir, DocumentLimit::new(10));
+        let log = spawn_references_server(server);
+        let anchor = open_document(&translator, &dir, "anchor.aa").await;
+        let broken = open_document(&translator, &dir, "broken.aa").await;
+        let uri = crate::bridge::state::path_to_uri(broken.as_path()).unwrap();
+        fs::write(broken.as_path(), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let sent = traffic_before_references(&translator, &anchor, &log).await;
+
+        let closed = ("textDocument/didClose".to_owned(), uri.as_ref().to_owned());
+        assert!(sent.contains(&closed), "{sent:?}");
+        assert_eq!(
+            translator.document_tracker.open_state(broken.as_path()),
+            crate::bridge::DocumentOpenState::NotOpen
+        );
     }
 
     #[tokio::test]

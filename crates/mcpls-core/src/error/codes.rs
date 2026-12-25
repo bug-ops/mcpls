@@ -103,6 +103,21 @@ pub const SERVER_RESTARTED_ERROR_CODE: i32 = -32054;
 /// ```
 pub const SERVER_NOT_STARTED_ERROR_CODE: i32 = -32055;
 
+/// Bespoke JSON-RPC code for [`Error::DocumentsOutOfSync`].
+///
+/// Same convention range as [`WORKSPACE_INDEXING_ERROR_CODE`], next unused
+/// slot after [`SERVER_NOT_STARTED_ERROR_CODE`].
+///
+/// # Examples
+///
+/// ```
+/// use mcpls_core::error::{DOCUMENTS_OUT_OF_SYNC_ERROR_CODE, SERVER_NOT_STARTED_ERROR_CODE};
+///
+/// assert_eq!(DOCUMENTS_OUT_OF_SYNC_ERROR_CODE, -32056);
+/// assert_ne!(DOCUMENTS_OUT_OF_SYNC_ERROR_CODE, SERVER_NOT_STARTED_ERROR_CODE);
+/// ```
+pub const DOCUMENTS_OUT_OF_SYNC_ERROR_CODE: i32 = -32056;
+
 /// Structured `data` payload of a retryable JSON-RPC error.
 ///
 /// Each variant pairs a bespoke error code ([`Self::code`]) with its own
@@ -160,6 +175,12 @@ pub enum RetryableErrorData {
         /// Server that is not running.
         server_id: ServerId,
     },
+    /// The routed server may hold old content of a file, so it was not asked
+    /// for edits.
+    DocumentsOutOfSync {
+        /// Server that is behind the disk.
+        server_id: ServerId,
+    },
 }
 
 impl RetryableErrorData {
@@ -174,6 +195,7 @@ impl RetryableErrorData {
             Self::ListenStreamsExhausted { .. } => LISTEN_STREAMS_EXHAUSTED_ERROR_CODE,
             Self::ServerRestarted { .. } => SERVER_RESTARTED_ERROR_CODE,
             Self::ServerNotStarted { .. } => SERVER_NOT_STARTED_ERROR_CODE,
+            Self::DocumentsOutOfSync { .. } => DOCUMENTS_OUT_OF_SYNC_ERROR_CODE,
         }
     }
 }
@@ -379,6 +401,13 @@ mod tests {
                 },
                 LISTEN_STREAMS_EXHAUSTED_ERROR_CODE,
                 serde_json::json!({"max_listen_streams": 100}),
+            ),
+            (
+                RetryableErrorData::DocumentsOutOfSync {
+                    server_id: ServerId::from_static("rust"),
+                },
+                DOCUMENTS_OUT_OF_SYNC_ERROR_CODE,
+                serde_json::json!({"server_id": "rust"}),
             ),
         ];
         for (data, code, wire) in cases {

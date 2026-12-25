@@ -86,7 +86,7 @@ impl TranslatorBuilder {
         self
     }
 
-    /// Replaces [`super::positioned::COLD_WINDOW`], which tests that do not
+    /// Replaces [`crate::bridge::COLD_WINDOW`], which tests that do not
     /// measure it set to zero.
     #[cfg(test)]
     pub(crate) const fn with_cold_window(mut self, window: std::time::Duration) -> Self {

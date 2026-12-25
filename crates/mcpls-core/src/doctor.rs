@@ -326,9 +326,9 @@ fn coverage(snapshot: &ToolSupportSnapshot, id: &ServerId) -> Coverage {
         .into_iter()
         .filter_map(|language| {
             let tools: Vec<ToolStatus> = ToolKind::ALL
-                .iter()
-                .filter(|&&tool| tool != ToolKind::WorkspaceSymbols)
-                .filter_map(|&tool| {
+                .into_iter()
+                .filter(|&tool| tool != ToolKind::WorkspaceSymbols)
+                .filter_map(|tool| {
                     let status = snapshot
                         .document_supports(&language, tool, Capability::for_tool(tool))
                         .iter()

@@ -1,7 +1,7 @@
 //! LSP client implementation with async request/response handling.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use lsp_types::{
     DidChangeWatchedFilesNotification, DidChangeWatchedFilesParams, ErrorCodes, FileEvent,
@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout, timeout_at};
+use tokio_util::task::AbortOnDrop;
 use tracing::{debug, error, trace, warn};
 
 use crate::config::{LanguageId, LspServerConfig, LspSettings, ServerId};
@@ -1093,10 +1094,7 @@ impl LspClient {
     /// drain, resolve with [`Error::ServerRestarted`] instead of
     /// [`Error::ServerTerminated`].
     pub(crate) fn mark_restarted(&self, server_id: ServerId) {
-        *self
-            .pending_failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = PendingFailure::Restarted(server_id);
+        *lock_std(&self.pending_failure) = PendingFailure::Restarted(server_id);
     }
 
     /// Drains `pending`, resolving each remaining sender to
@@ -1104,10 +1102,7 @@ impl LspClient {
     /// and [`Self::message_loop`]'s exit-path cleanup (#458).
     fn drain_and_fail_pending(pending: &PendingRequests, failure: &StdMutex<PendingFailure>) {
         for sender in pending.drain_waiting() {
-            let error = failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .error();
+            let error = lock_std(failure).error();
             let _ = sender.send(Err(error));
         }
     }
@@ -1217,7 +1212,7 @@ impl LspClient {
         let (reader_handle, mut msg_rx) = spawn_reader_task(reader);
         let result = {
             // Aborts the reader task the instant `message_loop_inner` returns, even via `?` (#451).
-            let _abort_reader_on_drop = crate::util::AbortOnDrop(&reader_handle);
+            let _abort_reader_on_drop = AbortOnDrop::new(reader_handle.abort_handle());
             Self::message_loop_inner(&mut transport, &mut msg_rx, &mut command_rx, &inbound).await
         };
         let _ = timeout(READER_TASK_ABORT_GRACE, reader_handle).await;

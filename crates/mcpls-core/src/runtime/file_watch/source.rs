@@ -39,7 +39,7 @@ pub enum EventFlag {
 }
 
 impl Flag for EventFlag {
-    fn bit(self) -> u8 {
+    fn bit(self) -> u32 {
         match self {
             Self::Create => 1,
             Self::Modify => 1 << 1,
@@ -141,7 +141,7 @@ impl EventSink {
     pub fn path(&self, path: PathBuf, hint: EventHint) {
         let accepted = lock_std(&self.roots).iter().any(|root| {
             path.strip_prefix(root)
-                .is_ok_and(|relative| !relative.as_os_str().is_empty() && !is_skipped(relative))
+                .is_ok_and(|relative| !relative.is_empty() && !is_skipped(relative))
         });
         if accepted {
             self.send(RawEvent::Path(path, hint));

@@ -98,6 +98,20 @@ pub(super) struct ConnectionIo<T> {
     phase: Phase,
 }
 
+/// Which write-side poll [`ConnectionIo::watch_write`] applies the stall
+/// window to.
+#[derive(Debug, Clone, Copy)]
+enum WriteSide {
+    /// A flush or a shutdown. hyper flushes only once its write buffer is
+    /// empty, so a completed one is the one proof the peer drained everything
+    /// it was offered.
+    Flush,
+    /// A write that took this many bytes. It only adds to the window's
+    /// progress: hyper may keep writing into a peer that took a few bytes per
+    /// window, and the window then still expires.
+    Write(usize),
+}
+
 impl<T> ConnectionIo<T> {
     /// Wraps `inner`. The lingering close lasts at most
     /// `min(header_read_timeout, MAX_LINGER)` and `LINGER_MAX_BYTES`, and not
@@ -123,23 +137,17 @@ impl<T> ConnectionIo<T> {
     }
 
     /// Applies the stall window to the outcome of a write-side poll.
-    ///
-    /// `flushed` is true for a completed flush: hyper flushes only once its
-    /// write buffer is empty, so that is the one proof the peer drained
-    /// everything it was offered. A write that completes only adds to the
-    /// window's progress; hyper may keep writing into a peer that took a few
-    /// bytes per window, and the window then still expires.
     fn watch_write<R>(
         &mut self,
         cx: &mut Context<'_>,
         poll: Poll<io::Result<R>>,
-        flushed: bool,
-        written: usize,
+        side: WriteSide,
     ) -> Poll<io::Result<R>> {
         let Phase::Serving { stall } = &mut self.phase else {
             return poll;
         };
-        if matches!(poll, Poll::Ready(Err(_))) || (flushed && poll.is_ready()) {
+        let drained = matches!(side, WriteSide::Flush) && poll.is_ready();
+        if matches!(poll, Poll::Ready(Err(_))) || drained {
             *stall = None;
             return poll;
         }
@@ -153,7 +161,9 @@ impl<T> ConnectionIo<T> {
             }
             (None, Poll::Ready(_)) => return poll,
         };
-        window.progress = window.progress.saturating_add(written);
+        if let WriteSide::Write(written) = side {
+            window.progress = window.progress.saturating_add(written);
+        }
         if window.progress >= self.min_progress {
             *stall = None;
             return poll;
@@ -254,7 +264,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ConnectionIo<T> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
         let written = bytes_written(&poll);
-        this.watch_write(cx, poll, false, written)
+        this.watch_write(cx, poll, WriteSide::Write(written))
     }
 
     fn poll_write_vectored(
@@ -265,7 +275,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ConnectionIo<T> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         let written = bytes_written(&poll);
-        this.watch_write(cx, poll, false, written)
+        this.watch_write(cx, poll, WriteSide::Write(written))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -275,14 +285,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ConnectionIo<T> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.inner).poll_flush(cx);
-        this.watch_write(cx, poll, true, 0)
+        this.watch_write(cx, poll, WriteSide::Flush)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if matches!(this.phase, Phase::Serving { .. }) {
             let poll = Pin::new(&mut this.inner).poll_shutdown(cx);
-            match this.watch_write(cx, poll, true, 0) {
+            match this.watch_write(cx, poll, WriteSide::Flush) {
                 Poll::Ready(Ok(())) => this.begin_linger(cx),
                 other => return other,
             }

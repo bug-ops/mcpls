@@ -184,6 +184,7 @@ Failures are returned as MCP errors with a code and a message, except malformed 
 | Server still indexing (`-32050`, retryable) | Wait and retry, or raise `workspace.indexing_ready_timeout_seconds` |
 | Server restarted while a request was in flight (`-32054`, retryable) | Retry the request |
 | On-demand server not running (`ServerNotStarted`, `-32055`, retryable) | Call `get_diagnostics` or another tool on one of its files, which starts it, then retry |
+| A file changed on disk that the server could not be told about (`-32056`, retryable), from a tool that returns edits | Retry; if it persists, `restart_server` |
 | `capability_not_advertised` | The server lacks the feature; see `get_tool_support` |
 
 A path, resource URI or method name that you send and that appears in an error message is escaped and shortened, so control characters and very long input never reach the log or your terminal unchanged.

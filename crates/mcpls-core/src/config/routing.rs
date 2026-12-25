@@ -11,7 +11,7 @@
 //! its variants are semantically drawn from) to keep `config` a leaf module:
 //! `mcp` and `bridge` both depend on `config`, so putting `ToolKind` in `mcp`
 //! would create a `config -> mcp -> bridge -> config` cycle. When a new
-//! routable MCP tool is added, extend [`ToolKind::ALL`] here.
+//! routable MCP tool is added, add its variant and spelling to [`ToolKind`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,7 @@ use super::language_id::LanguageId;
 use super::server::{LaunchCommand, LspServerConfig};
 use super::text_newtype::impl_text_newtype;
 use crate::error::{ConfigError, Result};
+use crate::spelling::spelled_enum;
 
 /// A server id was empty or whitespace-only.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,137 +65,76 @@ impl From<LanguageId> for ServerId {
     }
 }
 
-/// A routable MCP tool: every MCP tool that dispatches a request to a
-/// specific LSP server via [`ToolRouter`].
-///
-/// Cache-only tools (`get_cached_diagnostics`, `get_server_logs`,
-/// `get_server_messages`) are deliberately excluded — they never reach a
-/// client directly, so they have nothing to route.
-///
-/// `CallHierarchy` covers `prepare`, `incoming_calls`, and `outgoing_calls`
-/// as a single route: the opaque item returned by `prepare` is only
-/// meaningful to the server that produced it, and the incoming/outgoing
-/// handlers never call `ensure_open` themselves — they rely on `prepare`
-/// having already synced the document to the *same* server. `TypeHierarchy`
-/// covers `prepare_type_hierarchy`, `get_supertypes` and `get_subtypes` for
-/// the same reason. `Rename` also covers `prepare_rename`, so the verdict
-/// and the edit always come from the same server.
-///
-/// # Examples
-///
-/// ```
-/// use mcpls_core::config::ToolKind;
-///
-/// assert_eq!(ToolKind::Hover.as_str(), "hover");
-/// assert_eq!(ToolKind::ALL.len(), 21);
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ToolKind {
-    /// `textDocument/hover`.
-    Hover,
-    /// `textDocument/definition`.
-    Definition,
-    /// `textDocument/typeDefinition`.
-    TypeDefinition,
-    /// `textDocument/implementation`.
-    Implementation,
-    /// `textDocument/references`.
-    References,
-    /// `textDocument/diagnostic` (pull) and the `publishDiagnostics` cache filter.
-    Diagnostics,
-    /// `textDocument/rename` and `textDocument/prepareRename`.
-    Rename,
-    /// `textDocument/completion`.
-    Completions,
-    /// `textDocument/signatureHelp`.
-    SignatureHelp,
-    /// `textDocument/documentSymbol`.
-    DocumentSymbols,
-    /// `workspace/symbol`.
-    WorkspaceSymbols,
-    /// `textDocument/formatting`.
-    FormatDocument,
-    /// `textDocument/codeAction`.
-    CodeActions,
-    /// `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`.
-    CallHierarchy,
-    /// `textDocument/inlayHint`.
-    InlayHints,
-    /// `textDocument/declaration`.
-    Declaration,
-    /// `textDocument/prepareTypeHierarchy`, `typeHierarchy/supertypes`, `typeHierarchy/subtypes`.
-    TypeHierarchy,
-    /// `textDocument/documentHighlight`.
-    DocumentHighlights,
-    /// `textDocument/rangeFormatting`.
-    FormatRange,
-    /// `textDocument/selectionRange`.
-    SelectionRange,
-    /// `textDocument/foldingRange`.
-    FoldingRange,
-}
-
-impl ToolKind {
-    /// Every routable tool, in a fixed order. Used to compute the §5
-    /// coverage warning and to build error messages that enumerate tools.
-    pub const ALL: &[Self] = &[
-        Self::Hover,
-        Self::Definition,
-        Self::TypeDefinition,
-        Self::Implementation,
-        Self::References,
-        Self::Diagnostics,
-        Self::Rename,
-        Self::Completions,
-        Self::SignatureHelp,
-        Self::DocumentSymbols,
-        Self::WorkspaceSymbols,
-        Self::FormatDocument,
-        Self::CodeActions,
-        Self::CallHierarchy,
-        Self::InlayHints,
-        Self::Declaration,
-        Self::TypeHierarchy,
-        Self::DocumentHighlights,
-        Self::FormatRange,
-        Self::SelectionRange,
-        Self::FoldingRange,
-    ];
-
-    /// The `snake_case` name used in config `handles` lists and error messages.
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Hover => "hover",
-            Self::Definition => "definition",
-            Self::TypeDefinition => "type_definition",
-            Self::Implementation => "implementation",
-            Self::References => "references",
-            Self::Diagnostics => "diagnostics",
-            Self::Rename => "rename",
-            Self::Completions => "completions",
-            Self::SignatureHelp => "signature_help",
-            Self::DocumentSymbols => "document_symbols",
-            Self::WorkspaceSymbols => "workspace_symbols",
-            Self::FormatDocument => "format_document",
-            Self::CodeActions => "code_actions",
-            Self::CallHierarchy => "call_hierarchy",
-            Self::InlayHints => "inlay_hints",
-            Self::Declaration => "declaration",
-            Self::TypeHierarchy => "type_hierarchy",
-            Self::DocumentHighlights => "document_highlights",
-            Self::FormatRange => "format_range",
-            Self::SelectionRange => "selection_range",
-            Self::FoldingRange => "folding_range",
-        }
-    }
-}
-
-impl std::fmt::Display for ToolKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+spelled_enum! {
+    /// A routable MCP tool: every MCP tool that dispatches a request to a
+    /// specific LSP server via [`ToolRouter`].
+    ///
+    /// Cache-only tools (`get_cached_diagnostics`, `get_server_logs`,
+    /// `get_server_messages`) are deliberately excluded — they never reach a
+    /// client directly, so they have nothing to route.
+    ///
+    /// `CallHierarchy` covers `prepare`, `incoming_calls`, and `outgoing_calls`
+    /// as a single route: the opaque item returned by `prepare` is only
+    /// meaningful to the server that produced it, and the incoming/outgoing
+    /// handlers never call `ensure_open` themselves — they rely on `prepare`
+    /// having already synced the document to the *same* server. `TypeHierarchy`
+    /// covers `prepare_type_hierarchy`, `get_supertypes` and `get_subtypes` for
+    /// the same reason. `Rename` also covers `prepare_rename`, so the verdict
+    /// and the edit always come from the same server.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcpls_core::config::ToolKind;
+    ///
+    /// assert_eq!(ToolKind::Hover.as_str(), "hover");
+    /// assert_eq!(ToolKind::ALL.len(), 21);
+    /// ```
+    #[derive(Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    ToolKind {
+        /// `textDocument/hover`.
+        Hover => "hover",
+        /// `textDocument/definition`.
+        Definition => "definition",
+        /// `textDocument/typeDefinition`.
+        TypeDefinition => "type_definition",
+        /// `textDocument/implementation`.
+        Implementation => "implementation",
+        /// `textDocument/references`.
+        References => "references",
+        /// `textDocument/diagnostic` (pull) and the `publishDiagnostics` cache filter.
+        Diagnostics => "diagnostics",
+        /// `textDocument/rename` and `textDocument/prepareRename`.
+        Rename => "rename",
+        /// `textDocument/completion`.
+        Completions => "completions",
+        /// `textDocument/signatureHelp`.
+        SignatureHelp => "signature_help",
+        /// `textDocument/documentSymbol`.
+        DocumentSymbols => "document_symbols",
+        /// `workspace/symbol`.
+        WorkspaceSymbols => "workspace_symbols",
+        /// `textDocument/formatting`.
+        FormatDocument => "format_document",
+        /// `textDocument/codeAction`.
+        CodeActions => "code_actions",
+        /// `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`.
+        CallHierarchy => "call_hierarchy",
+        /// `textDocument/inlayHint`.
+        InlayHints => "inlay_hints",
+        /// `textDocument/declaration`.
+        Declaration => "declaration",
+        /// `textDocument/prepareTypeHierarchy`, `typeHierarchy/supertypes`, `typeHierarchy/subtypes`.
+        TypeHierarchy => "type_hierarchy",
+        /// `textDocument/documentHighlight`.
+        DocumentHighlights => "document_highlights",
+        /// `textDocument/rangeFormatting`.
+        FormatRange => "format_range",
+        /// `textDocument/selectionRange`.
+        SelectionRange => "selection_range",
+        /// `textDocument/foldingRange`.
+        FoldingRange => "folding_range",
     }
 }
 
@@ -381,6 +321,13 @@ struct LanguageRoutes {
     default: Option<ServerId>,
 }
 
+impl LanguageRoutes {
+    /// Whether some route names `id`.
+    fn names(&self, id: &ServerId) -> bool {
+        self.default.as_ref() == Some(id) || self.explicit.values().any(|routed| routed == id)
+    }
+}
+
 impl RouteTable {
     /// The table of `cfgs`, checked against the catch-all and claim rules.
     fn build<'a>(cfgs: impl Iterator<Item = &'a LspServerConfig>) -> Result<Self> {
@@ -509,6 +456,17 @@ pub enum ServerSettlement {
     Failed,
 }
 
+impl ServerSettlement {
+    /// How `id` settled once startup finished with `registered`.
+    pub(crate) fn after_startup(id: &ServerId, registered: &HashSet<ServerId>) -> Self {
+        if registered.contains(id) {
+            Self::Registered
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// The routes of one part of the workspace: which server handles which tool
 /// of each language.
 #[derive(Debug, Default, Clone)]
@@ -598,15 +556,10 @@ impl ToolRouter {
             .map(|root| Ok((root.clone(), table_at(Some(root))?)))
             .collect::<Result<Vec<_>>>()?;
 
-        // Deliberately untested (M4): asserting on `tracing` output would
-        // need a subscriber/capture dev-dependency this crate doesn't
-        // otherwise pull in. Verified by inspection instead; the `uncovered`
-        // computation itself is exercised indirectly by every `resolve`
-        // test above that checks an unclaimed tool returns `None`.
         for (language, routes) in &fallback.by_language {
             if routes.default.is_none() {
                 let uncovered: Vec<&str> = ToolKind::ALL
-                    .iter()
+                    .into_iter()
                     .filter(|t| !routes.explicit.contains_key(t))
                     .map(ToolKind::as_str)
                     .collect();
@@ -630,9 +583,8 @@ impl ToolRouter {
     /// The table for the files at `path`: that of the innermost workspace root
     /// containing it.
     pub(crate) fn table_for(&self, path: &Path) -> &RouteTable {
-        innermost_root(self.rooted.iter().map(|(root, _)| root), path)
-            .and_then(|position| self.rooted.get(position))
-            .map_or(&self.fallback, |(_, table)| table)
+        innermost_root(self.rooted.iter().map(|(root, table)| (table, root)), path)
+            .unwrap_or(&self.fallback)
     }
 
     /// Every table, always in the same order: the one for paths outside every
@@ -650,10 +602,10 @@ impl ToolRouter {
     ) -> Option<&ServerId> {
         self.tables()
             .find(|table| {
-                table.by_language.get(language_id).is_some_and(|routes| {
-                    routes.default.as_ref() == Some(id)
-                        || routes.explicit.values().any(|routed| routed == id)
-                })
+                table
+                    .by_language
+                    .get(language_id)
+                    .is_some_and(|routes| routes.names(id))
             })
             .unwrap_or(&self.fallback)
             .catch_all_for(language_id)
@@ -730,13 +682,7 @@ impl ToolRouter {
     /// [`Self::rebind`] for a finished startup: every server in `registered`
     /// is `Registered`, every other one `Failed`.
     pub fn rebind_to_registered(&mut self, registered: &HashSet<ServerId>) {
-        self.rebind(|id| {
-            if registered.contains(id) {
-                ServerSettlement::Registered
-            } else {
-                ServerSettlement::Failed
-            }
-        });
+        self.rebind(|id| ServerSettlement::after_startup(id, registered));
     }
 
     /// The configured languages with a route (explicit or catch-all) naming
@@ -746,9 +692,7 @@ impl ToolRouter {
         let mut languages: Vec<LanguageId> = self
             .tables()
             .flat_map(|table| &table.by_language)
-            .filter(|(_, routes)| {
-                routes.default.as_ref() == Some(id) || routes.explicit.values().any(|v| v == id)
-            })
+            .filter(|(_, routes)| routes.names(id))
             .map(|(language, _)| language.clone())
             .collect();
         languages.sort_unstable();
@@ -757,6 +701,9 @@ impl ToolRouter {
     }
 
     /// The catch-all server configured for `language_id`, if any.
+    ///
+    /// Answers from the table for paths outside every root: with a `per_root`
+    /// entry that is its first instance, whatever file the caller has in mind.
     #[must_use]
     pub fn catch_all_for(&self, language_id: &LanguageId) -> Option<&ServerId> {
         self.fallback.catch_all_for(language_id)
@@ -766,6 +713,9 @@ impl ToolRouter {
     ///
     /// Explicit claims win over the language's catch-all; if neither exists,
     /// returns `None`.
+    ///
+    /// Answers from the table for paths outside every root: with a `per_root`
+    /// entry that is its first instance, whatever file the caller has in mind.
     #[must_use]
     pub fn resolve(&self, language_id: &LanguageId, tool: ToolKind) -> Option<&ServerId> {
         self.fallback.resolve(language_id, tool)
@@ -859,6 +809,9 @@ impl ToolRouter {
     /// server failed to spawn, this must go back to `false` so that language
     /// reports `NoServerForLanguage` exactly as it did before per-tool
     /// routing existed, not `NoServerForTool`.
+    ///
+    /// Answers from the table for paths outside every root, not from the
+    /// instances serving one root.
     #[must_use]
     pub fn has_language(&self, language_id: &LanguageId) -> bool {
         self.fallback.has_language(language_id)
@@ -894,7 +847,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::config::{RootAssignment, ServerCommand, TimeoutSecs};
+    use crate::config::{RootAssignment, RootIndex, ServerCommand, TimeoutSecs};
     use crate::error::Error;
 
     #[test]
@@ -1405,11 +1358,8 @@ mod tests {
         assert_eq!(ToolKind::CallHierarchy.as_str(), "call_hierarchy");
         assert_eq!(ToolKind::ALL.len(), 21);
 
-        // `ALL` is a slice now, so nothing pins its element count at compile
-        // time the way `[Self; 15]` used to -- guard against duplicate or
-        // missing entries at runtime instead.
         let unique_names: std::collections::HashSet<&str> =
-            ToolKind::ALL.iter().map(ToolKind::as_str).collect();
+            ToolKind::ALL.into_iter().map(ToolKind::as_str).collect();
         assert_eq!(unique_names.len(), ToolKind::ALL.len());
     }
 
@@ -1427,7 +1377,7 @@ mod tests {
         first.name = Some(ServerId::from_static("rust#1"));
         let mut second = LspServerConfig::rust_analyzer();
         second.name = Some(ServerId::from_static("rust#2"));
-        let assignment = RootAssignment::new(roots, &[0, 1]).unwrap();
+        let assignment = RootAssignment::new(roots, &[RootIndex(0), RootIndex(1)]).unwrap();
         let scopes: Vec<InstanceScope> = InstanceScope::all(assignment).collect();
         ToolRouter::from_instances(
             [(&first, Some(&scopes[0])), (&second, Some(&scopes[1]))],

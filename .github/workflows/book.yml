@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  MDBOOK_VERSION: 0.5.2
+  MDBOOK_VERSION: 0.5.4
   MDBOOK_MERMAID_VERSION: 0.17.1
   LYCHEE_VERSION: 0.24.2
   LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a

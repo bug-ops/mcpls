@@ -1512,34 +1512,52 @@ impl Translator {
     ///
     /// Never sent in an untrusted workspace: a save makes servers such as
     /// rust-analyzer run build scripts and proc macros.
-    async fn send_did_save(&self, doc: &PreparedDocument) {
-        if matches!(self.workspace_trust, WorkspaceTrust::Untrusted(_)) {
+    pub(in crate::bridge::translator) async fn send_did_save(&self, doc: &PreparedDocument) {
+        let support = if matches!(self.workspace_trust, WorkspaceTrust::Untrusted(_)) {
+            SaveSupport::NotAdvertised
+        } else {
+            lock_std(&self.servers).save_support(doc.server_id())
+        };
+        if support == SaveSupport::NotAdvertised {
+            self.document_tracker
+                .mark_saved(doc.path(), doc.server_id());
             return;
         }
-        let support = lock_std(&self.servers).save_support(doc.server_id());
+        if let Err(error) = self.enqueue_did_save(doc, support).await {
+            debug!(path = %doc.path().display(), error = %ErrorChain(&error), "could not send didSave");
+        }
+    }
+
+    /// Enqueues the `didSave` of `doc` and records it. Waiting for room is the
+    /// only await, so a dropped call leaves the save owed, and a `didChange`
+    /// queued after it marks the document again.
+    async fn enqueue_did_save(
+        &self,
+        doc: &PreparedDocument,
+        support: SaveSupport,
+    ) -> crate::error::Result<()> {
+        let slot = doc.client().reserve_notification().await?;
         let text = match support {
-            SaveSupport::NotAdvertised => return,
-            SaveSupport::WithoutText => None,
+            SaveSupport::NotAdvertised | SaveSupport::WithoutText => None,
             SaveSupport::WithText => {
                 let Some(text) = self.document_tracker.text(doc.path()) else {
-                    return;
+                    return Ok(());
                 };
                 Some(text)
             }
         };
-        let params = DidSaveTextDocumentParams {
-            text_document: TextDocumentIdentifier {
-                uri: doc.uri().clone(),
+        let notification = LspClient::outbound_notification::<DidSaveTextDocumentNotification>(
+            DidSaveTextDocumentParams {
+                text_document: TextDocumentIdentifier {
+                    uri: doc.uri().clone(),
+                },
+                text,
             },
-            text,
-        };
-        if let Err(error) = doc
-            .client()
-            .notify_typed::<DidSaveTextDocumentNotification>(params)
-            .await
-        {
-            debug!(path = %doc.path().display(), error = %ErrorChain(&error), "disk sweep could not send didSave");
-        }
+        )?;
+        self.document_tracker
+            .mark_saved(doc.path(), doc.server_id());
+        slot.send(notification);
+        Ok(())
     }
 
     /// `path` validated as a tool call would, when that leaves it unchanged:

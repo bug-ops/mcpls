@@ -69,6 +69,18 @@ impl McpClient {
     /// - The mcpls binary cannot be found or spawned
     /// - stdin or stdout cannot be captured
     pub fn spawn_with_args(args: &[&str]) -> Result<Self> {
+        Self::spawn_with_stderr(args, Stdio::inherit())
+    }
+
+    /// [`Self::spawn_with_args`] with the mcpls log sent to `stderr`, for a
+    /// test that asserts on what mcpls decided at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The mcpls binary cannot be found or spawned
+    /// - stdin or stdout cannot be captured
+    pub fn spawn_with_stderr(args: &[&str], stderr: Stdio) -> Result<Self> {
         // Get binary path from cargo test environment.
         // CARGO_BIN_EXE_mcpls is only set for tests in the mcpls-cli crate.
         // For tests in mcpls-core, compute workspace root from CARGO_MANIFEST_DIR.
@@ -99,7 +111,7 @@ impl McpClient {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .with_context(|| {
                 format!(

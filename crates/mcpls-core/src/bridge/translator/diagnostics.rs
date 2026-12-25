@@ -1,11 +1,14 @@
 //! Diagnostics pull/push merging, cache-derived diagnostics, and server
 //! log/message retrieval.
 
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lsp_types::{DocumentDiagnosticParams, Uri};
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::availability::{DiagnosticsAnswer, DiagnosticsAvailability, DiagnosticsOrigin};
 use super::dto::{
@@ -24,14 +27,15 @@ use crate::bridge::notifications::{
     BoundedDiagnostics, ChangeOutcome, LogLevel, PullStamp, PullWrite, ReportedSeverity,
     SlotChange, SnapshotBefore, VersionCheck, message_as_str, reported_code,
 };
+use crate::bridge::state::TextStamp;
 use crate::bridge::{
     ClientPath, DiagnosticInfo, DiagnosticSources, DiagnosticsKey, DocumentTracker,
     NotificationCache, WorkspacePath, WorkspaceRoots, path_to_uri,
 };
 use crate::config::{ServerId, ToolKind};
-use crate::error::{Error, ErrorChain, Result};
+use crate::error::{BackgroundTask, Error, ErrorChain, Result};
 use crate::lsp::{BoundedUri, ConnectionId, UnclassifiedError};
-use crate::util::{lock_std, run_detached, truncate_str};
+use crate::util::{escape_control, lock_std, on_blocking_pool, run_detached, truncate_str};
 
 mod sweep;
 #[cfg(test)]
@@ -427,6 +431,10 @@ impl Translator {
         let doc = self
             .prepare_document_for_path(path, ToolKind::Diagnostics)
             .await?;
+        // A server checks the file against the others it has open.
+        self.prune_vanished_documents().await;
+        self.refresh_for_request(doc.server_id(), doc.client())
+            .await;
         let (server_id, uri) = (doc.server_id(), doc.uri());
         let ctx = self.encoding_ctx(server_id);
         let PullRound {
@@ -774,6 +782,7 @@ impl Translator {
     /// The cache is locked once for the list of files and once per file, so the
     /// diagnostics pump is never held up for the whole cache.
     pub(crate) async fn handle_workspace_diagnostics(
+        &self,
         cache: &Mutex<NotificationCache>,
         workspace_roots: &WorkspaceRoots,
         min_severity: ReportedSeverity,
@@ -786,7 +795,10 @@ impl Translator {
         let mut files = Vec::new();
         let mut totals = SeverityCounts::default();
         for uri in uris {
-            let sources = cache.lock().await.diagnostic_sources(&uri);
+            let (sources, reported) = {
+                let cache = cache.lock().await;
+                (cache.diagnostic_sources(&uri), cache.oldest_report(&uri))
+            };
             let Some(info) = sources.merge() else {
                 continue;
             };
@@ -799,21 +811,37 @@ impl Translator {
             if counts.is_zero() {
                 continue;
             }
+            let Some(path) = workspace_roots.publication_path(&uri) else {
+                debug!(
+                    uri = %escape_control(uri.as_ref()),
+                    "skipped the diagnostics of a URI without a file path"
+                );
+                continue;
+            };
             totals.add(counts);
-            let file_path = workspace_roots.publication_path(&uri).map_or_else(
-                || uri.as_ref().to_owned(),
-                |path| path.to_string_lossy().into_owned(),
-            );
-            files.push(FileDiagnosticCounts { file_path, counts });
+            files.push(CountedFile {
+                entry: FileDiagnosticCounts {
+                    file_path: path.to_string_lossy().into_owned(),
+                    counts,
+                    stale: false,
+                },
+                on_disk: reported.map(|reported| Reported {
+                    at: reported,
+                    stamp: self.document_tracker.text_stamp(&path),
+                    path,
+                }),
+            });
         }
         files.sort_unstable_by(|a, b| {
-            b.counts
+            b.entry
+                .counts
                 .error
-                .cmp(&a.counts.error)
-                .then_with(|| a.file_path.cmp(&b.file_path))
+                .cmp(&a.entry.counts.error)
+                .then_with(|| a.entry.file_path.cmp(&b.entry.file_path))
         });
         let total_files = files.len();
         files.truncate(limit.min(MAX_DIAGNOSTIC_FILES));
+        let files = mark_stale(files).await;
         WorkspaceDiagnosticsResult {
             truncated: files.len() < total_files,
             files,
@@ -862,18 +890,80 @@ impl Translator {
 
     /// Handle server messages request: the newest `limit` messages, oldest
     /// first; only those of `server` when it is given.
-    ///
-    /// # Errors
-    ///
-    /// This method does not return errors.
+    #[must_use]
     pub fn handle_server_messages(
         cache: &NotificationCache,
         limit: usize,
         server: Option<&ServerId>,
-    ) -> Result<ServerMessagesResult> {
+    ) -> ServerMessagesResult {
         let messages = newest(&cache.messages(server), limit);
-        Ok(ServerMessagesResult { messages })
+        ServerMessagesResult { messages }
     }
+}
+
+/// One file's counts, with what tells whether they are out of date.
+struct CountedFile {
+    entry: FileDiagnosticCounts,
+    /// `None` when no stored report says when the file was counted.
+    on_disk: Option<Reported>,
+}
+
+/// A counted file and its oldest counted report.
+struct Reported {
+    path: PathBuf,
+    /// When the report was stored.
+    at: SystemTime,
+    /// The open document's text, for a file mcpls has open.
+    stamp: Option<TextStamp>,
+}
+
+impl Reported {
+    /// Whether the file's content may have changed since the report: it is
+    /// gone, or was written later with no open document showing that only its
+    /// time changed.
+    ///
+    /// Stats the file, so it runs on the blocking pool.
+    fn is_outdated(&self) -> bool {
+        let meta = match std::fs::metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(error) => {
+                return matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                );
+            }
+        };
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        modified > self.at
+            && !self.stamp.is_some_and(|stamp| {
+                stamp.since <= self.at
+                    && stamp
+                        .disk
+                        .is_some_and(|disk| disk.mtime == Some(modified) && disk.size == meta.len())
+            })
+    }
+}
+
+/// Marks each entry whose file is gone or was written after its report was
+/// stored.
+async fn mark_stale(files: Vec<CountedFile>) -> Vec<FileDiagnosticCounts> {
+    let unmarked: Vec<_> = files.iter().map(|file| file.entry.clone()).collect();
+    on_blocking_pool(BackgroundTask::StaleDocumentCheck, move || {
+        files
+            .into_iter()
+            .map(|CountedFile { mut entry, on_disk }| {
+                entry.stale = on_disk.is_some_and(|reported| reported.is_outdated());
+                entry
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|error| {
+        warn!(error = %ErrorChain(&error), "checking for changed files failed");
+        unmarked
+    })
 }
 
 /// The last `limit` of `entries`, which are ordered oldest first.
@@ -1021,17 +1111,13 @@ mod tests {
         }
 
         // Test limit
-        let result = Translator::handle_server_messages(&cache, 5, None);
-        assert!(result.is_ok());
-        let messages = result.unwrap();
+        let messages = Translator::handle_server_messages(&cache, 5, None);
         assert_eq!(messages.messages.len(), 5);
         assert_eq!(messages.messages[0].message, "message 5");
         assert_eq!(messages.messages[4].message, "message 9");
 
         // Test limit larger than available
-        let result = Translator::handle_server_messages(&cache, 100, None);
-        assert!(result.is_ok());
-        let messages = result.unwrap();
+        let messages = Translator::handle_server_messages(&cache, 100, None);
         assert_eq!(messages.messages.len(), 10);
     }
 
@@ -1397,9 +1483,7 @@ mod tests {
         }
 
         let logs = Translator::handle_server_logs(&cache, 3, None, None).logs;
-        let messages = Translator::handle_server_messages(&cache, 3, None)
-            .unwrap()
-            .messages;
+        let messages = Translator::handle_server_messages(&cache, 3, None).messages;
 
         let expected = ["quiet 2", "chatty 0", "chatty 1"];
         let logs: Vec<_> = logs.iter().map(|log| log.message.as_str()).collect();
@@ -1561,9 +1645,7 @@ mod tests {
     fn test_handle_server_messages_empty() {
         let cache = NotificationCache::new();
 
-        let result = Translator::handle_server_messages(&cache, 10, None);
-        assert!(result.is_ok());
-        let messages = result.unwrap();
+        let messages = Translator::handle_server_messages(&cache, 10, None);
         assert_eq!(messages.messages.len(), 0);
     }
 
@@ -1592,9 +1674,7 @@ mod tests {
             "log".to_string(),
         );
 
-        let result = Translator::handle_server_messages(&cache, 10, None);
-        assert!(result.is_ok());
-        let messages = result.unwrap();
+        let messages = Translator::handle_server_messages(&cache, 10, None);
         assert_eq!(messages.messages.len(), 4);
         assert_eq!(messages.messages[0].message, "error");
         assert_eq!(messages.messages[1].message, "warning");
@@ -1622,9 +1702,7 @@ mod tests {
             "test".to_string(),
         );
 
-        let result = Translator::handle_server_messages(&cache, 0, None);
-        assert!(result.is_ok());
-        let messages = result.unwrap();
+        let messages = Translator::handle_server_messages(&cache, 0, None);
         assert_eq!(messages.messages.len(), 0);
     }
 
@@ -1992,13 +2070,10 @@ mod tests {
         min_severity: ReportedSeverity,
         limit: usize,
     ) -> WorkspaceDiagnosticsResult {
-        Translator::handle_workspace_diagnostics(
-            cache,
-            &WorkspaceRoots::default(),
-            min_severity,
-            limit,
-        )
-        .await
+        Translator::builder()
+            .build()
+            .handle_workspace_diagnostics(cache, &WorkspaceRoots::default(), min_severity, limit)
+            .await
     }
 
     #[tokio::test]
@@ -2055,6 +2130,51 @@ mod tests {
         assert_eq!(errors.totals.error, 3);
         assert_eq!(errors.totals.warning, 0);
         assert_eq!((errors.total_files, errors.truncated), (2, true));
+    }
+
+    /// #1162: a fixed error stays counted until the server reports again, so
+    /// the entry says the file moved on, or is gone.
+    #[tokio::test]
+    async fn test_workspace_diagnostics_marks_a_file_changed_after_its_report() {
+        let dir = TempDir::new().unwrap();
+        let server = ServerId::from_static("rust");
+        let mut cache = NotificationCache::new();
+        for name in ["edited.rs", "gone.rs", "kept.rs"] {
+            let path = dir.path().join(name);
+            if name != "gone.rs" {
+                fs::write(&path, "content").unwrap();
+            }
+            cache.store_diagnostics(
+                &server,
+                &path_to_uri(&path).unwrap(),
+                None,
+                vec![severity_diagnostic(0, None)],
+            );
+        }
+        let later = SystemTime::now() + Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join("edited.rs"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+
+        let result = workspace_counts(&Mutex::new(cache), ReportedSeverity::Hint, 50).await;
+
+        let stale: Vec<_> = result
+            .files
+            .iter()
+            .map(|file| (file.file_path.clone(), file.stale))
+            .collect();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            stale,
+            [
+                (path("edited.rs"), true),
+                (path("gone.rs"), true),
+                (path("kept.rs"), false)
+            ]
+        );
     }
 
     /// The counts are those of the merged view, so a problem that was both

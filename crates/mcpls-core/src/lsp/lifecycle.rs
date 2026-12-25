@@ -1881,12 +1881,15 @@ pub enum ReferencesQuirk {
 }
 
 impl ReferencesQuirk {
-    /// The name the native TypeScript server reports.
-    const NATIVE_TYPESCRIPT: &str = "typescript-go";
+    /// The names the native TypeScript server reports: `typescript-go` up to
+    /// 7.0, `typescript` since 7.1 (#1163).
+    const NATIVE_TYPESCRIPT: [&str; 2] = ["typescript-go", "typescript"];
 
     fn from_server_info(info: Option<&lsp_types::ServerInfo>) -> Self {
         match info {
-            Some(info) if info.name == Self::NATIVE_TYPESCRIPT => Self::DeclarationsAsReferences,
+            Some(info) if Self::NATIVE_TYPESCRIPT.contains(&info.name.as_str()) => {
+                Self::DeclarationsAsReferences
+            }
             _ => Self::Standard,
         }
     }
@@ -3480,13 +3483,17 @@ sleep 5
             init_task.await.unwrap().unwrap();
         }
 
-        /// #973/#1016: the reported server name decides the references quirk,
-        /// and writing `initialized` anchors the cold window.
+        /// #973/#1016/#1163: the reported server name decides the references
+        /// quirk, and writing `initialized` anchors the cold window.
         #[tokio::test]
         async fn test_initialize_records_the_references_quirk_and_the_cold_anchor() {
             for (info, expected) in [
                 (
-                    serde_json::json!({"name": "typescript-go"}),
+                    serde_json::json!({"name": "typescript-go", "version": "7.0.2"}),
+                    ReferencesQuirk::DeclarationsAsReferences,
+                ),
+                (
+                    serde_json::json!({"name": "typescript", "version": "7.1.2"}),
                     ReferencesQuirk::DeclarationsAsReferences,
                 ),
                 (
@@ -4032,7 +4039,11 @@ sleep 5
             let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
             let roots: Vec<PathBuf> = dirs.iter().map(canonical_root).collect();
             // Roots 1 and 2 hold the project; root 0 falls to the first instance.
-            let assignment = crate::config::RootAssignment::new(&roots, &[1, 2]).unwrap();
+            let assignment = crate::config::RootAssignment::new(
+                &roots,
+                &[crate::config::RootIndex(1), crate::config::RootIndex(2)],
+            )
+            .unwrap();
             let first = crate::config::InstanceScope::all(assignment)
                 .next()
                 .unwrap();

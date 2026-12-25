@@ -95,7 +95,7 @@ While a tracked file has a subscriber, mcpls checks it against the disk every tw
 
 Two things extend the sweep beyond the subscribed file itself:
 
-- **Saves.** When a changed file's server advertises `textDocument/didSave` support (`textDocumentSync.save`), mcpls sends it one `didSave` after the resynchronization, so servers that analyze on save, such as rust-analyzer's flycheck, produce fresh diagnostics. The notification is sent once per change, and a file reopened after eviction gets one too.
+- **Saves.** When a changed file's server advertises `textDocument/didSave` support (`textDocumentSync.save`), mcpls sends it one `didSave` after the resynchronization, so servers that analyze on save, such as rust-analyzer's flycheck, produce fresh diagnostics. The sweep sends it once per change, and a file reopened after eviction gets one too. `get_workspace_diagnostics` also sends it, with or without a subscription, for open documents changed since their last save.
 - **Other files.** An edit to any tracked file of the same server can change the diagnostics of a subscribed file. The sweep therefore watches up to the 256 most recently used tracked files that nobody subscribes to, and re-pulls the subscribed files when one of them changed.
 
 A pull that does not answer in time does not hold up the other files: it moves to the background and the sweep keeps going. In an [untrusted workspace](untrusted-mode.md) mcpls sends no `didSave`, because it makes servers run build scripts; the resynchronization and the pulls still happen.

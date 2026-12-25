@@ -580,13 +580,6 @@ settled_lists!(
     lsp_types::TypeHierarchySubtypesRequest,
 );
 
-/// How long after `initialized` a server may still be enumerating its project
-/// without saying so, so the first settled request is held back (#1016).
-///
-/// Measured through mcpls: pyright sends no `$/progress` and finishes
-/// enumeration at most 0.75 s after `initialized` (warm file system cache).
-pub(super) const COLD_WINDOW: Duration = Duration::from_secs(2);
-
 /// Whether a settled request got an answer its load state vouches for.
 ///
 /// Ordered so that [`Ord::max`] of two keeps the worse.
@@ -847,6 +840,41 @@ impl Translator {
         Ok(Positioned { result, ctx, doc })
     }
 
+    /// As [`Self::position_request_settled`], for a tool whose result cannot
+    /// say that it is partial.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::position_request_settled`], and
+    /// [`Error::WorkspaceIndexing`] when the answer cannot be vouched for.
+    pub(super) async fn position_request_vouched<R>(
+        &self,
+        file_path: &ClientPath,
+        position: Position,
+        indexing_gate: IndexingGate,
+        extra: <R::Params as FromPosition>::Extra,
+    ) -> Result<Positioned<R::Result>>
+    where
+        R: SettledRequest,
+        R::Params: FromPosition + Clone,
+    {
+        let started = Instant::now();
+        let Positioned {
+            result: Settled { result, settlement },
+            ctx,
+            doc,
+        } = self
+            .position_request_settled::<R>(file_path, position, indexing_gate, extra)
+            .await?;
+        match settlement {
+            Settlement::Settled => Ok(Positioned { result, ctx, doc }),
+            Settlement::Unsettled => Err(Error::WorkspaceIndexing {
+                server_id: doc.server_id().clone(),
+                elapsed_secs: started.elapsed().as_secs(),
+            }),
+        }
+    }
+
     /// Sends `params` and answers only once the server's load state vouches for
     /// the answer.
     ///
@@ -908,6 +936,22 @@ impl Translator {
             (Settlement::Unsettled, Unsettled::Fail) => Err(still_indexing()),
             _ => Ok(Settled { result, settlement }),
         }
+    }
+
+    /// Waits, until `deadline`, for a server about to be asked for symbols to
+    /// know its files; returns `false` when it still may not.
+    ///
+    /// A server whose indexing policy is disabled is not waited for.
+    pub(super) async fn wait_for_enumeration(
+        &self,
+        server_id: &ServerId,
+        client: &LspClient,
+        deadline: Instant,
+    ) -> bool {
+        !self.settles(server_id).await
+            || self
+                .wait_out_cold_window(client.load_window(), Instant::now(), deadline)
+                .await
     }
 
     /// Waits until the server is warm or `deadline`; returns whether it is.
@@ -1416,7 +1460,8 @@ mod settled_tests {
     use super::super::testing::{checked_hierarchy_item, pos, translator_with_capabilities};
     use super::*;
     use crate::bridge::{
-        IndexingPolicy, LocationContext, NewName, NotificationCache, apply_lifecycle_notification,
+        COLD_WINDOW, IndexingPolicy, LocationContext, NewName, NotificationCache,
+        apply_lifecycle_notification,
     };
     use crate::config::{IndexingReadyTimeoutSecs, ServerId, ToolKind};
     use crate::lsp::LspNotification;
@@ -1534,8 +1579,10 @@ mod settled_tests {
             "start": {"line": 0, "character": 0},
             "end": {"line": 0, "character": 2},
         });
-        if method == "textDocument/references" {
+        if method == "textDocument/references" || method == "textDocument/definition" {
             Value::Array(vec![json!({"uri": uri, "range": range}); size])
+        } else if method == "textDocument/hover" {
+            json!({"contents": {"kind": "markdown", "value": "x".repeat(size)}})
         } else if method == "callHierarchy/incomingCalls" {
             let from = hierarchy_item_json(uri);
             Value::Array(vec![json!({"from": from, "fromRanges": [range]}); size])
@@ -1606,6 +1653,8 @@ mod settled_tests {
 
     fn caps() -> lsp_types::ServerCapabilities {
         lsp_types::ServerCapabilities {
+            definition_provider: Some(lsp_types::DefinitionProvider::Bool(true)),
+            hover_provider: Some(lsp_types::HoverProvider::Bool(true)),
             references_provider: Some(lsp_types::ReferencesProvider::Bool(true)),
             rename_provider: Some(lsp_types::RenameProvider::Bool(true)),
             call_hierarchy_provider: Some(lsp_types::CallHierarchyProvider::Bool(true)),
@@ -1656,6 +1705,24 @@ mod settled_tests {
             Ok(result.result.result.locations.len())
         }
 
+        async fn definition(&self) -> Result<usize> {
+            let handled = self.translator.handle_definition(
+                client_path(self.path.clone()),
+                pos(1, 4),
+                LocationContext::None,
+            );
+            let result = timeout(Duration::from_secs(30), handled).await.unwrap()?;
+            Ok(result.locations.len())
+        }
+
+        async fn hover(&self) -> Result<String> {
+            let handled = self
+                .translator
+                .handle_hover(client_path(self.path.clone()), pos(1, 4));
+            let result = timeout(Duration::from_secs(30), handled).await.unwrap()?;
+            Ok(result.contents)
+        }
+
         /// The references found and whether the result was flagged.
         async fn flagged_references(&self) -> (usize, bool) {
             let handled = self.translator.handle_references(
@@ -1701,6 +1768,42 @@ mod settled_tests {
         fn requests(&self) -> usize {
             self.requests.load(Ordering::SeqCst)
         }
+    }
+
+    /// #1151: typescript-language-server begins to load on `didOpen` and
+    /// answers the request before it has read the project.
+    #[tokio::test]
+    async fn a_definition_answered_during_a_load_begun_on_open_is_asked_again() {
+        let first = Step {
+            after: &[("open", "end")],
+            ..quiet(1)
+        };
+        let fixture = fixture_loading_on_open(&[("open", "begin")], vec![first, quiet(2)]);
+
+        assert_eq!(fixture.definition().await.unwrap(), 2);
+        assert_eq!(fixture.requests(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_definition_during_a_load_outlasting_the_wait_is_an_error() {
+        let fixture = fixture_loading_on_open(STUCK, vec![quiet(1)]);
+
+        assert_matches!(
+            fixture.definition().await,
+            Err(Error::WorkspaceIndexing { .. })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hover_answered_during_a_load_begun_on_open_is_asked_again() {
+        let first = Step {
+            after: &[("open", "end")],
+            ..quiet(1)
+        };
+        let fixture = fixture_loading_on_open(&[("open", "begin")], vec![first, quiet(2)]);
+
+        assert_eq!(fixture.hover().await.unwrap(), "xx");
+        assert_eq!(fixture.requests(), 2);
     }
 
     #[tokio::test]

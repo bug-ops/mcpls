@@ -16,8 +16,8 @@ use tracing::{info, warn};
 use crate::bridge::WorkspaceRoots;
 use crate::config::{
     BuiltinServer, EnvKey, EnvValue, HostOs, InstanceScope, InvalidServerCommand, LspServerConfig,
-    MAX_INSTANCES_PER_ENTRY, MarkerScan, RootAssignment, RootConsent, RootUri, ServerCommand,
-    ServerConfig, ServerId, WorkspaceTrust, login_home_dir,
+    MAX_INSTANCES_PER_ENTRY, MarkerScan, RootAssignment, RootConsent, RootUri, ServerAllowlist,
+    ServerCommand, ServerConfig, ServerId, WorkspaceTrust, login_home_dir,
 };
 use crate::error::{
     EchoedPath, HomeVariable, LauncherRefusal, ResolvedItem, ServerSpawnFailure, StartupFailure,
@@ -84,7 +84,12 @@ pub fn entries(
 }
 
 /// The routing view of a refused server.
-pub type RefusedConfig = (LspServerConfig, Option<InstanceScope>);
+pub struct RefusedConfig {
+    /// The entry as configured, which routes still name.
+    pub config: LspServerConfig,
+    /// The roots the refused instance would have served, for a `per_root` one.
+    pub scope: Option<InstanceScope>,
+}
 
 impl StartPlan {
     /// Splits the plan into the admitted servers, the configs of the refused
@@ -101,7 +106,13 @@ impl StartPlan {
         let (configs, failures) = self
             .refused
             .into_iter()
-            .map(|refused| ((refused.config, refused.scope), refused.failure))
+            .map(|refused| {
+                let config = RefusedConfig {
+                    config: refused.config,
+                    scope: refused.scope,
+                };
+                (config, refused.failure)
+            })
             .unzip();
         (self.admitted, configs, failures)
     }
@@ -110,10 +121,10 @@ impl StartPlan {
 /// Refuses `configured` unless the user allowed it, as configured and before
 /// any TypeScript selection.
 fn allowlist_refusal(
-    trust: &WorkspaceTrust,
+    allowlist: &ServerAllowlist,
     configured: &LspServerConfig,
 ) -> Option<UntrustedRefusal> {
-    (!trust.allows(&configured.id())).then(|| UntrustedRefusal::NotAllowed {
+    (!allowlist.contains(&configured.id())).then(|| UntrustedRefusal::NotAllowed {
         builtin: BuiltinServer::ALL
             .into_iter()
             .find(|builtin| builtin.matches_command(configured.command.as_str())),
@@ -439,7 +450,7 @@ pub fn plan_server_starts(
             continue;
         }
 
-        match choose(config, lsp_config, roots, &mode) {
+        match choose(lsp_config, roots, &mode) {
             Ok(entry) => chosen.push(entry),
             Err((command, refusal)) => {
                 plan.refused
@@ -461,7 +472,7 @@ pub fn plan_server_starts(
             .filter(|_| entry.substituted_ty && entry.configured.name.is_none())
             .unwrap_or_else(|| entry.configured.id());
         let instances = instances_of(&entry, &base, roots, &markers);
-        log_root_consent(&config.workspace_trust, &entry, &instances, roots);
+        log_root_consent(&mode, &entry, &instances, roots);
         context.admit_entry(&entry, instances, &mut plan);
     }
     plan
@@ -469,9 +480,11 @@ pub fn plan_server_starts(
 
 /// Whether a plan runs servers as configured or vets them for an untrusted
 /// workspace.
-enum PlanMode {
+enum PlanMode<'a> {
     Trusted,
     Untrusted {
+        /// The servers the user allowed.
+        allowlist: &'a ServerAllowlist,
         /// The directories no executable or working directory may lie in.
         boundary: WorkspaceRoots,
         /// The login home directory, when known.
@@ -479,17 +492,17 @@ enum PlanMode {
     },
 }
 
-impl PlanMode {
-    fn of(config: &ServerConfig, roots: &WorkspaceRoots) -> Self {
-        if matches!(config.workspace_trust, WorkspaceTrust::Untrusted(_)) {
-            let login_home = login_home_dir();
-            let boundary = roots.untrusted_boundary(&config.workspace.roots, login_home.as_deref());
-            Self::Untrusted {
-                boundary,
-                login_home,
-            }
-        } else {
-            Self::Trusted
+impl<'a> PlanMode<'a> {
+    fn of(config: &'a ServerConfig, roots: &WorkspaceRoots) -> Self {
+        let WorkspaceTrust::Untrusted(allowlist) = &config.workspace_trust else {
+            return Self::Trusted;
+        };
+        let login_home = login_home_dir();
+        let boundary = roots.untrusted_boundary(&config.workspace.roots, login_home.as_deref());
+        Self::Untrusted {
+            allowlist,
+            boundary,
+            login_home,
         }
     }
 }
@@ -506,19 +519,15 @@ struct ChosenEntry<'a> {
 /// Checks the entry against the allowlist and its launcher, then chooses the
 /// server it runs.
 fn choose<'a>(
-    config: &ServerConfig,
     configured: &'a LspServerConfig,
     roots: &WorkspaceRoots,
-    mode: &PlanMode,
+    mode: &PlanMode<'_>,
 ) -> Result<ChosenEntry<'a>, (ServerCommand, UntrustedRefusal)> {
-    let named = |refusal| (configured.command.server_command().clone(), refusal);
-    if let Some(refusal) = allowlist_refusal(&config.workspace_trust, configured) {
-        return Err(named(refusal));
-    }
-    if matches!(mode, PlanMode::Untrusted { .. })
-        && let Some(refusal) = launcher_refusal(configured)
+    if let PlanMode::Untrusted { allowlist, .. } = mode
+        && let Some(refusal) =
+            allowlist_refusal(allowlist, configured).or_else(|| launcher_refusal(configured))
     {
-        return Err(named(refusal));
+        return Err((configured.command.server_command().clone(), refusal));
     }
     let ty = ty_fallback::select_ty(configured, roots, process_env);
     let substituted_ty = ty.is_some();
@@ -607,12 +616,12 @@ fn instances_of(
 
 /// Says which roots a consented entry is given `rootUri` for.
 fn log_root_consent(
-    trust: &WorkspaceTrust,
+    mode: &PlanMode<'_>,
     entry: &ChosenEntry<'_>,
     instances: &[Instance],
     roots: &WorkspaceRoots,
 ) {
-    let WorkspaceTrust::Untrusted(allowlist) = trust else {
+    let PlanMode::Untrusted { allowlist, .. } = mode else {
         return;
     };
     let id = entry.configured.id();
@@ -643,7 +652,7 @@ fn log_root_consent(
 struct VetContext<'a> {
     config: &'a ServerConfig,
     roots: &'a WorkspaceRoots,
-    mode: &'a PlanMode,
+    mode: &'a PlanMode<'a>,
     redactions: &'a Arc<Redactions>,
 }
 
@@ -706,6 +715,7 @@ impl VetContext<'_> {
         let (effective, working_dir, trust) = match self.mode {
             PlanMode::Trusted => (instance, ChildWorkingDir::Inherit, SpawnTrust::Trusted),
             PlanMode::Untrusted {
+                allowlist,
                 boundary,
                 login_home,
             } => {
@@ -715,12 +725,7 @@ impl VetContext<'_> {
                         .map_err(configured)?;
                 let working_dir =
                     untrusted_working_dir(boundary, login_home).map_err(configured)?;
-                let consent = match &self.config.workspace_trust {
-                    WorkspaceTrust::Untrusted(allowlist) => {
-                        allowlist.root_consent(&lsp_config.id())
-                    }
-                    WorkspaceTrust::Trusted => RootConsent::Withhold,
-                };
+                let consent = allowlist.root_consent(&lsp_config.id());
                 let vetting = UntrustedVetting::new(
                     boundary.clone(),
                     configured_command.clone(),
@@ -3201,7 +3206,7 @@ mod plan_tests {
             assert_eq!(
                 refused
                     .iter()
-                    .map(|(config, _)| config.id())
+                    .map(|refused| refused.config.id())
                     .collect::<Vec<_>>(),
                 [ServerId::from_static("go")]
             );
@@ -3298,7 +3303,7 @@ mod refusal_spawn_tests {
             admitted
                 .iter()
                 .map(ServerInitConfig::server_config)
-                .chain(refused.iter().map(|(config, _)| config)),
+                .chain(refused.iter().map(|refused| &refused.config)),
         )
         .unwrap();
         let cancel = CancellationToken::new();

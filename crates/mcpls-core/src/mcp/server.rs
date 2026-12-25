@@ -878,11 +878,8 @@ impl McplsServer {
         self.addressed(
             target,
             AddressableTool::Definition,
-            |file_path, position| async move {
-                translator
-                    .handle_definition(file_path, position, context)
-                    .await
-                    .map(|result| self.in_location_format(result))
+            |file_path, position| {
+                self.located(translator.handle_definition(file_path, position, context))
             },
         )
         .await
@@ -1391,7 +1388,7 @@ impl McplsServer {
 
     /// Count the cached diagnostics of every file.
     #[tool(
-        description = "Error, warning, information and hint counts per file over the whole workspace, most errors first. Starts no server; only published diagnostics count, so a missing file is not proven clean and `evicted: true` means some were dropped.{{?get_cached_diagnostics}} `{{get_cached_diagnostics}}` gives a file's messages.{{/}}",
+        description = "Error, warning, information and hint counts per file over the whole workspace, most errors first. Starts no server; only published diagnostics count, so a missing file is not proven clean, `stale: true` marks old counts and `evicted: true` means some were dropped.{{?get_cached_diagnostics}} `{{get_cached_diagnostics}}` gives a file's messages.{{/}}",
         title = "Workspace Diagnostics"
     )]
     async fn get_workspace_diagnostics(
@@ -1401,13 +1398,17 @@ impl McplsServer {
             limit,
         }): Parameters<WorkspaceDiagnosticsParams>,
     ) -> Result<Json<WorkspaceDiagnosticsResult>, McpError> {
-        self.structured_result(Ok(Translator::handle_workspace_diagnostics(
-            &self.context.notification_cache,
-            &self.context.workspace_roots,
-            min_severity,
-            limit,
-        )
-        .await))
+        self.context.translator.refresh_all_open_documents().await;
+        self.structured_result(Ok(self
+            .context
+            .translator
+            .handle_workspace_diagnostics(
+                &self.context.notification_cache,
+                &self.context.workspace_roots,
+                min_severity,
+                limit,
+            )
+            .await))
     }
 
     /// Get recent LSP server log messages.
@@ -1446,7 +1447,11 @@ impl McplsServer {
         let server = self.parse_server_filter(server.as_deref())?;
         self.structured_result({
             let cache = self.context.notification_cache.lock().await;
-            Translator::handle_server_messages(&cache, limit, server.as_ref())
+            Ok(Translator::handle_server_messages(
+                &cache,
+                limit,
+                server.as_ref(),
+            ))
         })
     }
 
@@ -1485,11 +1490,8 @@ impl McplsServer {
         self.addressed(
             target,
             AddressableTool::Implementation,
-            |file_path, position| async move {
-                translator
-                    .handle_implementation(file_path, position, context)
-                    .await
-                    .map(|result| self.in_location_format(result))
+            |file_path, position| {
+                self.located(translator.handle_implementation(file_path, position, context))
             },
         )
         .await
@@ -1508,11 +1510,8 @@ impl McplsServer {
         self.addressed(
             target,
             AddressableTool::TypeDefinition,
-            |file_path, position| async move {
-                translator
-                    .handle_type_definition(file_path, position, context)
-                    .await
-                    .map(|result| self.in_location_format(result))
+            |file_path, position| {
+                self.located(translator.handle_type_definition(file_path, position, context))
             },
         )
         .await
@@ -1536,12 +1535,13 @@ impl McplsServer {
         }): Parameters<DeclarationParams>,
     ) -> Result<Json<LocationsResult>, McpError> {
         let file_path = parse_client_path(file_path)?;
-        let found = self
-            .context
-            .translator
-            .handle_declaration(file_path, parse_position(line, character)?, context)
-            .await;
-        self.structured_result(found.map(|result| self.in_location_format(result)))
+        let position = parse_position(line, character)?;
+        let found = self.located(
+            self.context
+                .translator
+                .handle_declaration(file_path, position, context),
+        );
+        self.structured_result(found.await)
     }
 
     /// Restart LSP servers.
@@ -1642,6 +1642,14 @@ impl McplsServer {
             result.relativize(&self.context.workspace_roots);
         }
         result
+    }
+
+    /// The locations of `found` in the configured location format.
+    async fn located(
+        &self,
+        found: impl Future<Output = crate::error::Result<LocationsResult>>,
+    ) -> crate::error::Result<LocationsResult> {
+        found.await.map(|result| self.in_location_format(result))
     }
 
     /// [`DiagnosticsResourceUri::resolve`] on the blocking pool, so a slow
@@ -4046,6 +4054,43 @@ mod tests {
             result.0.signals.push_notifications_degraded,
             "the post-pull sample must catch a push degradation marked mid-pull"
         );
+    }
+
+    /// #1162: the tool resyncs open documents before it counts, so a server
+    /// hears of an edit and can report on it.
+    #[tokio::test]
+    async fn test_get_workspace_diagnostics_resyncs_edited_documents_first() {
+        use tokio::io::BufReader;
+
+        use crate::test_lsp::read_framed_message;
+
+        let mut fx = diagnostics_fixture();
+        let call = {
+            let server = Arc::clone(&fx.server);
+            let params = Parameters(DiagnosticsParams {
+                file_path: PathBuf::from(fx.path.to_string_lossy().into_owned()),
+                context: ResultContext::None,
+            });
+            tokio::spawn(async move { server.get_diagnostics(params).await })
+        };
+        serve_empty_pull(&mut fx.fake, async {}).await;
+        call.await.unwrap().unwrap();
+        let mut wire = BufReader::new(&mut fx.fake.write_stdout);
+        std::fs::write(&fx.path, "fn main() { edited() }").unwrap();
+
+        let params = serde_json::from_value(serde_json::json!({})).unwrap();
+        fx.server
+            .get_workspace_diagnostics(Parameters(params))
+            .await
+            .unwrap();
+        let changed = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_framed_message(&mut wire),
+        )
+        .await
+        .expect("the change is sent");
+
+        assert_eq!(changed["method"], "textDocument/didChange");
     }
 
     /// Serialized output of the three diagnostics readers for the fixture's file.

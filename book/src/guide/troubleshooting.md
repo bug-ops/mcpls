@@ -128,7 +128,7 @@ The server was loading, or mcpls could not tell that it had finished, so the lis
 
 ### Queries wait after restart_server
 
-After a restart or an automatic respawn, mcpls treats a server that reported readiness before as loading again until its replacement reports ready, or until `indexing_ready_timeout_seconds` passes. This prevents answers from an empty index. Retry after the `-32050` or `-32051` error, lower the timeout, or exempt the server from gating:
+After a restart or an automatic respawn, mcpls treats a server that reported readiness before as loading again until its replacement reports ready, or until `indexing_ready_timeout_seconds` passes. A server that reports by `$/progress` starts its load only when a file is opened, so it is waited for only for 2 seconds. This prevents answers from an empty index. Retry after the `-32050` or `-32051` error, lower the timeout, or exempt the server from gating:
 
 ```toml
 [[lsp_servers]]

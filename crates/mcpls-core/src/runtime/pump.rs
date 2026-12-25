@@ -751,7 +751,7 @@ mod pump_tests {
     use super::*;
     use crate::bridge::resources::DiagnosticsResourceUri;
     use crate::bridge::{IndexingState, Translator};
-    use crate::config::{LanguageId, RootAssignment};
+    use crate::config::{LanguageId, RootAssignment, RootIndex};
     use crate::runtime::startup::publish_startup_failures;
     use crate::{Error, ProjectConfigStatus, config, mcp};
 
@@ -988,7 +988,7 @@ mod pump_tests {
             [outer.clone(), inner.clone()],
             [inner.clone(), outer.clone()],
         ] {
-            let assignment = RootAssignment::new(&roots, &[0, 1]).unwrap();
+            let assignment = RootAssignment::new(&roots, &[RootIndex(0), RootIndex(1)]).unwrap();
             let ids = ["php#1", "php#2"].map(ServerId::from_static);
             let scopes = ids
                 .iter()

@@ -88,20 +88,12 @@ impl RegisteredSince {
     }
 }
 
-/// Who a [`SweepCause::Cut`] sweep tells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CutAudience {
-    /// Every connection that wants the changes.
-    All,
-    /// The one whose delivery of the listing failed.
-    One(ConnectionId),
-}
-
 /// Whom a sweep tells of what it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recipient {
     /// Every connection that wants the changes.
     Every,
+    /// Only this one, such as the connection whose delivery failed.
     One(ConnectionId),
 }
 
@@ -118,7 +110,7 @@ impl Recipient {
 
 /// What one sweep looks for and whom it tells; each cause carries only what it
 /// uses, so no pairing the sweeps do not make can be built.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SweepKind {
     /// Events were lost somewhere below the root.
     Rescan { since: SystemTime },
@@ -138,13 +130,13 @@ pub enum SweepKind {
     /// A directory that appeared; `already` holds the files its listing
     /// reported, with the modification time they had.
     Cut {
-        audience: CutAudience,
+        audience: Recipient,
         already: BTreeMap<PathBuf, SystemTime>,
     },
 }
 
 /// What one sweep looks at.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SweepPlan {
     root: PathBuf,
     kind: SweepKind,
@@ -204,7 +196,7 @@ impl SweepPlan {
     /// The sweep of directory `root` that appeared, which a listing left short.
     pub const fn cut(
         root: PathBuf,
-        audience: CutAudience,
+        audience: Recipient,
         already: BTreeMap<PathBuf, SystemTime>,
     ) -> Self {
         Self {
@@ -215,15 +207,6 @@ impl SweepPlan {
 
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// The same walk anew if it is periodic, to queue should this run fail.
-    pub fn periodic_again(&self) -> Option<Self> {
-        match self.kind {
-            SweepKind::Partial { since } => Some(Self::partial(self.root.clone(), since)),
-            SweepKind::Backstop { since } => Some(Self::backstop(self.root.clone(), since)),
-            _ => None,
-        }
     }
 
     /// Why the sweep runs.
@@ -260,30 +243,21 @@ impl SweepPlan {
                 | SweepKind::Partial { .. }
                 | SweepKind::Backstop { .. }
                 | SweepKind::Cut {
-                    audience: CutAudience::All,
+                    audience: Recipient::Every,
                     ..
                 }
         )
     }
 
-    /// Whether `other` asks for the same walk.
-    pub fn absorbs(&self, other: &Self) -> bool {
-        self.root == other.root
-            && match (&self.kind, &other.kind) {
-                (SweepKind::Rescan { .. }, SweepKind::Rescan { .. })
-                | (SweepKind::Registered(_), SweepKind::Registered(_))
-                | (SweepKind::Partial { .. }, SweepKind::Partial { .. })
-                | (SweepKind::Backstop { .. }, SweepKind::Backstop { .. }) => true,
-                (SweepKind::Lost { connection: a, .. }, SweepKind::Lost { connection: b, .. }) => {
-                    a == b
-                }
-                (SweepKind::Cut { audience: a, .. }, SweepKind::Cut { audience: b, .. }) => a == b,
-                _ => false,
-            }
-    }
-
-    /// Folds `other`, which [`Self::absorbs`], into this plan.
-    pub fn absorb(&mut self, other: Self) {
+    /// Folds `other` into this plan, when both ask for the same walk.
+    ///
+    /// # Errors
+    ///
+    /// Returns `other` unmerged when it asks for another walk.
+    pub fn absorb(&mut self, other: Self) -> Result<(), Self> {
+        if self.root != other.root {
+            return Err(other);
+        }
         match (&mut self.kind, other.kind) {
             (SweepKind::Rescan { since: mine }, SweepKind::Rescan { since })
             | (SweepKind::Partial { since: mine }, SweepKind::Partial { since })
@@ -293,19 +267,27 @@ impl SweepPlan {
             (SweepKind::Registered(mine), SweepKind::Registered(theirs)) => mine.merge(theirs),
             (
                 SweepKind::Lost {
+                    connection: mine_connection,
                     since: mine,
                     suspects: mine_suspects,
-                    ..
                 },
                 SweepKind::Lost {
-                    since, suspects, ..
+                    connection,
+                    since,
+                    suspects,
                 },
-            ) => {
+            ) if *mine_connection == connection => {
                 *mine = (*mine).min(since);
                 mine_suspects.extend(suspects);
                 mine_suspects.truncate(super::MAX_SCANNED_FILES);
             }
-            (SweepKind::Cut { already: mine, .. }, SweepKind::Cut { already, .. }) => {
+            (
+                SweepKind::Cut {
+                    audience: mine_audience,
+                    already: mine,
+                },
+                SweepKind::Cut { audience, already },
+            ) if *mine_audience == audience => {
                 for (path, modified) in already {
                     if mine.len() >= super::MAX_SCANNED_FILES {
                         break;
@@ -313,8 +295,14 @@ impl SweepPlan {
                     mine.entry(path).or_insert(modified);
                 }
             }
-            _ => {}
+            (_, kind) => {
+                return Err(Self {
+                    root: other.root,
+                    kind,
+                });
+            }
         }
+        Ok(())
     }
 
     /// Each one to tell, with the time its news starts.
@@ -332,13 +320,7 @@ impl SweepPlan {
                 .iter()
                 .map(|(connection, since)| (Recipient::One(connection), since))
                 .collect(),
-            SweepKind::Cut { audience, .. } => vec![(
-                match audience {
-                    CutAudience::All => Recipient::Every,
-                    CutAudience::One(connection) => Recipient::One(*connection),
-                },
-                SystemTime::UNIX_EPOCH,
-            )],
+            SweepKind::Cut { audience, .. } => vec![(*audience, SystemTime::UNIX_EPOCH)],
         }
     }
 
@@ -368,12 +350,12 @@ impl SweepPlan {
             | SweepKind::Partial { .. }
             | SweepKind::Backstop { .. }
             | SweepKind::Cut {
-                audience: CutAudience::All,
+                audience: Recipient::Every,
                 ..
             } => true,
             SweepKind::Lost { connection, .. }
             | SweepKind::Cut {
-                audience: CutAudience::One(connection),
+                audience: Recipient::One(connection),
                 ..
             } => live.contains(connection),
             SweepKind::Registered(each) => {
@@ -579,7 +561,7 @@ mod tests {
             SweepCause::Registered => SweepPlan::registered(root, ConnectionId::next(), since),
             SweepCause::Partial => SweepPlan::partial(root, since),
             SweepCause::Backstop => SweepPlan::backstop(root, since),
-            SweepCause::Cut => SweepPlan::cut(root, CutAudience::All, BTreeMap::new()),
+            SweepCause::Cut => SweepPlan::cut(root, Recipient::Every, BTreeMap::new()),
         }
     }
 
@@ -722,7 +704,7 @@ mod tests {
         ]);
         let cut = SweepPlan::cut(
             dir.path().to_path_buf(),
-            CutAudience::One(ConnectionId::next()),
+            Recipient::One(ConnectionId::next()),
             already,
         );
 
@@ -744,9 +726,10 @@ mod tests {
         let late = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
         let mut merged = SweepPlan::registered(root.clone(), a, late);
         let next = SweepPlan::registered(root.clone(), b, early);
-        assert!(merged.absorbs(&next));
-        merged.absorb(next);
-        merged.absorb(SweepPlan::registered(root.clone(), a, early));
+        merged.absorb(next).unwrap();
+        merged
+            .absorb(SweepPlan::registered(root.clone(), a, early))
+            .unwrap();
 
         assert_eq!(merged.since(), early);
         let mut starts = merged.recipients();
@@ -755,7 +738,7 @@ mod tests {
         assert_eq!(merged.since_of(a), Some(early));
         assert_eq!(merged.since_of(b), Some(early));
         let lost = SweepPlan::lost(root, a, late, Vec::new());
-        assert!(!merged.absorbs(&lost));
+        let lost = merged.absorb(lost).unwrap_err();
         assert_eq!(lost.since_of(b), None);
     }
 
@@ -768,7 +751,8 @@ mod tests {
             PathBuf::from("/ws"),
             b,
             SystemTime::UNIX_EPOCH,
-        ));
+        ))
+        .unwrap();
 
         assert!(each.retain_live(&live));
         assert_eq!(each.recipients().len(), 1);

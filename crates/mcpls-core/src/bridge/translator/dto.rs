@@ -868,6 +868,9 @@ pub struct FileDiagnosticCounts {
     /// Counts per severity.
     #[serde(flatten)]
     pub counts: SeverityCounts,
+    /// File changed or gone since its oldest counted report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
 }
 
 /// Result of a `get_workspace_diagnostics` request: the published diagnostics

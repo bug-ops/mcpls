@@ -1109,7 +1109,7 @@ async fn a_failed_cut_delivery_lists_that_directory_again() {
     engine.plans.clear();
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::cut(new.clone(), CutAudience::All, BTreeMap::new()),
+        SweepPlan::cut(new.clone(), Recipient::Every, BTreeMap::new()),
     );
 
     run_next_sweep(&mut engine).await;
@@ -1637,7 +1637,7 @@ async fn a_cut_sweep_leaves_a_loss_standing() {
     engine.couriers.get_mut(&connection).unwrap().delivery = lost;
     engine.plan_sweep(
         Instant::now(),
-        SweepPlan::cut(new, CutAudience::One(connection), BTreeMap::new()),
+        SweepPlan::cut(new, Recipient::One(connection), BTreeMap::new()),
     );
 
     run_next_sweep(&mut engine).await;

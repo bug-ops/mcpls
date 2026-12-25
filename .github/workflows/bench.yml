@@ -37,11 +37,16 @@ jobs:
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: "bench"
+      - name: Set up Node.js
+        if: matrix.scenario == 'react-hook-form-tsls'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
       - name: Install TypeScript toolchain
         if: matrix.scenario == 'react-hook-form-tsls'
         run: |
           corepack enable pnpm
-          npm install --global typescript-language-server@5.1.3 typescript@5.9.3
+          npm install --global --ignore-scripts typescript-language-server@6.1.0 typescript@6.0.3
       - name: Build
         run: cargo build --release --locked -p mcpls -p mcpls-bench
       - name: Prepare

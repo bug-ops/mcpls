@@ -13,7 +13,6 @@ use std::sync::{Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::FutureExt as _;
-use tokio::task::JoinHandle;
 
 use crate::config::SizeLimit;
 use crate::error::{BackgroundTask, Error};
@@ -464,18 +463,6 @@ pub fn escape_control_owned(text: String) -> String {
     }
 }
 
-/// Aborts the wrapped [`JoinHandle`] when dropped, including on an unwind out
-/// of the enclosing scope -- unlike a bare `.abort()` call placed at the end
-/// of a function body, which is skipped if that scope is left early (a
-/// panic, or a future `?` added above it).
-pub struct AbortOnDrop<'a, T>(pub(crate) &'a JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<'_, T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Spawns `work` on the runtime now and returns a future for its result.
 ///
 /// The spawn happens when this function is called, not on the first poll, so an
@@ -825,16 +812,16 @@ pub fn earlier_by(time: SystemTime, by: Duration) -> SystemTime {
 /// A closed enum whose variants are the members of a [`FlagSet`].
 ///
 /// Implementors guarantee that [`Self::bit`] has exactly one bit set and
-/// differs per variant, so at most eight variants fit.
+/// differs per variant, so at most 32 variants fit.
 pub trait Flag: Copy {
     /// The single bit of this variant.
-    fn bit(self) -> u8;
+    fn bit(self) -> u32;
 }
 
-/// A set of [`Flag`]s stored in one byte.
+/// A set of [`Flag`]s stored as one bit each.
 #[derive(Debug)]
 pub struct FlagSet<F> {
-    bits: u8,
+    bits: u32,
     flags: PhantomData<fn() -> F>,
 }
 
@@ -944,7 +931,7 @@ mod tests {
     }
 
     impl Flag for Probe {
-        fn bit(self) -> u8 {
+        fn bit(self) -> u32 {
             match self {
                 Self::A => 1,
                 Self::B => 1 << 1,

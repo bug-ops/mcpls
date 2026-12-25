@@ -677,6 +677,11 @@ async fn test_sweep_sends_no_did_save_in_an_untrusted_workspace() {
         methods(&sent),
         ["textDocument/didOpen", "textDocument/didChange"]
     );
+    assert!(
+        !translator
+            .document_tracker
+            .is_unsaved(&file, &Fixture::rust())
+    );
 }
 
 /// A file evicted and opened again with new content is saved too.
