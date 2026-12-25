@@ -13,17 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- An ignored test against the real typescript-language-server, run by the CI e2e job, checks that `workspaceFolders` alone do not run the workspace tsserver (#1139, #PR).
-- `[[lsp_servers]]` key `root_uri` (`"workspace"` or `"none"`); TypeScript and JavaScript entries default to `"none"` (#1132, #PR).
+- An ignored test against the real typescript-language-server, run by the CI e2e job, checks that `workspaceFolders` alone do not run the workspace tsserver (#1139, #1147).
+- `[[lsp_servers]]` key `root_uri` (`"workspace"` or `"none"`); TypeScript and JavaScript entries default to `"none"` (#1132, #1147).
 - `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #1075).
 - `get_completions` items carry an optional `replace_range`, so a dot completion from typescript-language-server no longer inserts a second dot (#1091, #1095).
 - Linux file-watch scenarios (event kinds, deep chains, unreadable subtrees, stop and re-register during a sweep) run in the unit tests (#1094, #1095).
 
 ### Changed
 
-- **Breaking:** servers get `rootUri` by default, except `typescript`, `javascript`, `typescriptreact` and `javascriptreact` entries (any letter case), which opt in with `root_uri = "workspace"`; set `root_uri = "none"` on a TypeScript server configured under another `language_id` (#1140, #PR).
-- mcpls warns when a server without workspace folder support is given more than one workspace root (#1133, #PR).
-- A failed `initialize` in an untrusted workspace says that `rootUri` was withheld (`InitFailureHint::RootUriWithheldUntrusted`) (#1135, #PR).
+- **Breaking:** servers get `rootUri` by default, except `typescript`, `javascript`, `typescriptreact` and `javascriptreact` entries (any letter case), which opt in with `root_uri = "workspace"`; set `root_uri = "none"` on a TypeScript server configured under another `language_id` (#1140, #1147).
+- mcpls warns when a server without workspace folder support is given more than one workspace root (#1133, #1147).
+- A failed `initialize` in an untrusted workspace says that `rootUri` was withheld (`InitFailureHint::RootUriWithheldUntrusted`) (#1135, #1147).
 - Servers that take their project from `rootUri` (jdtls, elixir-ls, OmniSharp) load the first workspace root and may run its build files (#1132).
 - **Breaking:** the public `LspServerConfig` gains `root_uri` (#1132).
 - **Breaking:** `Translator::new()` is replaced by `Translator::builder().build()`, which returns `Arc<Translator>`; setters moved to `TranslatorBuilder`, and an unwired on-demand start fails with `OnDemandFailure::NotWired` (#1082, #1095).
@@ -44,8 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- tsserver pin warnings rule out a workspace tsserver only for a server installed outside the workspace that gets no `rootUri`, and name `root_uri = "none"` when it gets one (#1137, #PR).
-- File watching tests run first and alone under nextest and wait longer for late OS events, and the spec states that the ordering covers only delivered events (#1141, #1134, #PR).
+- tsserver pin warnings rule out a workspace tsserver only for a server installed outside the workspace that gets no `rootUri`, and name `root_uri = "none"` when it gets one (#1137, #1147).
+- File watching tests run first and alone under nextest and wait longer for late OS events, and the spec states that the ordering covers only delivered events (#1141, #1134, #1147).
 - `initialize` sends the first workspace root as `rootUri`, so servers without workspace folder support, such as phpactor, start; untrusted workspaces send none (#1132).
 - On Linux, file watching stops its enumeration on request, retries and reports directories it could not watch, no longer loses files in a quickly created deep chain, and no longer counts an unreadable subtree as a complete sweep (#1078, #1092, #1093, #1088, #1095).
 - Stopping watchers keeps queued recovery sweeps, and a deletion made while a server's first sweep was stopped is told to it after it registers again (#1073, #1074, #1095).
