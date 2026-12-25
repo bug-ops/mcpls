@@ -2,7 +2,6 @@
 //! native TypeScript references and the bounded `skills/get` echo (#1028, #889,
 //! #975, #1029, #1033), driving the built `mcpls` binary.
 
-#![cfg(unix)]
 #![expect(
     clippy::expect_used,
     clippy::panic,

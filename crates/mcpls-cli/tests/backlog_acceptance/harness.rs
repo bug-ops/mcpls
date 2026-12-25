@@ -63,7 +63,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(servers: &[FakeServer]) -> Self {
         let dir = TempDir::new().expect("temp dir");
-        let base = std::fs::canonicalize(dir.path()).expect("canonical temp dir");
+        let base = plain(std::fs::canonicalize(dir.path()).expect("canonical temp dir"));
         let root = base.join("ws");
         let state = base.join("state");
         std::fs::create_dir_all(&root).expect("workspace dir");
@@ -147,8 +147,18 @@ impl Workspace {
     }
 }
 
+/// `path` without the verbatim prefix Windows adds on canonicalizing, the form
+/// mcpls reports paths in.
+fn plain(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
+
 fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
+    let path = path.display().to_string().replace('\\', "/");
+    format!("file:///{}", path.trim_start_matches('/'))
 }
 
 pub fn eventually<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {

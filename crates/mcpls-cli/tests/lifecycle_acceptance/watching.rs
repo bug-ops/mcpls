@@ -165,6 +165,8 @@ fn test_skipped_directories_symlinks_and_package_contents_are_not_reported() {
     dir(&workspace.root.join("node_modules/pkg"));
     workspace.write("node_modules/pkg/index.fk", "x\n");
     std::fs::write(outside.path().join("secret.fk"), "x\n").expect("outside file");
+    // Creating a symlink needs a privilege on Windows.
+    #[cfg(unix)]
     std::os::unix::fs::symlink(
         outside.path().join("secret.fk"),
         workspace.root.join("link.fk"),
@@ -390,6 +392,8 @@ fn test_watching_is_declared_by_default_and_can_be_disabled_per_server() {
     );
 }
 
+// The wrapper is a shell script.
+#[cfg(unix)]
 #[test]
 fn test_watching_is_declared_to_rust_analyzer_only_when_enabled() {
     let bin = TempDir::new().expect("bin dir");
