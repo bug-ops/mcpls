@@ -294,6 +294,6 @@ returned by `get_document_symbols`, and `PositionDegradation` from `bridge/trans
 - [[MOC-specs]] — all specifications
 - [[mcp/001-mcp-tool-surface-and-routing/spec|mcp-tool-surface-and-routing]] — tool router and per-file, per-tool server selection that FR-012 reuses
 - [[mcp/005-tool-capability-discoverability/spec|tool-capability-discoverability]] — `get_tool_support` must stay consistent with any name-addressed form (FR-013)
-- [[bridge/006-lsp-indexing-readiness-gate/spec|bridge/006]] — readiness gate; document symbols and workspace symbols are currently ungated there, and #422 tracks generic readiness
+- [[bridge/006-lsp-indexing-readiness-gate/spec|bridge/006]] — readiness gate; document symbols are ungated there and workspace symbols only wait for enumeration (FR-025), and #422 tracks generic readiness
 - [[bridge/001-position-encoding-layer/spec|bridge/001]] — 1-based/0-based conversion and encoding negotiation that FR-011 and NFR-006 depend on
 - #322 — position `u32` arguments swappable without a compile error: a related type-safety hazard in the position-based form that name addressing sidesteps

@@ -14,18 +14,18 @@ User documentation: <https://bug-ops.github.io/mcpls/>. API documentation: <http
 
 ```toml
 [dependencies]
-mcpls-core = "0.11"
+mcpls-core = "0.12"
 ```
 
 Enable the `transport-http` feature to serve over Streamable HTTP:
 
 ```toml
 [dependencies]
-mcpls-core = { version = "0.11", features = ["transport-http"] }
+mcpls-core = { version = "0.12", features = ["transport-http"] }
 ```
 
 > [!IMPORTANT]
-> Requires Rust 1.100 or later. 0.11 has breaking API changes since 0.10; the [changelog](https://github.com/bug-ops/mcpls/blob/main/CHANGELOG.md) lists each one.
+> Requires Rust 1.100 or later. 0.12 has breaking API changes since 0.11; see [Upgrading to 0.12](https://bug-ops.github.io/mcpls/reference/upgrading.html#container-image-building-and-embedding).
 
 ## Usage
 
@@ -45,7 +45,7 @@ async fn main() {
 ## Features
 
 - Protocol translation between MCP tools and LSP requests, with 1-based to 0-based position and encoding conversion
-- Language server lifecycle management: spawn (at startup or on demand), initialize, restart, idle stop, shutdown
+- Language server lifecycle management: spawn (at startup or on demand), initialize, restart, idle stop, shutdown, optionally one server per workspace root
 - File-change reports (`workspace/didChangeWatchedFiles`) in trusted workspaces
 - Non-blocking startup: the MCP server accepts connections while language servers initialize
 - Lazy document tracking and a diagnostics cache for push-based notifications, refreshed from disk edits for subscribed resources; files of dropped or undecodable publishes are marked `evicted`, with per-server bounds

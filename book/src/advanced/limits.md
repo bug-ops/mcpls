@@ -22,6 +22,8 @@ In this chapter you find every boundary mcpls enforces or cannot cross, in one p
 
 ## Limits that are fixed
 
+Source files must be UTF-8: a request on any other file fails with an invalid-params error.
+
 | Limit | Value |
 |-------|-------|
 | Completion request | 10 s, whatever `request_timeout_seconds` says |

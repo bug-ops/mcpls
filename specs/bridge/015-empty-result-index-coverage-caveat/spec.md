@@ -52,7 +52,7 @@ empty `LocationsResult` or symbol list therefore has one wire shape for several 
 | Cause of an empty answer | Disclosed today |
 |--------------------------|-----------------|
 | The symbol has no references / no match | no (this is the genuine empty) |
-| The routed server is still indexing | yes: `Error::WorkspaceIndexing` for `get_references` (gated), see [[bridge/006-lsp-indexing-readiness-gate/spec\|bridge/006]]; `workspace_symbol_search` bypasses the gate by design, see section 6 |
+| The routed server is still indexing | yes: `Error::WorkspaceIndexing` for `get_references` (gated), see [[bridge/006-lsp-indexing-readiness-gate/spec\|bridge/006]]; `workspace_symbol_search` bypasses the gate by design, see section 6 (since #1169 it waits for enumeration, [[bridge/006-lsp-indexing-readiness-gate/spec\|bridge/006]] FR-025) |
 | The server's index is built only from documents the client opened, and the files holding the answer were never opened in this session | no |
 | The server was restarted or respawned; mcpls forgot which documents it had sent, and re-sends a document only when a later tool call touches it | no |
 
@@ -265,7 +265,7 @@ THEN the chosen option, the measured payload delta and the rejected options with
 |----------|-------------------|
 | Non-empty result | No note; response unchanged (FR-002, NFR-001) |
 | Empty result, server indexes the whole workspace | With rule (i) the note appears although the empty is genuine: acceptable cost of never under-warning; with rules (ii) or (iii) the note may be suppressed (FR-003). The wording must not claim the server is open-document-only |
-| Empty result, server `Loading` | `get_references` returns `Error::WorkspaceIndexing` as today; for `workspace_symbol_search` (ungated by bridge/006 and left so by bridge/013) the existing indexing disclosure is unchanged and the coverage note is independent of it (FR-008) (gating or flagging it, #422, stays out of scope) |
+| Empty result, server `Loading` | `get_references` returns `Error::WorkspaceIndexing` as today; for `workspace_symbol_search` (ungated by bridge/006 and left so by bridge/013; since #1169 it first waits for enumeration, bridge/006 FR-025) the existing indexing disclosure is unchanged and the coverage note is independent of it (FR-008) (gating or flagging it, #422, stays out of scope) |
 | Empty result straight after `restart_server` or respawn | Note reports a changed sync generation (FR-006) |
 | Server returns `null` instead of `[]` | Treated as empty, same as today (`unwrap_or_default`) |
 | Server returns an error | Error path unchanged; no note |
@@ -339,7 +339,7 @@ Decided by the maintainer on 2026-10-19 and implemented for #796.
 - **Multi-server merge** (FR-007): moot. `workspace_symbol_search` routes to exactly one server (`resolve_any`).
 - **Emptied by mcpls**: the workspace-symbol note is attached only when the server itself returned no symbols, so `limit` and `kind_filter` that empty a non-empty server answer carry no note. For `get_references` nothing is removed after the server answers, so every empty result carries it.
 - **Sticky restart flag**: `server_restarted` stays set for the process lifetime (the tracker never resets its generation); FR-006 is amended accordingly. `synced_documents` counts currently tracked documents, so eviction lowers it.
-- **Loading state** (FR-008): unchanged; `workspace_symbol_search` stays ungated and the note is independent of indexing.
+- **Loading state** (FR-008): unchanged; `workspace_symbol_search` stays ungated and the note is independent of indexing. Since #1169 the call waits for enumeration before asking (bridge/006 FR-025); the note is unchanged.
 - **Initialize-time server classification**: none exists in LSP; not attempted.
 - **Adoption by other tools**: out of scope; `IndexCoverage` is reusable without a shape change.
 - **Documentation**: tool descriptions of both tools carry one canonical sentence (FR-009); `book/src/tools/code-intelligence.md` states the limitation (FR-011). The repository has no `docs/user-guide/`.

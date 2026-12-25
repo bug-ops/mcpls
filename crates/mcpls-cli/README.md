@@ -23,7 +23,7 @@ Prebuilt binaries, installer scripts and the `ghcr.io/bug-ops/mcpls` container i
 > Building with `cargo install` needs Rust 1.100 or later.
 
 > [!NOTE]
-> Upgrading from 0.10? Read [Upgrading to 0.11](https://bug-ops.github.io/mcpls/reference/upgrading.html): some tool results and defaults changed.
+> Upgrading from 0.10 or 0.11? Read [Upgrading to 0.12](https://bug-ops.github.io/mcpls/reference/upgrading.html): some tool results and defaults changed, including what language servers may run.
 
 ## Usage
 
@@ -47,6 +47,8 @@ Rust projects work with no configuration. For other languages, see [Minimal Conf
 ## Features
 
 - 33 tools: hover, definition, references, diagnostics, rename (including file create, rename and delete operations), code actions, call and type hierarchies, selection and folding ranges, and more
+- Workspace-wide diagnostic counts and the server's edits for a file rename
+- One server per workspace root (`root_uri = "per_root"`, the default for phpactor); a `ty` fallback when pyright is not installed
 - Symbol-name addressing, `restart_server` and `get_tool_support`, which reports per-server support and indexing status for fanned-out tools
 - `workspace_symbol_search` fans out to every eligible language server and tags each symbol with its server; `get_completions` returns at most 100 ranked items
 - Location tools accept `context: "enclosing_symbol"` or `"symbol_source"` to attach the enclosing symbol or its bounded source text

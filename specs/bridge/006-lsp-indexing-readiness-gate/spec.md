@@ -38,6 +38,9 @@ related:
 > non-rust-analyzer servers (this spec's FR-006/NFR-003 server-agnostic requirement) was
 > deliberately deferred out of this fix and tracked separately in #422, along with call-hierarchy
 > and workspace-symbol gating.
+>
+> Since #1151 hover and go-to are also settled requests (FR-024), and since #1169
+> `workspace_symbol_search` waits for a server to enumerate its project (FR-025).
 
 ## 1. Overview
 
@@ -211,7 +214,7 @@ Use EARS notation. Prefix with FR-NNN.
 
 ### Readiness of settled requests (#1016, #1017, #1018, #1019)
 
-"Settled requests" are `rename_symbol` (which fails when it cannot settle) and `get_references`, incoming and outgoing calls, supertypes and subtypes (which answer and disclose). The readiness gate of FR-001 to FR-007 is unchanged: progress `report` frames are not forwarded to the indexing tracker.
+"Settled requests" are `rename_symbol` (which fails when it cannot settle), `get_references`, incoming and outgoing calls, supertypes and subtypes (which answer and disclose), and since #1151 hover and go-to (FR-024). The readiness gate of FR-001 to FR-007 is unchanged: progress `report` frames are not forwarded to the indexing tracker.
 
 | ID | Requirement | Priority |
 |----|------------|----------|
@@ -353,7 +356,7 @@ Measurable metrics that prove the feature works:
 - [NEEDS CLARIFICATION: exact readiness-signal strategy per server — which servers beyond rust-analyzer have a usable standard `$/progress`/`WorkDoneProgress` workspace-load sequence mcpls can rely on generically, versus needing server-specific adapters or having no signal at all?] — tracked in #422.
 - [NEEDS CLARIFICATION: exact bounded-wait timeout value — fixed default vs. configurable, and what default (candidate: 30s, matching the order of magnitude in the finding's reproduction)?] — resolved: fixed 30s default, see Resolution.
 - [NEEDS CLARIFICATION: should `get_document_symbols` remain ungated per the zeenix precedent (file-local analysis valid mid-index)?] — resolved: yes, see Resolution.
-- [NEEDS CLARIFICATION: should `workspace_symbol_search` be gated like the whole-workspace tools (it is workspace-wide by nature) or treated separately?] — deferred, tracked in #422.
+- [NEEDS CLARIFICATION: should `workspace_symbol_search` be gated like the whole-workspace tools (it is workspace-wide by nature) or treated separately?] — deferred, tracked in #422; since #1169 it waits for enumeration (FR-025), not on the tracked `Loading` state.
 - [NEEDS CLARIFICATION: does the readiness gate need to re-arm after the initial load (e.g. on large-scale re-indexing triggered by bulk file changes), or is "initial workspace load only" sufficient scope for this feature?]
 - [NEEDS CLARIFICATION: should the production readiness-gate implementation replace the existing test-only helpers (`wait_for_indexing_ready`, hover-probe polling) entirely, or can the test helpers keep their own polling for now and only share the underlying signal-detection logic?]
 

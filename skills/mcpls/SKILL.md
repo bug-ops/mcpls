@@ -268,6 +268,9 @@ allowlist, heuristics), see
 | Route specific tools to a specialized server | Set `handles` on each `[[lsp_servers]]` entry to claim only the tools that server should serve; see `handles` in [references/configuration.md](references/configuration.md). |
 | Fix a slow/timing-out LSP request | Raise that server's `request_timeout_seconds` (per-request) and/or `timeout_seconds` (handshake) in `mcpls.toml`. |
 | Handle a "still initializing" error on a large project | This is `Error::ServerInitializing` — the server is up but hasn't finished its `initialize` handshake (common with rust-analyzer on a large repo). It returns immediately, it does not time out, so raising `request_timeout_seconds` does nothing here. Wait and retry the call instead. |
+| Run one server per workspace root | Set `root_uri = "per_root"` on the entry (the default for phpactor); see `root_uri` in [references/configuration.md](references/configuration.md). |
+| Python without pyright | Install `ty`; the generated `python` entry (`selection = "auto"`) then runs `ty server`. |
+| Handle `-32050` or `-32056` | Both are retryable: the server is still loading, or could not be told about a file changed on disk. If `-32056` persists, call `restart_server`. |
 | Debug why mcpls won't start | Run with `--log-level debug` (or `trace`) and inspect stderr; see [Troubleshooting](https://bug-ops.github.io/mcpls/guide/troubleshooting.html#read-the-logs-first). |
 | Use a trusted project's own `mcpls.toml` | Pass `--trust-project-config` — see [Config trust model](#config-trust-model). |
 
