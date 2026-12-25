@@ -151,8 +151,17 @@ fn file_uri(path: &Path) -> String {
     format!("file://{}", path.display())
 }
 
-pub fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + CEILING;
+pub fn eventually<T>(what: &str, probe: impl FnMut() -> Option<T>) -> T {
+    eventually_within(CEILING, what, probe)
+}
+
+/// [`eventually`] for what can take longer than [`CEILING`].
+pub fn eventually_within<T>(
+    ceiling: Duration,
+    what: &str,
+    mut probe: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + ceiling;
     loop {
         if let Some(value) = probe() {
             return value;

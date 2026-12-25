@@ -264,6 +264,8 @@ jobs:
         run: chmod +x target/debug/mcpls
       - name: Install rust-analyzer
         run: rustup component add rust-analyzer rust-src
+      - name: Install TypeScript toolchain
+        run: npm install --global typescript-language-server@5.1.3 typescript@5.9.3
       - name: Run e2e tests
         run: cargo nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --run-ignored ignored-only -E 'kind(test)'
 

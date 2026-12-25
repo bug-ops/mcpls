@@ -75,7 +75,7 @@ location_format = "relative"
 
 Array of strings. Default `[]`, meaning the process working directory.
 
-Directories the servers analyze. A server without workspace folder support, such as phpactor, sees only the first one. Each must exist and is canonicalized before any server starts. An empty string is rejected. A relative root resolves against the directory of the config file when the file was named explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the process working directory when the file came from the user config directory. A file path is also accepted under a root-level system symlink spelling of a root (for example `/tmp/proj` for a root at `/private/tmp/proj` on macOS); links deeper in the tree are not admitted.
+Directories the servers analyze. A server without workspace folder support, such as phpactor, sees only the first one, so it can return empty results for a project in a later root; mcpls logs a warning when such a server is given more than one root. List the project it should serve first. Each must exist and is canonicalized before any server starts. An empty string is rejected. A relative root resolves against the directory of the config file when the file was named explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the process working directory when the file came from the user config directory. A file path is also accepted under a root-level system symlink spelling of a root (for example `/tmp/proj` for a root at `/private/tmp/proj` on macOS); links deeper in the tree are not admitted.
 
 ### `position_encodings`
 
@@ -185,7 +185,7 @@ One table per language server.
 | `start` | `"eager"` or `"on_demand"` | `"eager"` | When the server starts ([details](#start-and-idle_stop_seconds)) |
 | `idle_stop_seconds` | integer, 60 to 86400 | unset (never) | Stop an idle server ([details](#start-and-idle_stop_seconds)) |
 | `client_file_watching` | `"enabled"` or `"disabled"` | by server | Report file changes to the server ([details](#client_file_watching)) |
-| `root_uri` | `"workspace"` or `"none"` | `"workspace"` | Whether `initialize` carries `rootUri` ([details](#root_uri)) |
+| `root_uri` | `"workspace"` or `"none"` | `"none"` for TypeScript and JavaScript, else `"workspace"` | Whether `initialize` carries `rootUri` ([details](#root_uri)) |
 
 ### `file_patterns`
 
@@ -311,7 +311,11 @@ Whether mcpls offers the server `workspace/didChangeWatchedFiles` and reports on
 
 ### `root_uri`
 
-`"workspace"` sends the first workspace root as `rootUri`, which a server without workspace folder support needs; `"none"` sends null. `workspaceFolders` carries every root either way. The default `typescript` entry sets `"none"`, because `typescript-language-server` uses `rootUri` to look up the workspace's own `tsserver`; set it on your TypeScript and JavaScript entries too ([TypeScript](../advanced/typescript.md#rooturi)). In an [untrusted workspace](../advanced/untrusted-mode.md) no server gets `rootUri`.
+`"workspace"` sends the first workspace root as `rootUri`, which a server without workspace folder support needs; `"none"` sends null. `workspaceFolders` carries every root either way.
+
+The default depends on `language_id`: `"none"` for `typescript`, `javascript`, `typescriptreact` and `javascriptreact` in any letter case, whatever the `command`, and `"workspace"` for every other language. `typescript-language-server` uses `rootUri` to look up the workspace's own `tsserver`, so set `"workspace"` on such an entry only if you want that ([TypeScript](../advanced/typescript.md#rooturi)). In an [untrusted workspace](../advanced/untrusted-mode.md) no server gets `rootUri`.
+
+A server that gets `rootUri` and has no workspace folder support sees only the first of `workspace.roots`; mcpls logs a warning when a server that reports no such support is given more. Some servers, such as clangd and `typescript-language-server`, do not report it and still serve files of every root; for them the warning can be ignored.
 
 ## Complete examples
 
@@ -346,7 +350,6 @@ language_id = "typescript"
 command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"]
-root_uri = "none"
 
 [lsp_servers.initialization_options]
 preferences.quotePreference = "single"

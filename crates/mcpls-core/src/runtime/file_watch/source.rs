@@ -15,6 +15,12 @@ use crate::util::{Flag, FlagSet, lock_std};
 /// Events waiting between the event thread and the watcher task.
 pub const EVENT_QUEUE_CAPACITY: usize = 8192;
 
+/// How long a test waits for an event of the real source. A loaded machine
+/// delivers late (`FSEvents`: 92 s seen) or never, which no deadline covers
+/// (#1141).
+#[cfg(test)]
+pub const OS_DELIVERY_DEADLINE: std::time::Duration = std::time::Duration::from_mins(3);
+
 /// Directories never entered nor reported.
 const SKIPPED_NAMES: [&str; 6] = [".git", ".hg", ".svn", ".jj", "target", "__pycache__"];
 
@@ -394,7 +400,7 @@ mod tests {
             }
             false
         };
-        let found = tokio::time::timeout(std::time::Duration::from_secs(20), found).await;
+        let found = tokio::time::timeout(OS_DELIVERY_DEADLINE, found).await;
         assert_eq!(found, Ok(true), "no event for {}", path.display());
     }
 }

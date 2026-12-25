@@ -71,6 +71,17 @@ pub fn base_language_id(variant: &LanguageId) -> Option<LanguageId> {
         .map(|v| v.base.clone())
 }
 
+/// Whether `language` is TypeScript or JavaScript, React variants included.
+///
+/// Ignores ASCII case: `language_id` accepts any text, and the answer decides
+/// whether a server may run workspace code (#1140).
+pub fn is_typescript_or_javascript(language: &LanguageId) -> bool {
+    let is = |id: &LanguageId| language.as_str().eq_ignore_ascii_case(id.as_str());
+    REACT_LANGUAGE_VARIANTS
+        .iter()
+        .any(|row| is(&row.base) || is(&row.variant))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +112,21 @@ mod tests {
         let id = |s: &'static str| LanguageId::from_static(s);
         assert_eq!(base_language_id(&id("python")), None);
         assert_eq!(base_language_id(&id("javascript")), None);
+    }
+
+    #[rstest::rstest]
+    #[case::typescript("typescript", true)]
+    #[case::typescript_react("typescriptreact", true)]
+    #[case::javascript("javascript", true)]
+    #[case::javascript_react("javascriptreact", true)]
+    #[case::mixed_case("TypeScript", true)]
+    #[case::upper_case_react("TYPESCRIPTREACT", true)]
+    #[case::mixed_case_javascript_react("JavaScriptReact", true)]
+    #[case::other_typescript_id("tsx", false)]
+    #[case::json("json", false)]
+    #[case::python("python", false)]
+    fn test_is_typescript_or_javascript(#[case] language: &'static str, #[case] expected: bool) {
+        let language = LanguageId::from_static(language);
+        assert_eq!(is_typescript_or_javascript(&language), expected);
     }
 }

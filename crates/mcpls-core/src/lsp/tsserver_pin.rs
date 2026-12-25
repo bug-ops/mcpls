@@ -4,8 +4,12 @@
 //! workspace, bundled, so an analyzed checkout can run its own
 //! `node_modules/typescript/lib/tsserver.js` (#566). Passing the bundled
 //! tsserver as `initializationOptions.tsserver.path` removes the workspace
-//! from that choice. Resolution mirrors node's own lookup for the server's
-//! `typescript` dependency, starting from the server's package directory.
+//! from that choice. The server looks up the workspace's TypeScript only when
+//! it receives `rootUri`, which TypeScript and JavaScript entries withhold by
+//! default (#1140). That does not cover a server that itself comes from the
+//! workspace, as a package runner or wrapper may start one: its own bundled
+//! TypeScript is then workspace code. Resolution mirrors node's own lookup for the server's `typescript`
+//! dependency, starting from the server's package directory.
 //!
 //! Covered installs: symlinked executables (npm, nvm, bun, Homebrew with a
 //! global `typescript` peer), npm `.cmd`/`.ps1`/extensionless shims next to
@@ -34,12 +38,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::bridge::WorkspaceRoots;
 use crate::config::{
-    BuiltinServer, CommandStem, HostOs, InitializationOptions, LaunchCommand, LspServerConfig,
-    ServerArgs, ServerCommand, ServerId,
+    BuiltinServer, CommandStem, HostOs, InitializationOptions, LanguageId, LaunchCommand,
+    LspServerConfig, ServerArgs, ServerCommand, ServerId,
 };
 use crate::error::{InitFailureHint, UntrustedRefusal};
 use crate::lsp::command_path::resolve_named;
 use crate::lsp::launcher::{NPM_PACKAGE_RUNNERS, NPM_SPECIFIER_PREFIX, is_script_interpreter};
+use crate::lsp::lifecycle::{RootUriDisposition, SpawnTrust};
 use crate::lsp::vetting::UntrustedVetting;
 use crate::lsp::{LspNotification, ParentEnv};
 use crate::util::read_regular_file_bounded;
@@ -401,10 +406,12 @@ fn bundled_tsserver(package_dir: &Path) -> Option<PathBuf> {
         .filter(|tsserver| is_valid_typescript_install(tsserver))
 }
 
-/// A [`TsserverResolution`] plus the native `typescript` package that
-/// decided a `NativeTypescriptNextToServer` outcome.
+/// A [`TsserverResolution`] plus the server package it was resolved from, and
+/// the native `typescript` package that decided a
+/// `NativeTypescriptNextToServer` outcome.
 struct ResolvedServer {
     resolution: TsserverResolution,
+    server_dir: Option<PathBuf>,
     native_package: Option<PathBuf>,
 }
 
@@ -412,6 +419,7 @@ impl ResolvedServer {
     const fn unresolved(reason: UnresolvedReason) -> Self {
         Self {
             resolution: TsserverResolution::Unresolved(reason),
+            server_dir: None,
             native_package: None,
         }
     }
@@ -447,6 +455,7 @@ fn inspect(config: &LspServerConfig, parent_env: impl ParentEnv) -> Option<Resol
     if let Some(tsserver) = bundled_tsserver(&package_dir) {
         return Some(ResolvedServer {
             resolution: TsserverResolution::Pinned(tsserver),
+            server_dir: Some(package_dir),
             native_package: None,
         });
     }
@@ -458,6 +467,7 @@ fn inspect(config: &LspServerConfig, parent_env: impl ParentEnv) -> Option<Resol
     };
     Some(ResolvedServer {
         resolution: TsserverResolution::Unresolved(reason),
+        server_dir: Some(package_dir),
         native_package,
     })
 }
@@ -828,10 +838,11 @@ pub fn with_selected_typescript_server<'a>(
 /// typescript-language-server.
 ///
 /// `effective_options` are the options the server was started with; a
-/// `tsserver.path` in them means the failure is not a missing tsserver. The
-/// workspace roots are checked because the server falls back to the
-/// workspace's TypeScript when none sits next to it. A shim or script
-/// launcher never gets the hint, since what the server would find is unknown.
+/// `tsserver.path` in them means the failure is not a missing tsserver. With no
+/// TypeScript next to the server, the workspace roots are checked too: a
+/// TypeScript 7 project there is what the server cannot serve, whether or not
+/// it received `rootUri` and so looked there itself. A shim or script launcher
+/// never gets the hint, since what the server would find is unknown.
 ///
 /// Only reads manifests and checks file existence; it runs on the failure
 /// path only.
@@ -916,6 +927,8 @@ pub struct TypescriptPlan {
     config: LspServerConfig,
     user: UserTsserverPath,
     resolution: Option<TsserverResolution>,
+    /// The server package, when the launch leads to one.
+    server_dir: Option<PathBuf>,
 }
 
 /// Plans the tsserver for `config`, which is the config that will be spawned
@@ -927,7 +940,10 @@ pub struct TypescriptPlan {
 #[must_use]
 pub fn plan_typescript(config: LspServerConfig, parent_env: impl ParentEnv) -> TypescriptPlan {
     let user = UserTsserverPath::of(config.initialization_options.as_ref());
-    let resolution = resolve(&config, parent_env).map(|resolution| match resolution {
+    let (resolution, server_dir) = inspect(&config, parent_env)
+        .map(|resolved| (resolved.resolution, resolved.server_dir))
+        .unzip();
+    let resolution = resolution.map(|resolution| match resolution {
         TsserverResolution::Pinned(tsserver) => dunce::canonicalize(&tsserver).map_or(
             TsserverResolution::Unresolved(UnresolvedReason::NoTypescriptNextToServer),
             TsserverResolution::Pinned,
@@ -938,6 +954,7 @@ pub fn plan_typescript(config: LspServerConfig, parent_env: impl ParentEnv) -> T
         config,
         user,
         resolution,
+        server_dir: server_dir.flatten(),
     }
 }
 
@@ -1002,37 +1019,37 @@ impl TypescriptPlan {
     /// A user-supplied `tsserver.path` always wins. User options without one are
     /// left untouched, because merging would silently change their meaning; the
     /// skipped pin is logged. Failure to resolve a tsserver never prevents the
-    /// server from starting.
+    /// server from starting. `trust` and `roots` decide whether the server gets
+    /// `rootUri`, which the warnings for a missing pin depend on.
     #[must_use]
-    pub fn apply(self, roots: &WorkspaceRoots) -> (LspServerConfig, Option<PathBuf>) {
+    pub fn apply(
+        self,
+        roots: &WorkspaceRoots,
+        trust: &SpawnTrust,
+    ) -> (LspServerConfig, Option<PathBuf>) {
         let Self {
             mut config,
             user,
             resolution,
+            server_dir,
         } = self;
         let server = &config.language_id;
+        let root_uri = RootUriDisposition::of(config.root_uri, trust, roots);
         if user == UserTsserverPath::Invalid {
             tracing::warn!(%server, "initialization_options.tsserver.path is not a string");
         }
         let Some(resolution) = resolution.filter(|_| user == UserTsserverPath::Absent) else {
             return (config, None);
         };
+        let exposure = Exposure::of(root_uri, trust, server_dir.as_deref(), roots);
         if config.initialization_options.is_some() {
-            tracing::warn!(
-                %server,
-                "tsserver pin skipped: initialization_options set without tsserver.path, \
-                 so a workspace-supplied tsserver may run"
-            );
+            warn_pin_skipped(server, exposure);
             return (config, None);
         }
         let tsserver = match resolution {
             TsserverResolution::Pinned(tsserver) => tsserver,
             TsserverResolution::Unresolved(reason) => {
-                tracing::warn!(
-                    %server,
-                    %reason,
-                    "tsserver not pinned; a workspace-supplied tsserver may run"
-                );
+                warn_unpinned(server, reason, exposure);
                 return (config, None);
             }
         };
@@ -1055,11 +1072,102 @@ impl TypescriptPlan {
     }
 }
 
+/// Warns that user-supplied options without `tsserver.path` skipped the pin.
+fn warn_pin_skipped(server: &LanguageId, exposure: Exposure) {
+    match exposure {
+        Exposure::LooksUpWorkspace => tracing::warn!(
+            %server,
+            "tsserver pin skipped: initialization_options set without tsserver.path, so a \
+             workspace-supplied server or tsserver may run; set tsserver.path or \
+             root_uri = \"none\""
+        ),
+        Exposure::ServerMayBeWorkspaceCode => tracing::warn!(
+            %server,
+            "tsserver pin skipped: initialization_options set without tsserver.path; the \
+             server gets no rootUri, but a workspace-supplied server or tsserver may run"
+        ),
+        Exposure::OutsideWorkspace | Exposure::OutsideUntrustedWorkspace => tracing::warn!(
+            %server,
+            "tsserver pin skipped: initialization_options set without tsserver.path; the \
+             server gets no rootUri, so it does not look up the workspace's TypeScript"
+        ),
+    }
+}
+
+/// How an unpinned server can still reach workspace code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exposure {
+    /// It gets `rootUri`, so it looks up the workspace's TypeScript.
+    LooksUpWorkspace,
+    /// It gets no `rootUri`, but is not known to be installed outside the
+    /// workspace, so what it bundles may be workspace code.
+    ServerMayBeWorkspaceCode,
+    /// It is installed outside the workspace and gets no `rootUri`.
+    OutsideWorkspace,
+    /// As [`Self::OutsideWorkspace`], in untrusted mode, where no entry can
+    /// ask for `rootUri`.
+    OutsideUntrustedWorkspace,
+}
+
+impl Exposure {
+    fn of(
+        root_uri: RootUriDisposition,
+        trust: &SpawnTrust,
+        server_dir: Option<&Path>,
+        roots: &WorkspaceRoots,
+    ) -> Self {
+        let known_outside = !roots.canonical().is_empty()
+            && server_dir.is_some_and(|dir| !roots.contains_canonical(dir));
+        match root_uri {
+            RootUriDisposition::Sent => Self::LooksUpWorkspace,
+            RootUriDisposition::Withheld | RootUriDisposition::WithheldUntrusted => {
+                match (known_outside, trust.vetting()) {
+                    (false, _) => Self::ServerMayBeWorkspaceCode,
+                    (true, None) => Self::OutsideWorkspace,
+                    (true, Some(_)) => Self::OutsideUntrustedWorkspace,
+                }
+            }
+        }
+    }
+}
+
+/// Warns that no tsserver could be resolved to pin.
+fn warn_unpinned(server: &LanguageId, reason: UnresolvedReason, exposure: Exposure) {
+    match exposure {
+        Exposure::LooksUpWorkspace => tracing::warn!(
+            %server,
+            %reason,
+            "tsserver not pinned; a workspace-supplied server or tsserver may run; \
+             root_uri = \"none\" keeps the server from looking up the workspace's TypeScript"
+        ),
+        Exposure::ServerMayBeWorkspaceCode => tracing::warn!(
+            %server,
+            %reason,
+            "tsserver not pinned; the server gets no rootUri, but a workspace-supplied \
+             server or tsserver may run"
+        ),
+        Exposure::OutsideWorkspace => tracing::warn!(
+            %server,
+            %reason,
+            "tsserver not pinned; the server gets no rootUri, so it does not look up the \
+             workspace's TypeScript; if you trust the workspace, root_uri = \"workspace\" \
+             lets the server run it"
+        ),
+        Exposure::OutsideUntrustedWorkspace => tracing::warn!(
+            %server,
+            %reason,
+            "tsserver not pinned; the server gets no rootUri, so it does not look up the \
+             workspace's TypeScript"
+        ),
+    }
+}
+
 /// Warns when a server configured with a tsserver path reports another source
 /// in its `$/typescriptVersion` notification; other notifications are ignored.
 ///
 /// Catches a stale pin on respawn, where the server silently falls through to
-/// the workspace's tsserver.
+/// its own choice, which is the workspace's tsserver when it receives
+/// `rootUri`.
 pub fn warn_if_pin_ignored(configured: Option<&Path>, notif: &LspNotification, server: &ServerId) {
     let (Some(configured), LspNotification::Other { method, params }) = (configured, notif) else {
         return;
@@ -1092,7 +1200,7 @@ fn pinned_initialization_options(
     parent_env: impl ParentEnv,
 ) -> Option<serde_json::Value> {
     plan_typescript(config.clone(), parent_env)
-        .apply(roots)
+        .apply(roots, &SpawnTrust::Trusted)
         .0
         .initialization_options
         .map(InitializationOptions::into_value)
@@ -1609,7 +1717,7 @@ mod tests {
     use std::{assert_matches, fs};
 
     use super::*;
-    use crate::config::{BuiltinServer, ServerCommand};
+    use crate::config::{BuiltinServer, RootUri, ServerCommand};
     use crate::test_support::fake_executable;
 
     struct Layout {
@@ -1892,6 +2000,89 @@ mod tests {
                 .any(|m| m.contains("installed inside the workspace")),
             "{:?}",
             captured.messages()
+        );
+    }
+
+    /// How the unpinnable server of a warning test is launched.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UnpinnedLaunch {
+        /// Installed outside the workspace, without a TypeScript next to it.
+        Outside,
+        /// The same install, with the workspace root above it.
+        InsideWorkspace,
+        PackageRunner,
+    }
+
+    #[rstest::rstest]
+    #[case::sent(UnpinnedLaunch::Outside, RootUri::Workspace, false, false)]
+    #[case::root_off(UnpinnedLaunch::Outside, RootUri::None, false, true)]
+    #[case::untrusted(UnpinnedLaunch::Outside, RootUri::Workspace, true, true)]
+    #[case::untrusted_root_off(UnpinnedLaunch::Outside, RootUri::None, true, true)]
+    #[case::inside_workspace(UnpinnedLaunch::InsideWorkspace, RootUri::None, false, false)]
+    #[case::package_runner(UnpinnedLaunch::PackageRunner, RootUri::None, false, false)]
+    #[case::package_runner_sent(UnpinnedLaunch::PackageRunner, RootUri::Workspace, false, false)]
+    fn test_unpinned_warnings_rule_out_workspace_code_only_for_an_outside_server(
+        #[case] launch: UnpinnedLaunch,
+        #[case] root_uri: RootUri,
+        #[case] untrusted: bool,
+        #[case] reassured: bool,
+        #[values(None, Some(serde_json::json!({"preferences": {}})))] options: Option<
+            serde_json::Value,
+        >,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let layout = global_install(false);
+        let root = if launch == UnpinnedLaunch::InsideWorkspace {
+            layout.base.clone()
+        } else {
+            layout.base.join("ws")
+        };
+        let roots = WorkspaceRoots::for_test(vec![root], vec![]);
+        let trust = if untrusted {
+            SpawnTrust::Untrusted(UntrustedVetting::new(
+                roots.clone(),
+                ServerCommand::from_static(SERVER_STEM),
+            ))
+        } else {
+            SpawnTrust::Trusted
+        };
+        let mut unpinned = if launch == UnpinnedLaunch::PackageRunner {
+            let mut runner = config("npx");
+            runner.args = ServerArgs::new([SERVER_STEM]).unwrap();
+            runner
+        } else {
+            config(SERVER_STEM)
+        };
+        unpinned.root_uri = root_uri;
+        let skipped = options.is_some();
+        unpinned.initialization_options = options.map(InitializationOptions::from);
+        let captured = crate::test_lsp::CapturedLogs::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(captured.clone()));
+
+        let (_, pinned) =
+            plan_typescript(unpinned, env_with_path(&layout.bin)).apply(&roots, &trust);
+
+        assert_eq!(pinned, None);
+        let messages = captured.messages();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let sent = root_uri == RootUri::Workspace && !untrusted;
+        assert_eq!(
+            messages[0].contains("root_uri = \"workspace\""),
+            reassured && !untrusted && !skipped,
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages[0].contains("does not look up the workspace's TypeScript"),
+            reassured,
+            "{messages:?}"
+        );
+        assert_eq!(messages[0].contains("may run"), !reassured, "{messages:?}");
+        assert_eq!(
+            messages[0].contains("root_uri = \"none\""),
+            sent,
+            "{messages:?}"
         );
     }
 
@@ -2560,7 +2751,7 @@ mod tests {
         let boundary = WorkspaceRoots::from_paths(std::slice::from_ref(&layout.base)).unwrap();
 
         assert_eq!(plan.pin_inside(&boundary), Some(layout.tsserver.clone()));
-        let (applied, pinned) = plan.apply(&roots);
+        let (applied, pinned) = plan.apply(&roots, &SpawnTrust::Trusted);
 
         assert_eq!(pinned.as_deref(), Some(layout.tsserver.as_path()));
         assert_eq!(
@@ -2579,7 +2770,7 @@ mod tests {
 
         assert!(plan.has_unpinnable_launcher());
         assert_eq!(
-            plan.apply(&WorkspaceRoots::default())
+            plan.apply(&WorkspaceRoots::default(), &SpawnTrust::Trusted)
                 .0
                 .initialization_options,
             None

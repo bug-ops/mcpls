@@ -242,7 +242,7 @@ THEN memory held for pending events never exceeds the bound
 | FR-025 | AFTER a `Rescan`, `Lost` or `Partial` sweep THE SYSTEM SHALL report as deleted every known path under the swept directory that is gone, closing its tracked document. Known paths are a bounded set of 10,000 reported files. A failed sweep delivery is made up for from that sweep's own starting point, and a failed `Cut` delivery lists that directory again | must |
 | FR-026 | WHEN a directory appears (created or moved in) THE SYSTEM SHALL list it, at most 10,000 files and 10,000 directories, and report the files as created. A cut listing gets one `Cut` sweep of that directory, which also reports files with old modification times and recovers no deletions | must |
 | FR-027 | A root SHALL be partial only when part of it may go unreported: on Linux a directory-capped listing, the watch cap, the system watch limit, a directory whose watch was refused (it is asked for again), or new directories still appearing after 64 watch-and-list rounds or `MAX_SCANNED_DIRS` (10,000); on any platform a directory or entry that cannot be read (FR-036), a recursive watch that could not be installed, or a watcher that failed to start. A recursive backend never becomes partial from a cut listing. A newly watched directory SHALL be listed again after its watch is installed, so a file created between the first listing and the watch is reported (#1092, #1093) | must |
-| FR-028 | BEFORE a routed request to a server with at least one registered watcher THE SYSTEM SHALL send it the pending changes, waiting at most 250 ms and never for another server | must |
+| FR-028 | BEFORE a routed request to a server with at least one registered watcher THE SYSTEM SHALL send it the pending changes, waiting at most 250 ms and never for another server. Pending means delivered by the operating system: the ordering does not cover an event that has not arrived yet (see Documented residuals) | must |
 | FR-029 | PER connection: 64 registrations, 512 watchers, 1,024 B per glob, 64 KiB of glob text, 256 B per registration id. An over-bound registration is truncated and answered normally, and undecodable parameters are answered `-32602`. A relative pattern whose base is outside the workspace roots never matches, and a glob that does not compile is skipped. Per request at most 1,024 watchers are parsed; past it the registration is truncated. A registration whose globs do not compile together is matched watcher by watcher. Globs use literal separators and are case-insensitive on macOS and Windows | must |
 | FR-030 | Event bounds: 8,192 queued events and 20,000 pending paths (past either, rescan), 4,096 B per path, 1,000 events per notification, flush after 100 ms of quiet or 1 s of age, 8 queued batches per connection (past it the delivery counts as lost) | must |
 | FR-031 | THE SYSTEM SHALL keep an internal `Placed` change kind for a file that appeared by rename into place, was not removed first and is not known. WHEN a notification is built for a connection, `Placed` SHALL become created if the watcher wants created, else changed if it wants changed, else nothing. A watcher without the create kind therefore still hears the first atomic save of a never-reported file (#1058) | must |
@@ -278,7 +278,7 @@ THEN memory held for pending events never exceeds the bound
 | NFR-003 | Event rate | Notifications are coalesced by the settle window and bounded per notification (FR-030); there is no separate per-interval rate limit |
 | NFR-004 | Security | No path outside the workspace roots is reported; no symlink is followed out of a root; path and pattern lengths are bounded; server-supplied glob patterns cannot cause unbounded matching time |
 | NFR-005 | Untrusted mode | In `--workspace-trust untrusted` the feature is fully off |
-| NFR-006 | Portability | Tests do not rely on platform-specific event ordering or symlink availability on Windows, and fake executables use `.exe` on Windows. Engine tests use an injected clock where one exists. Tests that drive a real watcher or a real process (the native-watcher engine test and the process-level `lifecycle_acceptance` tests) may poll until a deadline for an observable condition, and may use one bounded wait where the absence of an event is asserted or the first-sweep settle is awaited; they do not use a fixed sleep as the only synchronisation, except a short deliberate delay that simulates operating-system event latency (#1068) |
+| NFR-006 | Portability | Tests do not rely on platform-specific event ordering or symlink availability on Windows, and fake executables use `.exe` on Windows. Engine tests use an injected clock where one exists. Tests that drive a real watcher or a real process (the native-watcher engine test and the process-level `lifecycle_acceptance` tests) may poll until a deadline for an observable condition, and may use one bounded wait where the absence of an event is asserted or the first-sweep settle is awaited; they do not use a fixed sleep as the only synchronisation, except a deliberate delay that simulates operating-system event latency (#1068). A deadline on an event of the real watcher allows for late delivery (3 min, #1141), and those tests run first and with no other test beside them (`.config/nextest.toml`), because `FSEvents` lost events while the test suite churned the file system. The order of FR-028 is checked without a clock by an engine test; the process-level test keeps the tree busy, so that for 1 s (FR-030) only a flush sends the change, waits 500 ms for the event and passes if one of 5 attempts shows the order (#1134) |
 | NFR-007 | Isolation | A slow or failed server does not block event processing for another server (graceful degradation, [[constitution]] Section I) |
 | NFR-008 | Concurrency | No registry or tracker lock is held across an `await` on an LSP write |
 | NFR-009 | Compatibility | Any new tool or capability field is recorded in `CHANGELOG.md` with its PR link; pre-1.0 compatibility is not a constraint |
@@ -329,9 +329,15 @@ THEN memory held for pending events never exceeds the bound
 - A deletion of a file mcpls never reported (not known, or evicted from the 10,000 known paths)
   that happens during an event loss is not reported. A very large recursive removal can be
   under-reported for the same reason.
-- A write younger than the operating system's event latency can be overtaken by a request, as can
-  a write just after a root is first watched. Whether a server applies the notification before it
-  answers is server-dependent.
+- A write whose event the operating system has not delivered yet can be overtaken by a request,
+  as can a write just after a root is first watched. A flush that takes longer than 250 ms also
+  lets the request go first. Whether a server applies the notification before it answers is
+  server-dependent.
+- Neither the latency nor the delivery of an event is guaranteed. On a heavily loaded machine
+  macOS `FSEvents` has delivered a rename 15 minutes late, and has delivered nothing for a write
+  within 30 minutes, with no rescan flag (#1141). mcpls cannot detect such a loss and does not
+  poll to make up for it, so the change stays unreported until a later event or sweep covers
+  the file.
 - A request does not wait for a sweep.
 
 ### Known bounds tracked as follow-ups

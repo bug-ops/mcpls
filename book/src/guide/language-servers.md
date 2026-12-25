@@ -64,7 +64,7 @@ file_patterns = ["**/*.php"]
 project_markers = ["composer.json"]
 ```
 
-phpactor reads only the first workspace root and does not start in [untrusted-workspace mode](../advanced/untrusted-mode.md).
+phpactor reads only the first workspace root, so list its project first in `workspace.roots`; mcpls logs a warning when there are more roots. It does not start in [untrusted-workspace mode](../advanced/untrusted-mode.md).
 
 **Shell scripts with bash-language-server:**
 
@@ -141,7 +141,6 @@ language_id = "typescript"
 command = "typescript-language-server"
 args = ["--stdio"]
 file_patterns = ["**/*.ts", "**/*.tsx"]
-root_uri = "none"
 
 [lsp_servers.heuristics]
 project_markers = ["package.json"]

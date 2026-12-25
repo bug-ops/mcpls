@@ -17,7 +17,7 @@ use lsp_types::{
     GeneralClientCapabilities, InitializeParams, InitializeRequest, InitializeResult,
     InitializedNotification, InitializedParams, PositionEncodingKind, Request,
     ResourceOperationKind, ServerCapabilities, ShutdownRequest, StaleRequestSupportOptions,
-    SymbolKind, Uri, WorkspaceFolder,
+    SymbolKind, WorkspaceFolder,
 };
 use tokio::process::Command;
 use tokio::sync::mpsc;
@@ -307,6 +307,30 @@ impl SpawnTrust {
     }
 }
 
+/// Whether `initialize` carries `rootUri` for a server, decided in one place
+/// for the handshake, the tsserver warnings and the failure hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootUriDisposition {
+    /// `rootUri` names the first workspace root.
+    Sent,
+    /// The entry's `root_uri` is `none`, or there is no workspace root.
+    Withheld,
+    /// The entry asks for the root, and untrusted mode withholds it.
+    WithheldUntrusted,
+}
+
+impl RootUriDisposition {
+    /// The disposition for an entry with `root_uri` under `trust` and `roots`.
+    pub fn of(root_uri: RootUri, trust: &SpawnTrust, roots: &WorkspaceRoots) -> Self {
+        match root_uri {
+            RootUri::None => Self::Withheld,
+            RootUri::Workspace if roots.canonical().is_empty() => Self::Withheld,
+            RootUri::Workspace if trust.vetting().is_some() => Self::WithheldUntrusted,
+            RootUri::Workspace => Self::Sent,
+        }
+    }
+}
+
 /// A [`ServerInitConfig`] that [`ServerInitConfig::for_respawn`] vetted, so a
 /// respawn spawns exactly what was checked. The spawn still re-runs the
 /// argument backstop on purpose (#736): a workspace file can become
@@ -479,13 +503,12 @@ impl ServerInitConfig {
         Some(baseline)
     }
 
-    fn root_uri(&self, folders: &[WorkspaceFolder]) -> Option<Uri> {
-        match self.server_config.root_uri {
-            RootUri::Workspace if self.trust.vetting().is_none() => {
-                folders.first().map(|folder| folder.uri.clone())
-            }
-            RootUri::Workspace | RootUri::None => None,
-        }
+    fn root_uri_disposition(&self) -> RootUriDisposition {
+        RootUriDisposition::of(
+            self.server_config.root_uri,
+            &self.trust,
+            &self.workspace_roots,
+        )
     }
 
     /// Whether a connection of this server is offered
@@ -674,7 +697,7 @@ impl ServerInitConfig {
             plan.vet_untrusted(vetting)
                 .map_err(|refusal| self.refusal(refusal))?;
         }
-        let (server_config, auto_pin) = plan.apply(&self.workspace_roots);
+        let (server_config, auto_pin) = plan.apply(&self.workspace_roots, &self.trust);
         Ok(VettedInitConfig(Self {
             server_config,
             auto_pin,
@@ -968,6 +991,7 @@ impl LspServer {
     /// manifests, so it runs on the blocking pool; the hint is dropped when the
     /// pool is shutting down.
     async fn init_failure_hint(config: &ServerInitConfig) -> Option<InitFailureHint> {
+        let root_uri = config.root_uri_disposition();
         let config = config.clone();
         let hint = on_blocking_pool(BackgroundTask::ServerPlanning, move || {
             tsserver_pin::init_failure_hint(
@@ -980,6 +1004,10 @@ impl LspServer {
         hint.unwrap_or_else(|error| {
             debug!(error = %ErrorChain(&error), "Dropped the init failure hint");
             None
+        })
+        .or_else(|| {
+            (root_uri == RootUriDisposition::WithheldUntrusted)
+                .then_some(InitFailureHint::RootUriWithheldUntrusted)
         })
     }
 
@@ -1362,6 +1390,11 @@ impl LspServer {
             .collect::<Result<Vec<_>>>()?;
 
         let capabilities = Self::connection_capabilities(client, config);
+        let root_uri = match config.root_uri_disposition() {
+            RootUriDisposition::Sent => workspace_folders.first().map(|folder| folder.uri.clone()),
+            RootUriDisposition::Withheld | RootUriDisposition::WithheldUntrusted => None,
+        };
+        let folder_count = workspace_folders.len();
 
         let params = InitializeParams {
             process_id,
@@ -1369,7 +1402,7 @@ impl LspServer {
                 deprecated,
                 reason = "servers without workspace folder support, such as phpactor, only read `root_uri`"
             )]
-            root_uri: config.root_uri(&workspace_folders),
+            root_uri,
             initialization_options: config
                 .server_config()
                 .initialization_options
@@ -1414,6 +1447,8 @@ impl LspServer {
             result.server_info.as_ref(),
         ));
 
+        Self::warn_if_later_roots_unserved(config, &result.capabilities, folder_count);
+
         let position_encoding = result
             .capabilities
             .position_encoding
@@ -1446,6 +1481,34 @@ impl LspServer {
         .await?;
 
         Ok((result.capabilities, position_encoding))
+    }
+
+    /// Warns when the server is rooted at the first workspace root only: it
+    /// got `rootUri` and reports no workspace folder support, so a project in
+    /// a later root may give empty results (#1133).
+    fn warn_if_later_roots_unserved(
+        config: &ServerInitConfig,
+        capabilities: &ServerCapabilities,
+        folder_count: usize,
+    ) {
+        let supports_folders = capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.workspace_folders.as_ref())
+            .and_then(|folders| folders.supported)
+            .unwrap_or(false);
+        if folder_count > 1
+            && !supports_folders
+            && config.root_uri_disposition() == RootUriDisposition::Sent
+        {
+            warn!(
+                server = %config.server_config.id(),
+                workspace_roots = folder_count,
+                "server reports no workspace folder support, so it may serve only the first \
+                 workspace root and return empty results for the others; list the project it \
+                 should serve first in workspace.roots"
+            );
+        }
     }
 
     /// Get server capabilities.
@@ -3617,10 +3680,28 @@ sleep 5
             }
         }
 
+        fn entry(language: &str, root_uri_line: &str) -> LspServerConfig {
+            toml::from_str(&format!(
+                "language_id = \"{language}\"\ncommand = \"tsls\"\n{root_uri_line}\n"
+            ))
+            .unwrap()
+        }
+
         async fn sent_root_uri(
             server_config: LspServerConfig,
             roots: Vec<PathBuf>,
             trust: SpawnTrust,
+        ) -> serde_json::Value {
+            initialize_against(server_config, roots, trust, serde_json::json!({})).await
+        }
+
+        /// Initializes against a fake server answering with `capabilities`,
+        /// and returns the `rootUri` it received.
+        async fn initialize_against(
+            server_config: LspServerConfig,
+            roots: Vec<PathBuf>,
+            trust: SpawnTrust,
+            capabilities: serde_json::Value,
         ) -> serde_json::Value {
             let (client, mut server) = fake_lsp_client();
             let config = ServerInitConfig::new(
@@ -3639,7 +3720,7 @@ sleep 5
             write_success_response(
                 &mut server.read_half_stdin,
                 &request["id"].clone(),
-                serde_json::json!({ "capabilities": {} }),
+                serde_json::json!({ "capabilities": capabilities }),
             )
             .await;
             init_task.await.unwrap().unwrap();
@@ -3648,9 +3729,108 @@ sleep 5
         }
 
         #[rstest::rstest]
+        #[case::no_folder_support(RootUri::Workspace, 2, serde_json::json!({}), true)]
+        #[case::folders_unsupported(
+            RootUri::Workspace,
+            2,
+            serde_json::json!({"workspace": {"workspaceFolders": {"supported": false}}}),
+            true
+        )]
+        #[case::folders_supported(
+            RootUri::Workspace,
+            2,
+            serde_json::json!({"workspace": {"workspaceFolders": {"supported": true}}}),
+            false
+        )]
+        #[case::single_root(RootUri::Workspace, 1, serde_json::json!({}), false)]
+        #[case::root_withheld(RootUri::None, 2, serde_json::json!({}), false)]
+        #[tokio::test]
+        async fn test_warns_when_only_the_first_root_is_served(
+            #[case] root_uri: RootUri,
+            #[case] root_count: usize,
+            #[case] capabilities: serde_json::Value,
+            #[case] warns: bool,
+        ) {
+            use tracing_subscriber::layer::SubscriberExt as _;
+
+            let dirs: Vec<TempDir> = (0..root_count).map(|_| TempDir::new().unwrap()).collect();
+            let roots = dirs.iter().map(canonical_root).collect();
+            let logs = crate::test_lsp::CapturedLogs::default();
+            let _guard =
+                tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+
+            initialize_against(
+                with_root_uri(root_uri),
+                roots,
+                SpawnTrust::Trusted,
+                capabilities,
+            )
+            .await;
+
+            assert_eq!(
+                logs.messages()
+                    .iter()
+                    .any(|message| message.contains("only the first workspace root")),
+                warns,
+                "{:?}",
+                logs.messages()
+            );
+        }
+
+        #[cfg(unix)]
+        #[rstest::rstest]
+        #[case::untrusted(RootUri::Workspace, true, true)]
+        #[case::untrusted_root_off(RootUri::None, true, false)]
+        #[case::trusted(RootUri::Workspace, false, false)]
+        #[tokio::test]
+        async fn test_failed_initialize_explains_a_root_uri_withheld_by_untrusted_mode(
+            #[case] root_uri: RootUri,
+            #[case] untrusted: bool,
+            #[case] hinted: bool,
+        ) {
+            let (workspace, server_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let roots = WorkspaceRoots::for_test(vec![canonical_root(&workspace)], vec![]);
+            let script = server_dir.path().join("server.sh");
+            std::fs::write(&script, "exit 1\n").unwrap();
+            let mut server_config = with_root_uri(root_uri);
+            server_config.command = ServerCommand::from_static("sh").into();
+            server_config.args =
+                crate::config::ServerArgs::new([script.to_string_lossy().to_string()]).unwrap();
+            let trust = if untrusted {
+                SpawnTrust::Untrusted(UntrustedVetting::new(
+                    roots.clone(),
+                    ServerCommand::from_static("sh"),
+                ))
+            } else {
+                SpawnTrust::Trusted
+            };
+            let config = ServerInitConfig::new(
+                server_config,
+                roots,
+                PositionEncodings::DEFAULT,
+                std::sync::Arc::default(),
+            )
+            .with_trust(trust);
+
+            let error = LspServer::spawn(config).await.map(|_| ()).unwrap_err();
+
+            assert_eq!(
+                error.to_string().contains("sent no rootUri"),
+                hinted,
+                "{error}"
+            );
+        }
+
+        #[rstest::rstest]
         #[case::workspace(with_root_uri(RootUri::Workspace), true)]
         #[case::none(with_root_uri(RootUri::None), false)]
         #[case::default_typescript(LspServerConfig::typescript(), false)]
+        #[case::renamed_typescript_wrapper(entry("typescript", ""), false)]
+        #[case::typescript_react(entry("typescriptreact", ""), false)]
+        #[case::javascript(entry("javascript", ""), false)]
+        #[case::javascript_react(entry("javascriptreact", ""), false)]
+        #[case::typescript_opt_in(entry("typescript", "root_uri = \"workspace\""), true)]
+        #[case::other_language(entry("php", ""), true)]
         #[tokio::test]
         async fn test_root_uri_is_the_first_workspace_root_unless_withheld(
             #[case] server_config: LspServerConfig,
