@@ -40,7 +40,7 @@ A tool call for a language whose server has not registered yet returns the retry
 For each server mcpls:
 
 1. Spawns the process with a cleared environment plus an allowlist of variables and the entry's `env` ([Security and Trust](security.md)).
-2. Sends `initialize` with the workspace folders (and the first of them as `rootUri`, unless [`root_uri`](../reference/config.md#root_uri) or untrusted mode withholds it), the position encodings it prefers, and the `initialization_options` from the entry. The request is bounded by `timeout_seconds` (default 30, at most 900).
+2. Sends `initialize` with the workspace folders (and the first of them as `rootUri`, unless [`root_uri`](../reference/config.md#root_uri) or untrusted mode withholds it; a server of a [`per_root`](../reference/config.md#root_uri) entry gets its own root first), the position encodings it prefers, and the `initialization_options` from the entry. The request is bounded by `timeout_seconds` (default 30, at most 900).
 3. Reads the server's capabilities from the reply. Tool support is derived from these.
 4. Sends `initialized`, and then the entry's `settings` with `workspace/didChangeConfiguration`.
 
@@ -116,7 +116,7 @@ An on-demand server is **dormant** until a request needs it. It keeps its place 
 | Starts a dormant server | Leaves it dormant |
 |-------------------------|-------------------|
 | A tool call routed to it, such as `get_hover` or `get_diagnostics` on one of its files | `get_cached_diagnostics`, and reading or subscribing to a diagnostics resource |
-| `workspace_symbol_search` when it is the only eligible server | `workspace_symbol_search` fanned out to several servers (its outcome is `not_started`) |
+| `workspace_symbol_search` when it is the only eligible server, or is one of the servers of a [`per_root`](../reference/config.md#root_uri) entry | `workspace_symbol_search` fanned out to several other servers (its outcome is `not_started`) |
 | `restart_server` naming it | `restart_server` with `all: true`, and `get_tool_support` |
 
 The first call waits for the start, for up to `indexing_ready_timeout_seconds`. Concurrent calls share one start.
@@ -125,6 +125,7 @@ The first call waits for the start, for up to `indexing_ready_timeout_seconds`. 
 - If the start fails, the call returns `ServerFailedToStart` and the server stays dormant. A later call tries again, after a backoff. `restart_server` naming the server [skips that backoff](../tools/server-control.md#restart_server).
 - A cache read of a dormant server returns the retryable `ServerNotStarted` (`-32055`) instead of an empty list.
 - A `workspace_symbol_search` fanned out to servers that are all dormant has nobody to answer and fails with the same error. Make a call on one of their files first.
+- The servers of a `per_root` entry are the exception: a symbol search starts the dormant ones and respawns the crashed ones, so that it covers every root, even when other servers answer it too. It waits for them up to `indexing_ready_timeout_seconds`, starts at most `workspace.max_concurrent_server_starts` at once, and reports one that is still starting as `initializing`.
 
 > [!NOTE]
 > Before its first call, `get_tool_support` reports a dormant server as `not_started` with the reason `on_demand`, and the coverage of tools only it serves reads `unknown`. The tools still work: calling one starts the server.
@@ -171,6 +172,7 @@ These skip rules are fixed.
 | A write a few milliseconds before a tool call | The operating system may not have delivered the event yet, so that one answer can miss it. Whether a server applies a notification before it answers is also up to the server |
 | The first moments of a watch | Right after a root is first watched, the operating system may deliver its first events late, so a write 100 ms before a tool call can reach the server after that call. No change is lost: the server receives it a few hundred milliseconds later |
 | macOS combining several events | A new file can be reported as changed, or the reverse |
+| A change macOS loses without saying so | macOS can drop a change event and report no loss, so a fully watched root is also swept every 5 minutes for modified files and known files that are gone, with the same gaps as after a lost event. Such a change can take that long to arrive |
 | Network file systems (NFS, SMB) | Changes made on another machine are usually not seen, and mcpls cannot detect that it is on such a mount. Use `restart_server` |
 | Lost events (overflow) or a notification that could not be sent | mcpls sweeps the root for modified files and for known files that are gone. A deletion goes unnoticed only for a file mcpls never reported, or no longer remembers (it keeps the last 10,000). A file moved in, or extracted with its old timestamp, during the loss can be missed too: the sweep looks for recent modification times |
 | A root with more than 100,000 files after a lost event | The sweep stops at 100,000 entries and the loss stays recorded, so the next loss sweep looks further back and can report files again that a server already heard of. Files beyond the limit are not reported |
@@ -180,7 +182,7 @@ These skip rules are fixed.
 | A directory mcpls cannot read (for example, no permission) | The root is partly watched and swept every 2 minutes, and mcpls logs `a workspace root is only partially watched`. Changes inside that directory are not seen while it stays unreadable. Once a sweep can read it again, mcpls looks there for files modified since it was lost |
 | A server registering more than 64 registrations or 512 patterns, or a pattern over 1024 bytes | The excess is ignored and mcpls logs `file watcher registrations exceed the limit` |
 
-A sweep also runs once shortly after a server first registers, to catch files modified while it was starting. A server that drops all its patterns and registers again gets a sweep for what changed in between, including the deletions of up to 10,000 files per server made while it had no watchers and another server watched (past that, the rest of the deletions go untold and mcpls logs it at debug level). Servers that register together share one walk of a root, and each hears only of changes since its own registration; a server that registers while a walk is running costs a second walk. A walk, including a sweep after a loss or a lapse, that is interrupted by a server dropping its patterns owes its span to the next sweep, so that span is not lost. A delivery that fails only after watching has stopped is not retried until the next loss. A fully watched root is never swept on a timer.
+A sweep also runs once shortly after a server first registers, to catch files modified while it was starting. A server that drops all its patterns and registers again gets a sweep for what changed in between, including the deletions of up to 10,000 files per server made while it had no watchers and another server watched (past that, the rest of the deletions go untold and mcpls logs it at debug level). Servers that register together share one walk of a root, and each hears only of changes since its own registration; a server that registers while a walk is running costs a second walk. A walk, including a sweep after a loss or a lapse, that is interrupted by a server dropping its patterns owes its span to the next sweep, so that span is not lost. A delivery that fails only after watching has stopped is not retried until the next loss. A fully watched root is swept on a timer only on macOS (see the table).
 
 On Linux and macOS, mcpls also walks the workspace roots before it starts a server that is offered file watching, restarts included. It records the recently modified files, so that the first sweep does not resend the ones that have not changed. This can delay the start: the walk has a budget of 1 second, the start waits for it at most 1.5 seconds, plus 50 ms when something was recorded. If the walk takes longer, or passes 100,000 entries or 32 MiB of paths, mcpls records nothing and does not walk again for that server. It also skips the walk when the server's previous run registered no patterns. Without a record, and always on Windows, the first sweep reports every recently modified file.
 

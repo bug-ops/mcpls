@@ -249,6 +249,10 @@ mod tests {
             ),
             Error::PathOutsideWorkspace(PathBuf::from("/etc/passwd")),
             Error::NotARegularFile(PathBuf::from("/dev/null")),
+            Error::NotUtf8 {
+                path: PathBuf::from("/ws/latin1.rs"),
+                valid_up_to: 6,
+            },
             Error::NoResolvableListenUris,
             Error::ResourceUri(ResourceUriError::MissingScheme(EchoedUri::new("x"))),
             Error::DocumentNotFound(PathBuf::from("/missing.rs")),

@@ -5,7 +5,7 @@
 
 **Give your AI agent a compiler's eye.**
 
-The mcpls command-line tool bridges the Model Context Protocol (MCP) and the Language Server Protocol (LSP). It runs the language servers for your project and exposes their type information, references, diagnostics and refactoring to an AI client as 31 MCP tools. One binary, any language, no runtime dependencies.
+The mcpls command-line tool bridges the Model Context Protocol (MCP) and the Language Server Protocol (LSP). It runs the language servers for your project and exposes their type information, references, diagnostics and refactoring to an AI client as 33 MCP tools. One binary, any language, no runtime dependencies.
 
 Documentation: <https://bug-ops.github.io/mcpls/>
 
@@ -46,7 +46,7 @@ Rust projects work with no configuration. For other languages, see [Minimal Conf
 
 ## Features
 
-- 31 tools: hover, definition, references, diagnostics, rename (including file create, rename and delete operations), code actions, call and type hierarchies, selection and folding ranges, and more
+- 33 tools: hover, definition, references, diagnostics, rename (including file create, rename and delete operations), code actions, call and type hierarchies, selection and folding ranges, and more
 - Symbol-name addressing, `restart_server` and `get_tool_support`, which reports per-server support and indexing status for fanned-out tools
 - `workspace_symbol_search` fans out to every eligible language server and tags each symbol with its server; `get_completions` returns at most 100 ranked items
 - Location tools accept `context: "enclosing_symbol"` or `"symbol_source"` to attach the enclosing symbol or its bounded source text

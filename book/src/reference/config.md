@@ -75,7 +75,7 @@ location_format = "relative"
 
 Array of strings. Default `[]`, meaning the process working directory.
 
-Directories the servers analyze. A server without workspace folder support, such as phpactor, sees only the first one, so it can return empty results for a project in a later root; mcpls logs a warning when such a server is given more than one root. List the project it should serve first. Each must exist and is canonicalized before any server starts. An empty string is rejected. A relative root resolves against the directory of the config file when the file was named explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the process working directory when the file came from the user config directory. A file path is also accepted under a root-level system symlink spelling of a root (for example `/tmp/proj` for a root at `/private/tmp/proj` on macOS); links deeper in the tree are not admitted.
+Directories the servers analyze. A server without workspace folder support sees only the first one, so it can return empty results for a project in a later root; mcpls logs a warning when such a server is given more than one root. Set [`root_uri = "per_root"`](#root_uri) on its entry to run one server per root, which is the default for phpactor. Each must exist and is canonicalized before any server starts. An empty string is rejected. A relative root resolves against the directory of the config file when the file was named explicitly (`--config`, `MCPLS_CONFIG`, or a trusted project-local file), and against the process working directory when the file came from the user config directory. A file path is also accepted under a root-level system symlink spelling of a root (for example `/tmp/proj` for a root at `/private/tmp/proj` on macOS); links deeper in the tree are not admitted.
 
 ### `position_encodings`
 
@@ -181,11 +181,11 @@ One table per language server.
 | `name` | string | the `language_id` | Routing identity |
 | `handles` | array of strings | unset (catch-all) | Routing values this server serves |
 | `indexing` | `"disabled"` | unset | Opt out of indexing gating |
-| `selection` | `"explicit"` or `"auto"` | `"explicit"` | Native TypeScript 7 selection |
+| `selection` | `"explicit"` or `"auto"` | `"explicit"` | Lets mcpls choose the server: native TypeScript 7, or `ty` in place of pyright ([details](#selection)) |
 | `start` | `"eager"` or `"on_demand"` | `"eager"` | When the server starts ([details](#start-and-idle_stop_seconds)) |
 | `idle_stop_seconds` | integer, 60 to 86400 | unset (never) | Stop an idle server ([details](#start-and-idle_stop_seconds)) |
 | `client_file_watching` | `"enabled"` or `"disabled"` | by server | Report file changes to the server ([details](#client_file_watching)) |
-| `root_uri` | `"workspace"` or `"none"` | `"none"` for TypeScript and JavaScript, else `"workspace"` | Whether `initialize` carries `rootUri` ([details](#root_uri)) |
+| `root_uri` | `"workspace"`, `"none"` or `"per_root"` | `"none"` for TypeScript and JavaScript, `"per_root"` for phpactor, else `"workspace"` | Whether `initialize` carries `rootUri`, and whether each root gets its own server ([details](#root_uri)) |
 
 ### `file_patterns`
 
@@ -242,7 +242,7 @@ The server starts if any marker exists in the workspace tree, searched to `heuri
 
 ### `name`
 
-The routing identity, used by `--allow-server`, `restart_server` and error messages. Two servers may share a `language_id`, but each needs a distinct identity.
+The routing identity, used by `--allow-server`, `--allow-root-uri`, `restart_server` and error messages. Two servers may share a `language_id`, but each needs a distinct identity.
 
 ### `handles`
 
@@ -257,7 +257,7 @@ Restricts a server to exactly the listed routing values; unset means catch-all, 
 | `implementation` | `go_to_implementation` |
 | `references` | `get_references` |
 | `diagnostics` | `get_diagnostics` and `get_cached_diagnostics` |
-| `rename` | `rename_symbol`, `prepare_rename` |
+| `rename` | `rename_symbol`, `prepare_rename`, `get_file_rename_edits` |
 | `completions` | `get_completions` |
 | `signature_help` | `get_signature_help` |
 | `document_symbols` | `get_document_symbols` |
@@ -288,7 +288,10 @@ Set to `"disabled"` to exempt this server from indexing-readiness gating, for a 
 
 ### `selection`
 
-Valid only on a `typescript-language-server` command, and written on the generated default `typescript` entry. `"auto"` lets mcpls replace `command` and `args` with the native TypeScript 7 server. See [TypeScript](../advanced/typescript.md#option-2-let-mcpls-choose).
+`"auto"` lets mcpls choose what to run. It is valid only on a `typescript-language-server` or `pyright-langserver` command, and it is written on the generated default `typescript` and `python` entries. `"explicit"` runs `command` as written.
+
+- **TypeScript.** mcpls may replace `command` and `args` with the native TypeScript 7 server. See [TypeScript](../advanced/typescript.md#option-2-let-mcpls-choose).
+- **Python.** When `pyright-langserver` is not on the server's `PATH` and `ty` is, outside every workspace root, mcpls runs `ty server` instead and logs it. The server is then known as `ty`, unless the entry has an explicit `name`, more than one entry was replaced or an entry already has that id; in those cases it keeps the entry's id. `--allow-server` still takes the entry's id.
 
 ### `start` and `idle_stop_seconds`
 
@@ -311,11 +314,24 @@ Whether mcpls offers the server `workspace/didChangeWatchedFiles` and reports on
 
 ### `root_uri`
 
-`"workspace"` sends the first workspace root as `rootUri`, which a server without workspace folder support needs; `"none"` sends null. `workspaceFolders` carries every root either way.
+`"workspace"` sends the first workspace root as `rootUri`, which a server without workspace folder support needs; `"none"` sends null. `workspaceFolders` carries every root with either. `"per_root"` runs [one server per root](#one-server-per-root), for a server that analyzes only the project named by `rootUri`.
 
-The default depends on `language_id`: `"none"` for `typescript`, `javascript`, `typescriptreact` and `javascriptreact` in any letter case, whatever the `command`, and `"workspace"` for every other language. `typescript-language-server` uses `rootUri` to look up the workspace's own `tsserver`, so set `"workspace"` on such an entry only if you want that ([TypeScript](../advanced/typescript.md#rooturi)). In an [untrusted workspace](../advanced/untrusted-mode.md) no server gets `rootUri`.
+The default depends on the entry: `"none"` for the languages `typescript`, `javascript`, `typescriptreact` and `javascriptreact` in any letter case, whatever the `command`; `"per_root"` for a `phpactor` command; `"workspace"` for every other. `typescript-language-server` uses `rootUri` to look up the workspace's own `tsserver`, so set `"workspace"` or `"per_root"` on such an entry only if you want that ([TypeScript](../advanced/typescript.md#rooturi)). In an [untrusted workspace](../advanced/untrusted-mode.md) a server gets `rootUri` only with [`--allow-root-uri`](cli.md#--workspace-trust-and---allow-server).
 
-A server that gets `rootUri` and has no workspace folder support sees only the first of `workspace.roots`; mcpls logs a warning when a server that reports no such support is given more. Some servers, such as clangd and `typescript-language-server`, do not report it and still serve files of every root; for them the warning can be ignored.
+A server that gets `rootUri` and has no workspace folder support sees only the first of `workspace.roots`; mcpls logs a warning when a server that reports no such support is given more. It does not warn for clangd and `typescript-language-server`, which serve files of every root without reporting the support.
+
+#### One server per root
+
+With `"per_root"`, mcpls runs a server for each workspace root in which the entry's [`project_markers`](#heuristics) are found, for at most 8 roots, in the order of `workspace.roots`. Give such an entry `project_markers`: an entry without them matches every root.
+
+- Every workspace root belongs to one of these servers: the one of the innermost matching root that contains it, else the first. Each server gets its own root as `rootUri` and first workspace folder, followed by the other roots that belong to it, and is told about file changes only below them.
+- A file goes to the server of the innermost root that contains it. Diagnostics a server publishes for a file of another server are dropped.
+- A request about a symbol, such as `get_references`, `rename_symbol` or a call hierarchy, goes to one server, so uses in the roots of the other servers are missing without a notice. With nested roots, a symbol declared in the inner root loses its uses in the outer one.
+- A single server keeps the entry's id. Two or more are called `<id>#1`, `<id>#2` and so on, logged at startup with their roots. `restart_server` accepts such an id, or the entry's id for all of them. The `server` filter of the log and message tools takes the numbered ids, while `--allow-server` and `--allow-root-uri` take the entry's id.
+- [`workspace_symbol_search`](../tools/code-intelligence.md#workspace_symbol_search) asks all of them and starts the ones that are dormant or have crashed.
+- Each is a server of its own for [`start` and `idle_stop_seconds`](#start-and-idle_stop_seconds) and for `max_concurrent_server_starts`, and uses its own memory.
+
+phpactor runs PHP code of the root it is given, so this default runs that code for every matching root ([Security and Trust](../advanced/security.md)). `root_uri = "workspace"` keeps a single server.
 
 ## Complete examples
 

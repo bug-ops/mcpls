@@ -5,8 +5,8 @@ use std::str::FromStr;
 
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
-use mcpls_core::WorkspaceTrust;
 use mcpls_core::config::{ConfigOrigin, ServerId};
+use mcpls_core::{ServerAllowlist, ServerNotAllowed, WorkspaceTrust};
 
 use crate::logging::{LogFilter, LogFormat};
 
@@ -155,6 +155,17 @@ pub struct Args {
     #[arg(long, value_name = "ID", value_parser = parse_server_id)]
     pub allow_server: Vec<ServerId>,
 
+    /// Give this allowed server `rootUri` in an untrusted workspace
+    /// (repeatable).
+    ///
+    /// Without it no server gets `rootUri` in this mode, and some, such as
+    /// phpactor, cannot start. The server then loads every workspace root it
+    /// covers as a project and may run code from it; phpactor runs PHP code of
+    /// the root. Requires `--workspace-trust untrusted` and the same id in
+    /// `--allow-server`.
+    #[arg(long, value_name = "ID", value_parser = parse_server_id)]
+    pub allow_root_uri: Vec<ServerId>,
+
     /// Logging level or filter directives
     ///
     /// A level (trace, debug, info, warn, error, off) or comma-separated
@@ -280,9 +291,10 @@ impl Args {
     /// # Errors
     ///
     /// An `ArgumentConflict` usage error (exit code 2 through
-    /// [`clap::Error::exit`]) when `--allow-server` is given without
-    /// `--workspace-trust untrusted`, or `--workspace-trust untrusted` is
-    /// combined with `--trust-project-config` (also set by
+    /// [`clap::Error::exit`]) when `--allow-server` or `--allow-root-uri` is
+    /// given without `--workspace-trust untrusted`, `--allow-root-uri` names a
+    /// server that `--allow-server` does not, or `--workspace-trust untrusted`
+    /// is combined with `--trust-project-config` (also set by
     /// `MCPLS_TRUST_PROJECT_CONFIG`).
     pub fn workspace_trust(&self) -> Result<WorkspaceTrust, clap::Error> {
         let conflict = |message: &str| {
@@ -292,14 +304,27 @@ impl Args {
             WorkspaceTrustMode::Trusted if !self.allow_server.is_empty() => Err(conflict(
                 "--allow-server requires --workspace-trust untrusted",
             )),
+            WorkspaceTrustMode::Trusted if !self.allow_root_uri.is_empty() => Err(conflict(
+                "--allow-root-uri requires --workspace-trust untrusted",
+            )),
             WorkspaceTrustMode::Trusted => Ok(WorkspaceTrust::Trusted),
             WorkspaceTrustMode::Untrusted if self.trust_project_config => Err(conflict(
                 "--workspace-trust untrusted conflicts with --trust-project-config \
                  (or MCPLS_TRUST_PROJECT_CONFIG): an untrusted workspace's own config is never trusted",
             )),
-            WorkspaceTrustMode::Untrusted => {
-                Ok(WorkspaceTrust::untrusted(self.allow_server.iter().cloned()))
-            }
+            WorkspaceTrustMode::Untrusted => self
+                .allow_root_uri
+                .iter()
+                .try_fold(
+                    ServerAllowlist::new(self.allow_server.iter().cloned()),
+                    ServerAllowlist::allow_root_uri,
+                )
+                .map(WorkspaceTrust::Untrusted)
+                .map_err(|ServerNotAllowed(id)| {
+                    conflict(&format!(
+                        "--allow-root-uri {id} requires --allow-server {id}"
+                    ))
+                }),
         }
     }
 }
@@ -338,6 +363,8 @@ fn parse_optional<T: FromStr>(value: &str) -> Result<Option<T>, T::Err> {
 
 #[cfg(test)]
 mod tests {
+    use mcpls_core::RootConsent;
+
     use super::*;
 
     #[test]
@@ -489,6 +516,50 @@ mod tests {
     }
 
     #[test]
+    fn test_allow_root_uri_consents_for_the_named_server_only() {
+        let args = Args::parse_from([
+            "mcpls",
+            "--workspace-trust",
+            "untrusted",
+            "--allow-server",
+            "php",
+            "--allow-server",
+            "rust",
+            "--allow-root-uri",
+            "php",
+        ]);
+
+        let WorkspaceTrust::Untrusted(allowlist) = args.workspace_trust().unwrap() else {
+            panic!("expected untrusted");
+        };
+
+        let consent = |id| allowlist.root_consent(&ServerId::from_static(id));
+        assert_eq!(consent("php"), RootConsent::Send);
+        assert_eq!(consent("rust"), RootConsent::Withhold);
+    }
+
+    #[test]
+    fn test_allow_root_uri_needs_untrusted_mode_and_an_allowed_server() {
+        for args in [
+            &["--allow-root-uri", "php"][..],
+            &[
+                "--workspace-trust",
+                "untrusted",
+                "--allow-server",
+                "rust",
+                "--allow-root-uri",
+                "php",
+            ][..],
+        ] {
+            let args = Args::parse_from(std::iter::once("mcpls").chain(args.iter().copied()));
+            let err = args.workspace_trust().unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert_eq!(err.exit_code(), 2);
+            assert!(err.to_string().contains("--allow-root-uri"));
+        }
+    }
+
+    #[test]
     fn test_untrusted_conflicts_with_trust_project_config() {
         let args = Args::parse_from([
             "mcpls",
@@ -511,7 +582,7 @@ mod tests {
     #[test]
     fn test_workspace_trust_flags_ignore_the_environment() {
         let command = Args::command();
-        for id in ["workspace_trust", "allow_server"] {
+        for id in ["workspace_trust", "allow_server", "allow_root_uri"] {
             let arg = command
                 .get_arguments()
                 .find(|arg| arg.get_id() == id)

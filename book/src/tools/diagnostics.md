@@ -66,6 +66,30 @@ Returns what mcpls already holds for a file, with no new analysis: the diagnosti
 
 While the file's server is still starting it returns the retryable `ServerInitializing` error, and if the server failed to start it returns that failure, instead of an empty list. For a server that [starts on demand](../advanced/lifecycle.md#start-on-demand-and-stop-when-idle) and is not running, it returns the retryable `ServerNotStarted` error (`-32055`) and does not start it; `get_diagnostics` does. An empty list therefore always means "no diagnostics". The same cache backs the `lsp-diagnostics://` resource; see [Diagnostics and Resources](../advanced/diagnostics.md).
 
+## get_workspace_diagnostics
+
+Counts the diagnostics mcpls holds for the whole workspace, so an assistant can see which files have problems without asking about each one. It reads the same cache as `get_cached_diagnostics`, sends nothing to a server and starts none.
+
+Arguments, both optional: `min_severity` (`error`, `warning`, `information` or `hint`, the default, which counts everything) and `limit` (default 50, at most 200 files).
+
+```json
+{ "min_severity": "warning" }
+```
+
+```json
+{
+  "files": [
+    { "file_path": "/work/app/src/parser.rs", "error": 2, "warning": 1, "information": 0, "hint": 0 },
+    { "file_path": "/work/app/src/billing.rs", "error": 0, "warning": 3, "information": 0, "hint": 0 }
+  ],
+  "totals": { "error": 2, "warning": 4, "information": 0, "hint": 0 },
+  "total_files": 2,
+  "truncated": false
+}
+```
+
+Files with the most errors come first, then by path. `totals` and `total_files` cover every matching file, and `truncated: true` means some are not listed. The counts for a file are those of `get_cached_diagnostics`, which also gives the messages. Only published diagnostics are covered, so a file that is missing is not proven clean: the server may not have analyzed it. `evicted: true` means the cache dropped diagnostics to make room.
+
 ## format_document
 
 Returns the text edits that format a whole file.

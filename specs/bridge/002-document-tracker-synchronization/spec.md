@@ -145,6 +145,7 @@ THEN server B receives didOpen (not didChange), independent of server A's sync h
 | FR-013 | WHEN a tracked file was deleted or moved THE SYSTEM SHALL drop it: discard its cached diagnostics and send `didClose` to every server that has it open, before the next cross-file request (references, rename, call and type hierarchy, workspace symbol search) is sent, after a `NotFound` from `ensure_open`, and on every disk-sweep tick (also with no subscription). Only `NotFound` removes an entry; a document locked or in flight is skipped and rechecked later (#1000) | must |
 | FR-014 | THE check of FR-013 SHALL stat at most 1024 tracked paths per call, in one blocking-pool task. With at most 1024 tracked documents every one is checked before each such request; above that (`max_documents` 0 or over 1024) a cursor over the sorted paths covers them in turn, so a vanished file can reach a result for a few calls (#1000) | must |
 | FR-015 | Dropped paths SHALL be queued (deduplicated, at most 256, the oldest dropped with a debug line) for the disk sweep to announce to resource subscribers ([[mcp/002-mcp-resources-diagnostics/spec\|mcp/002]] FR-020), so the announcement can arrive up to one sweep interval late (#1000) | must |
+| FR-016 | WHEN a document read from disk is not valid UTF-8 THE SYSTEM SHALL fail with `Error::NotUtf8`, naming the path and the byte offset of the first invalid byte, as invalid params (#985) | must |
 
 ## 4. Non-Functional Requirements
 

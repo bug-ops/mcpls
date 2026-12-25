@@ -16,10 +16,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::instances::{InstanceScope, innermost_root};
 use super::language_id::LanguageId;
 use super::server::{LaunchCommand, LspServerConfig};
 use super::text_newtype::impl_text_newtype;
@@ -333,6 +335,27 @@ impl EntrySummary {
     }
 }
 
+/// Checks that no two of `cfgs` share an id.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::DuplicateServerId`] naming the first two that do.
+pub fn check_unique_ids<'a>(cfgs: impl IntoIterator<Item = &'a LspServerConfig>) -> Result<()> {
+    let mut seen: HashMap<ServerId, &LspServerConfig> = HashMap::new();
+    for cfg in cfgs {
+        let id = cfg.id();
+        if let Some(previous) = seen.insert(id.clone(), cfg) {
+            return Err(ConfigError::DuplicateServerId {
+                id,
+                first: Box::new(EntrySummary::of(previous)),
+                second: Box::new(EntrySummary::of(cfg)),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for EntrySummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -356,6 +379,94 @@ struct LanguageRoutes {
     /// The single server (if any) that omitted `handles` — serves every
     /// tool not explicitly claimed by another server for this language.
     default: Option<ServerId>,
+}
+
+impl RouteTable {
+    /// The table of `cfgs`, checked against the catch-all and claim rules.
+    fn build<'a>(cfgs: impl Iterator<Item = &'a LspServerConfig>) -> Result<Self> {
+        let mut by_language: HashMap<LanguageId, LanguageRoutes> = HashMap::new();
+        for cfg in cfgs {
+            let id = cfg.id();
+            let routes = by_language.entry(cfg.language_id.clone()).or_default();
+
+            match &cfg.handles {
+                None => {
+                    if let Some(existing) = &routes.default {
+                        return Err(ConfigError::TwoCatchAllServers {
+                            language: cfg.language_id.clone(),
+                            existing: existing.clone(),
+                            id,
+                        }
+                        .into());
+                    }
+                    routes.default = Some(id);
+                }
+                Some(tools) => {
+                    for tool in tools {
+                        if let Some(existing) = routes.explicit.get(tool) {
+                            return Err(ConfigError::ToolClaimedTwice {
+                                tool: *tool,
+                                language: cfg.language_id.clone(),
+                                existing: existing.clone(),
+                                id,
+                            }
+                            .into());
+                        }
+                        routes.explicit.insert(*tool, id.clone());
+                    }
+                }
+            }
+        }
+        Ok(Self { by_language })
+    }
+
+    /// See [`ToolRouter::rebind`].
+    fn rebind(&mut self, settlement: impl Fn(&ServerId) -> ServerSettlement) {
+        for routes in self.by_language.values_mut() {
+            let catch_all = routes.default.clone().map(|id| (settlement(&id), id));
+
+            let dead: Vec<ToolKind> = routes
+                .explicit
+                .iter()
+                .filter(|(_, id)| settlement(id) == ServerSettlement::Failed)
+                .map(|(tool, _)| *tool)
+                .collect();
+            for tool in dead {
+                match &catch_all {
+                    Some((ServerSettlement::Registered, id)) => {
+                        routes.explicit.insert(tool, id.clone());
+                    }
+                    Some((ServerSettlement::Pending, _)) => {}
+                    Some((ServerSettlement::Failed, _)) | None => {
+                        routes.explicit.remove(&tool);
+                    }
+                }
+            }
+
+            if matches!(catch_all, Some((ServerSettlement::Failed, _))) {
+                routes.default = None;
+            }
+        }
+    }
+
+    /// The catch-all of `language_id`, if any.
+    pub(crate) fn catch_all_for(&self, language_id: &LanguageId) -> Option<&ServerId> {
+        self.by_language.get(language_id)?.default.as_ref()
+    }
+
+    /// The server for `tool` on files of `language_id`, an explicit claim
+    /// before the catch-all.
+    pub(crate) fn resolve(&self, language_id: &LanguageId, tool: ToolKind) -> Option<&ServerId> {
+        let routes = self.by_language.get(language_id)?;
+        routes.explicit.get(&tool).or(routes.default.as_ref())
+    }
+
+    /// Whether `language_id` has a catch-all or a claim.
+    pub(crate) fn has_language(&self, language_id: &LanguageId) -> bool {
+        self.by_language
+            .get(language_id)
+            .is_some_and(|r| r.default.is_some() || !r.explicit.is_empty())
+    }
 }
 
 /// Why [`ToolRouter::resolve_any`] could not find a server for a
@@ -398,7 +509,18 @@ pub enum ServerSettlement {
     Failed,
 }
 
+/// The routes of one part of the workspace: which server handles which tool
+/// of each language.
+#[derive(Debug, Default, Clone)]
+pub struct RouteTable {
+    by_language: HashMap<LanguageId, LanguageRoutes>,
+}
+
 /// Resolves `(language, tool)` to the [`ServerId`] that should handle it.
+///
+/// A `per_root` entry runs one server per root, so there is one table of routes
+/// for each workspace root and one for everything else; the methods without a
+/// path answer for the latter.
 ///
 /// Built once at startup by [`Self::from_configs`] over the *applicable*
 /// (post-heuristics) server configs. The table in use is derived from that
@@ -406,7 +528,10 @@ pub enum ServerSettlement {
 /// route ever points at a server known to have failed to spawn.
 #[derive(Debug, Default, Clone)]
 pub struct ToolRouter {
-    by_language: HashMap<LanguageId, LanguageRoutes>,
+    fallback: RouteTable,
+    /// The table of each workspace root; empty when no entry runs more than
+    /// one server.
+    rooted: Vec<(PathBuf, RouteTable)>,
     /// Config declaration order, used by `resolve_any` for a deterministic
     /// choice among candidates. Pruned to non-failed servers by `rebind`.
     order: Vec<ServerId>,
@@ -435,61 +560,50 @@ impl ToolRouter {
     where
         I: IntoIterator<Item = &'a LspServerConfig>,
     {
-        let mut by_language: HashMap<LanguageId, LanguageRoutes> = HashMap::new();
-        let mut order: Vec<ServerId> = Vec::new();
-        let mut seen_ids: HashMap<ServerId, &LspServerConfig> = HashMap::new();
+        Self::from_instances(cfgs.into_iter().map(|cfg| (cfg, None)), &[])
+    }
 
-        for cfg in cfgs {
-            let id = cfg.id();
+    /// [`Self::from_configs`] where some configs are instances of a `per_root`
+    /// entry, each serving part of the canonical workspace `roots`.
+    ///
+    /// Each root's table holds the instance the root is assigned to, the other
+    /// table the first instance; the rules hold in each table.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_configs`].
+    pub(crate) fn from_instances<'a, I>(cfgs: I, roots: &[PathBuf]) -> Result<Self>
+    where
+        I: IntoIterator<Item = (&'a LspServerConfig, Option<&'a InstanceScope>)>,
+    {
+        let cfgs: Vec<_> = cfgs.into_iter().collect();
+        check_unique_ids(cfgs.iter().map(|&(cfg, _)| cfg))?;
+        let order: Vec<ServerId> = cfgs.iter().map(|&(cfg, _)| cfg.id()).collect();
 
-            if let Some(previous) = seen_ids.get(&id) {
-                return Err(ConfigError::DuplicateServerId {
-                    id,
-                    first: Box::new(EntrySummary::of(previous)),
-                    second: Box::new(EntrySummary::of(cfg)),
-                }
-                .into());
-            }
-            seen_ids.insert(id.clone(), cfg);
-            order.push(id.clone());
-
-            let routes = by_language.entry(cfg.language_id.clone()).or_default();
-
-            match &cfg.handles {
-                None => {
-                    if let Some(existing) = &routes.default {
-                        return Err(ConfigError::TwoCatchAllServers {
-                            language: cfg.language_id.clone(),
-                            existing: existing.clone(),
-                            id,
-                        }
-                        .into());
-                    }
-                    routes.default = Some(id);
-                }
-                Some(tools) => {
-                    for tool in tools {
-                        if let Some(existing) = routes.explicit.get(tool) {
-                            return Err(ConfigError::ToolClaimedTwice {
-                                tool: *tool,
-                                language: cfg.language_id.clone(),
-                                existing: existing.clone(),
-                                id,
-                            }
-                            .into());
-                        }
-                        routes.explicit.insert(*tool, id.clone());
-                    }
-                }
-            }
-        }
+        let table_at = |root: Option<&Path>| {
+            RouteTable::build(cfgs.iter().filter_map(|&(cfg, scope)| {
+                // A path outside every root belongs to the first instance.
+                let serves =
+                    scope.is_none_or(|scope| scope.owns(root.unwrap_or_else(|| Path::new(""))));
+                serves.then_some(cfg)
+            }))
+        };
+        let fallback = table_at(None)?;
+        let split = cfgs
+            .iter()
+            .any(|(_, scope)| scope.is_some_and(InstanceScope::is_split));
+        let rooted = roots
+            .iter()
+            .filter(|_| split)
+            .map(|root| Ok((root.clone(), table_at(Some(root))?)))
+            .collect::<Result<Vec<_>>>()?;
 
         // Deliberately untested (M4): asserting on `tracing` output would
         // need a subscriber/capture dev-dependency this crate doesn't
         // otherwise pull in. Verified by inspection instead; the `uncovered`
         // computation itself is exercised indirectly by every `resolve`
         // test above that checks an unclaimed tool returns `None`.
-        for (language, routes) in &by_language {
+        for (language, routes) in &fallback.by_language {
             if routes.default.is_none() {
                 let uncovered: Vec<&str> = ToolKind::ALL
                     .iter()
@@ -506,7 +620,54 @@ impl ToolRouter {
             }
         }
 
-        Ok(Self { by_language, order })
+        Ok(Self {
+            fallback,
+            rooted,
+            order,
+        })
+    }
+
+    /// The table for the files at `path`: that of the innermost workspace root
+    /// containing it.
+    pub(crate) fn table_for(&self, path: &Path) -> &RouteTable {
+        innermost_root(self.rooted.iter().map(|(root, _)| root), path)
+            .and_then(|position| self.rooted.get(position))
+            .map_or(&self.fallback, |(_, table)| table)
+    }
+
+    /// Every table, always in the same order: the one for paths outside every
+    /// root, then each root's.
+    pub(crate) fn tables(&self) -> impl Iterator<Item = &RouteTable> {
+        std::iter::once(&self.fallback).chain(self.rooted.iter().map(|(_, table)| table))
+    }
+
+    /// The catch-all of `language_id` in the first table that routes the
+    /// language to `id`.
+    pub(crate) fn catch_all_beside(
+        &self,
+        language_id: &LanguageId,
+        id: &ServerId,
+    ) -> Option<&ServerId> {
+        self.tables()
+            .find(|table| {
+                table.by_language.get(language_id).is_some_and(|routes| {
+                    routes.default.as_ref() == Some(id)
+                        || routes.explicit.values().any(|routed| routed == id)
+                })
+            })
+            .unwrap_or(&self.fallback)
+            .catch_all_for(language_id)
+    }
+
+    /// Whether some table routes `tool` for `language_id` to `id`.
+    pub(crate) fn routes_anywhere(
+        &self,
+        language_id: &LanguageId,
+        tool: ToolKind,
+        id: &ServerId,
+    ) -> bool {
+        self.tables()
+            .any(|table| table.resolve(language_id, tool) == Some(id))
     }
 
     /// Build a router where every entry is a catch-all for its language.
@@ -519,13 +680,17 @@ impl ToolRouter {
     where
         I: IntoIterator<Item = (ServerId, LanguageId)>,
     {
-        let mut by_language: HashMap<LanguageId, LanguageRoutes> = HashMap::new();
+        let mut fallback = RouteTable::default();
         let mut order = Vec::new();
         for (id, language) in entries {
             order.push(id.clone());
-            by_language.entry(language).or_default().default = Some(id);
+            fallback.by_language.entry(language).or_default().default = Some(id);
         }
-        Self { by_language, order }
+        Self {
+            fallback,
+            rooted: Vec::new(),
+            order,
+        }
     }
 
     /// Derives the active routes from the configured ones and the current
@@ -554,32 +719,10 @@ impl ToolRouter {
     /// Silent: callers log the server that just settled, not every earlier
     /// failure again.
     pub fn rebind(&mut self, settlement: impl Fn(&ServerId) -> ServerSettlement) {
-        for routes in self.by_language.values_mut() {
-            let catch_all = routes.default.clone().map(|id| (settlement(&id), id));
-
-            let dead: Vec<ToolKind> = routes
-                .explicit
-                .iter()
-                .filter(|(_, id)| settlement(id) == ServerSettlement::Failed)
-                .map(|(tool, _)| *tool)
-                .collect();
-            for tool in dead {
-                match &catch_all {
-                    Some((ServerSettlement::Registered, id)) => {
-                        routes.explicit.insert(tool, id.clone());
-                    }
-                    Some((ServerSettlement::Pending, _)) => {}
-                    Some((ServerSettlement::Failed, _)) | None => {
-                        routes.explicit.remove(&tool);
-                    }
-                }
-            }
-
-            if matches!(catch_all, Some((ServerSettlement::Failed, _))) {
-                routes.default = None;
-            }
+        self.fallback.rebind(&settlement);
+        for (_, table) in &mut self.rooted {
+            table.rebind(&settlement);
         }
-
         self.order
             .retain(|id| settlement(id) != ServerSettlement::Failed);
     }
@@ -601,21 +744,22 @@ impl ToolRouter {
     #[must_use]
     pub fn languages_routed_to(&self, id: &ServerId) -> Vec<LanguageId> {
         let mut languages: Vec<LanguageId> = self
-            .by_language
-            .iter()
+            .tables()
+            .flat_map(|table| &table.by_language)
             .filter(|(_, routes)| {
                 routes.default.as_ref() == Some(id) || routes.explicit.values().any(|v| v == id)
             })
             .map(|(language, _)| language.clone())
             .collect();
         languages.sort_unstable();
+        languages.dedup();
         languages
     }
 
     /// The catch-all server configured for `language_id`, if any.
     #[must_use]
     pub fn catch_all_for(&self, language_id: &LanguageId) -> Option<&ServerId> {
-        self.by_language.get(language_id)?.default.as_ref()
+        self.fallback.catch_all_for(language_id)
     }
 
     /// Resolve the server that should handle `tool` for `language_id`.
@@ -624,8 +768,7 @@ impl ToolRouter {
     /// returns `None`.
     #[must_use]
     pub fn resolve(&self, language_id: &LanguageId, tool: ToolKind) -> Option<&ServerId> {
-        let routes = self.by_language.get(language_id)?;
-        routes.explicit.get(&tool).or(routes.default.as_ref())
+        self.fallback.resolve(language_id, tool)
     }
 
     /// Resolve a server for `tool` without a specific language — used for
@@ -695,14 +838,14 @@ impl ToolRouter {
     }
 
     fn claims_explicitly(&self, id: &ServerId, tool: ToolKind) -> bool {
-        self.by_language
-            .values()
+        self.tables()
+            .flat_map(|table| table.by_language.values())
             .any(|routes| routes.explicit.get(&tool) == Some(id))
     }
 
     fn is_catch_all(&self, id: &ServerId) -> bool {
-        self.by_language
-            .values()
+        self.tables()
+            .flat_map(|table| table.by_language.values())
             .any(|routes| routes.default.as_ref() == Some(id))
     }
 
@@ -718,9 +861,7 @@ impl ToolRouter {
     /// routing existed, not `NoServerForTool`.
     #[must_use]
     pub fn has_language(&self, language_id: &LanguageId) -> bool {
-        self.by_language
-            .get(language_id)
-            .is_some_and(|r| r.default.is_some() || !r.explicit.is_empty())
+        self.fallback.has_language(language_id)
     }
 
     /// Every language this router was built with, sorted, including
@@ -741,7 +882,8 @@ impl ToolRouter {
     /// ```
     #[must_use]
     pub fn configured_languages(&self) -> Vec<LanguageId> {
-        let mut languages: Vec<LanguageId> = self.by_language.keys().cloned().collect();
+        // Every language has a route here before any server fails.
+        let mut languages: Vec<LanguageId> = self.fallback.by_language.keys().cloned().collect();
         languages.sort_unstable();
         languages
     }
@@ -752,7 +894,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::config::{ServerCommand, TimeoutSecs};
+    use crate::config::{RootAssignment, ServerCommand, TimeoutSecs};
     use crate::error::Error;
 
     #[test]
@@ -1276,5 +1418,53 @@ mod tests {
         let id = ServerId::from_static("pyright");
         assert_eq!(id.as_str(), "pyright");
         assert_eq!(id.to_string(), "pyright");
+    }
+
+    /// Two instances of one `per_root` entry over nested roots, in the order of
+    /// `roots`.
+    fn nested_router(roots: &[PathBuf]) -> ToolRouter {
+        let mut first = LspServerConfig::rust_analyzer();
+        first.name = Some(ServerId::from_static("rust#1"));
+        let mut second = LspServerConfig::rust_analyzer();
+        second.name = Some(ServerId::from_static("rust#2"));
+        let assignment = RootAssignment::new(roots, &[0, 1]).unwrap();
+        let scopes: Vec<InstanceScope> = InstanceScope::all(assignment).collect();
+        ToolRouter::from_instances(
+            [(&first, Some(&scopes[0])), (&second, Some(&scopes[1]))],
+            roots,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_file_is_routed_by_its_innermost_root_whatever_the_root_order() {
+        let base = PathBuf::from(if cfg!(windows) { r"C:\w" } else { "/w" });
+        let outer = base.join("app");
+        let inner = outer.join("lib");
+        let rust = LanguageId::from_static("rust");
+        for (roots, outer_id, inner_id, outside_id) in [
+            ([outer.clone(), inner.clone()], "rust#1", "rust#2", "rust#1"),
+            ([inner.clone(), outer.clone()], "rust#2", "rust#1", "rust#1"),
+        ] {
+            let router = nested_router(&roots);
+            let route = |path: PathBuf| {
+                router
+                    .table_for(&path)
+                    .resolve(&rust, ToolKind::Hover)
+                    .cloned()
+                    .unwrap()
+            };
+
+            assert_eq!(route(outer.join("a.rs")), outer_id);
+            assert_eq!(route(inner.join("b.rs")), inner_id);
+            assert_eq!(route(base.join("elsewhere.rs")), outside_id);
+            for id in ["rust#1", "rust#2"] {
+                assert!(router.routes_anywhere(
+                    &rust,
+                    ToolKind::Diagnostics,
+                    &ServerId::from_static(id)
+                ));
+            }
+        }
     }
 }

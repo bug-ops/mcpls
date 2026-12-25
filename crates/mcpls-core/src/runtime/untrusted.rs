@@ -7,16 +7,17 @@
 //! a spawn for it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::bridge::WorkspaceRoots;
 use crate::config::{
-    BuiltinServer, EnvKey, EnvValue, HostOs, InvalidServerCommand, LspServerConfig, MarkerScan,
-    ServerCommand, ServerConfig, WorkspaceTrust, login_home_dir,
+    BuiltinServer, EnvKey, EnvValue, HostOs, InstanceScope, InvalidServerCommand, LspServerConfig,
+    MAX_INSTANCES_PER_ENTRY, MarkerScan, RootAssignment, RootConsent, RootUri, ServerCommand,
+    ServerConfig, ServerId, WorkspaceTrust, login_home_dir,
 };
 use crate::error::{
     EchoedPath, HomeVariable, LauncherRefusal, ResolvedItem, ServerSpawnFailure, StartupFailure,
@@ -27,7 +28,7 @@ use crate::lsp::launcher::WrapperKind;
 use crate::lsp::vetting::UntrustedVetting;
 use crate::lsp::{
     self, ChildWorkingDir, ManagedEnvVar, ParentEnv, ServerInitConfig, SpawnTrust, launcher,
-    process_env, tsserver_pin,
+    process_env, tsserver_pin, ty_fallback,
 };
 use crate::redaction::Redactions;
 
@@ -35,10 +36,13 @@ use crate::redaction::Redactions;
 /// would have started from so routing still knows which tools it claims.
 #[derive(Debug, Clone)]
 pub struct RefusedServer {
-    /// The configured entry, before any TypeScript selection or pin.
+    /// The configured entry, before any server selection or pin; a refused
+    /// instance of a `per_root` entry carries its instance id as `name`.
     pub config: LspServerConfig,
     /// The recorded refusal, reported when a tool call routes to the server.
     pub failure: ServerSpawnFailure,
+    /// The roots a refused instance of a `per_root` entry covers.
+    pub scope: Option<InstanceScope>,
 }
 
 /// The servers worth starting for this run and the ones refused.
@@ -55,6 +59,8 @@ pub struct StartPlan {
     /// Positions in `ServerConfig::lsp_servers` of the entries whose project
     /// markers were not found; ids need not be unique among them.
     pub not_applicable: BTreeSet<EntryIndex>,
+    /// The server ids of each entry that runs under other ids than its own.
+    pub aliases: HashMap<ServerId, Vec<ServerId>>,
 }
 
 /// Position of an entry in `ServerConfig::lsp_servers`.
@@ -77,21 +83,25 @@ pub fn entries(
         .map(|(position, server)| (EntryIndex(position), server))
 }
 
+/// The routing view of a refused server.
+pub type RefusedConfig = (LspServerConfig, Option<InstanceScope>);
+
 impl StartPlan {
     /// Splits the plan into the admitted servers, the configs of the refused
-    /// ones (for routing) and the recorded refusals, in configuration order.
+    /// ones with their scopes (for routing) and the recorded refusals, in
+    /// configuration order.
     #[must_use]
     pub fn into_parts(
         self,
     ) -> (
         Vec<ServerInitConfig>,
-        Vec<LspServerConfig>,
+        Vec<RefusedConfig>,
         Vec<ServerSpawnFailure>,
     ) {
         let (configs, failures) = self
             .refused
             .into_iter()
-            .map(|refused| (refused.config, refused.failure))
+            .map(|refused| ((refused.config, refused.scope), refused.failure))
             .unzip();
         (self.admitted, configs, failures)
     }
@@ -273,6 +283,13 @@ fn harden_for_untrusted(
         .env
         .insert(ManagedEnvVar::Path.key(), path)
         .map_err(too_large)?;
+    // A `ty.toml` or `pyproject.toml` in the checkout can have `ty` run `uv`,
+    // which installs what a script there declares. Set for every server, since a
+    // wrapper may start `ty`.
+    effective
+        .env
+        .insert(ManagedEnvVar::TyUv.key(), EnvValue::from_static("off"))
+        .map_err(too_large)?;
     for (name, value) in home_env {
         effective.env.insert(name, value).map_err(too_large)?;
     }
@@ -410,6 +427,7 @@ pub fn plan_server_starts(
         config.workspace.heuristics_max_depth,
     );
     let mut plan = StartPlan::default();
+    let mut chosen = Vec::new();
     for (position, lsp_config) in entries(&config.lsp_servers) {
         if !markers.applies_to(lsp_config) {
             plan.not_applicable.insert(position);
@@ -421,11 +439,30 @@ pub fn plan_server_starts(
             continue;
         }
 
-        let admitted = admit(config, lsp_config, roots, &mode, redactions);
-        match admitted {
-            Ok(init) => plan.admitted.push(init),
-            Err((command, refusal)) => plan.refused.push(refused(lsp_config, command, refusal)),
+        match choose(config, lsp_config, roots, &mode) {
+            Ok(entry) => chosen.push(entry),
+            Err((command, refusal)) => {
+                plan.refused
+                    .push(refused(lsp_config, command, refusal, None));
+            }
         }
+    }
+
+    let ty_id = substituted_ty_id(&chosen, &config.lsp_servers);
+    let context = VetContext {
+        config,
+        roots,
+        mode: &mode,
+        redactions,
+    };
+    for entry in chosen {
+        let base = ty_id
+            .clone()
+            .filter(|_| entry.substituted_ty && entry.configured.name.is_none())
+            .unwrap_or_else(|| entry.configured.id());
+        let instances = instances_of(&entry, &base, roots, &markers);
+        log_root_consent(&config.workspace_trust, &entry, &instances, roots);
+        context.admit_entry(&entry, instances, &mut plan);
     }
     plan
 }
@@ -457,79 +494,279 @@ impl PlanMode {
     }
 }
 
-/// The init config for `lsp_config`, or the refusal and the command it names.
-fn admit(
+/// An entry that passed the checks made once for all its instances, with the
+/// server chosen for it.
+struct ChosenEntry<'a> {
+    configured: &'a LspServerConfig,
+    effective: Cow<'a, LspServerConfig>,
+    /// `ty` stands in for pyright.
+    substituted_ty: bool,
+}
+
+/// Checks the entry against the allowlist and its launcher, then chooses the
+/// server it runs.
+fn choose<'a>(
     config: &ServerConfig,
-    lsp_config: &LspServerConfig,
+    configured: &'a LspServerConfig,
     roots: &WorkspaceRoots,
     mode: &PlanMode,
-    redactions: &Arc<Redactions>,
-) -> Result<ServerInitConfig, (ServerCommand, UntrustedRefusal)> {
-    let configured_command = lsp_config.command.server_command();
-    let configured = |refusal| (configured_command.clone(), refusal);
-    if let Some(refusal) = allowlist_refusal(&config.workspace_trust, lsp_config) {
-        return Err(configured(refusal));
+) -> Result<ChosenEntry<'a>, (ServerCommand, UntrustedRefusal)> {
+    let named = |refusal| (configured.command.server_command().clone(), refusal);
+    if let Some(refusal) = allowlist_refusal(&config.workspace_trust, configured) {
+        return Err(named(refusal));
     }
     if matches!(mode, PlanMode::Untrusted { .. })
-        && let Some(refusal) = launcher_refusal(lsp_config)
+        && let Some(refusal) = launcher_refusal(configured)
     {
-        return Err(configured(refusal));
+        return Err(named(refusal));
     }
-
-    let selected = tsserver_pin::with_selected_typescript_server(lsp_config, roots, process_env);
-    let (effective, working_dir, trust) = match mode {
-        PlanMode::Trusted => (
-            selected.into_owned(),
-            ChildWorkingDir::Inherit,
-            SpawnTrust::Trusted,
-        ),
-        PlanMode::Untrusted {
-            boundary,
-            login_home,
-        } => {
-            let login_home = login_home.as_deref();
-            let hardened = harden_for_untrusted(selected, boundary, login_home, &process_env)
-                .map_err(configured)?;
-            let working_dir = untrusted_working_dir(boundary, login_home).map_err(configured)?;
-            let vetting = UntrustedVetting::new(boundary.clone(), configured_command.clone());
-            vetting
-                .boundary()
-                .refuse_arguments(&lsp_config.args, &working_dir, lsp_config.env.host())
-                .map_err(configured)?;
-            (hardened, working_dir, SpawnTrust::Untrusted(vetting))
-        }
-    };
-    let command = effective.command.server_command().clone();
-    let plan = tsserver_pin::plan_typescript(effective, process_env);
-    if let Some(vetting) = trust.vetting() {
-        plan.vet_untrusted(vetting)
-            .map_err(|refusal| (command, refusal))?;
-    }
-    if let Some(refusal) = script_refusal(lsp_config, &working_dir) {
-        return Err(configured(refusal));
-    }
-    let (server_config, pinned) = plan.apply(roots, &trust);
-    let init = ServerInitConfig::new(
-        server_config,
-        roots.clone(),
-        config.workspace.position_encodings.clone(),
-        Arc::clone(redactions),
-    )
-    .with_child_working_dir(working_dir)
-    .with_trust(trust);
-    Ok(match pinned {
-        Some(tsserver) => init.with_auto_pin(tsserver),
-        None => init,
+    let ty = ty_fallback::select_ty(configured, roots, process_env);
+    let substituted_ty = ty.is_some();
+    let effective = ty.map_or_else(
+        || tsserver_pin::with_selected_typescript_server(configured, roots, process_env),
+        Cow::Owned,
+    );
+    Ok(ChosenEntry {
+        configured,
+        effective,
+        substituted_ty,
     })
 }
 
+/// The id an unnamed entry substituted by `ty` takes: `ty`, when exactly one
+/// entry was substituted and no configured entry, applicable or not, has that
+/// id.
+fn substituted_ty_id(
+    chosen: &[ChosenEntry<'_>],
+    configured: &[LspServerConfig],
+) -> Option<ServerId> {
+    let ty = ServerId::from_static(ty_fallback::TY_SERVER_NAME);
+    let substituted = chosen.iter().filter(|entry| entry.substituted_ty).count();
+    (substituted == 1 && configured.iter().all(|server| server.id() != ty)).then_some(ty)
+}
+
+/// One server a chosen entry runs.
+struct Instance {
+    config: LspServerConfig,
+    scope: Option<InstanceScope>,
+}
+
+/// The servers of `entry`, named after `base`: one, unless it is a `per_root`
+/// entry whose markers are found in several roots.
+fn instances_of(
+    entry: &ChosenEntry<'_>,
+    base: &ServerId,
+    roots: &WorkspaceRoots,
+    markers: &MarkerScan,
+) -> Vec<Instance> {
+    let mut config = entry.effective.clone().into_owned();
+    if *base != entry.configured.id() {
+        config.name = Some(base.clone());
+    }
+    let assignment = (config.root_uri == RootUri::PerRoot)
+        .then(|| {
+            let matching = markers.matching_roots(entry.configured);
+            if matching.len() > MAX_INSTANCES_PER_ENTRY {
+                warn!(
+                    server = %base,
+                    matching_roots = matching.len(),
+                    limit = MAX_INSTANCES_PER_ENTRY,
+                    "only the first matching roots, up to the limit, get their own server; \
+                     the others are served by an enclosing or the first one"
+                );
+            }
+            RootAssignment::new(roots.canonical(), &matching)
+        })
+        .flatten();
+    let Some(assignment) = assignment else {
+        return vec![Instance {
+            config,
+            scope: None,
+        }];
+    };
+    (1_usize..)
+        .zip(InstanceScope::all(assignment))
+        .map(|(number, scope)| {
+            let mut config = config.clone();
+            if scope.is_split() {
+                // A generated name is never blank.
+                config.name = ServerId::new(format!("{base}#{number}")).ok();
+                info!(
+                    server = %config.id(),
+                    root = %scope.folders().first().map_or_default(|root| root.display().to_string()),
+                    "one server per root"
+                );
+            }
+            Instance {
+                config,
+                scope: Some(scope),
+            }
+        })
+        .collect()
+}
+
+/// Says which roots a consented entry is given `rootUri` for.
+fn log_root_consent(
+    trust: &WorkspaceTrust,
+    entry: &ChosenEntry<'_>,
+    instances: &[Instance],
+    roots: &WorkspaceRoots,
+) {
+    let WorkspaceTrust::Untrusted(allowlist) = trust else {
+        return;
+    };
+    let id = entry.configured.id();
+    if allowlist.root_consent(&id) != RootConsent::Send {
+        return;
+    }
+    if entry.effective.root_uri == RootUri::None {
+        warn!(server = %id, "--allow-root-uri has no effect: the entry has root_uri = \"none\"");
+        return;
+    }
+    let covered: Vec<PathBuf> = if entry.effective.root_uri == RootUri::PerRoot {
+        instances
+            .iter()
+            .flat_map(|instance| {
+                instance
+                    .scope
+                    .as_ref()
+                    .map_or_else(|| roots.canonical().to_vec(), InstanceScope::folders)
+            })
+            .collect()
+    } else {
+        roots.canonical().iter().take(1).cloned().collect()
+    };
+    info!(server = %id, roots = ?covered, "rootUri is allowed for this server");
+}
+
+/// What every instance is vetted against.
+struct VetContext<'a> {
+    config: &'a ServerConfig,
+    roots: &'a WorkspaceRoots,
+    mode: &'a PlanMode,
+    redactions: &'a Arc<Redactions>,
+}
+
+impl VetContext<'_> {
+    /// Vets the instances of `entry` into `plan`. Instances all refused for
+    /// the same cause are one refusal under the entry's id.
+    fn admit_entry(&self, entry: &ChosenEntry<'_>, instances: Vec<Instance>, plan: &mut StartPlan) {
+        let count = instances.len();
+        let ids: Vec<ServerId> = instances
+            .iter()
+            .map(|instance| instance.config.id())
+            .collect();
+        let mut refusals = Vec::new();
+        let mut admitted = Vec::new();
+        for instance in instances {
+            match self.admit(entry, instance.config.clone()) {
+                Ok(init) => admitted.push(init.with_instance(instance.scope)),
+                Err(refusal) => refusals.push((instance, refusal)),
+            }
+        }
+        let one_cause = refusals.len() == count
+            && refusals
+                .iter()
+                .all(|(_, refusal)| Some(refusal) == refusals.first().map(|(_, first)| first));
+        if count > 1
+            && one_cause
+            && let Some((_, (command, refusal))) = refusals.first()
+        {
+            plan.refused.push(refused(
+                entry.configured,
+                command.clone(),
+                refusal.clone(),
+                None,
+            ));
+            return;
+        }
+        let configured_id = entry.configured.id();
+        if ids.as_slice() != std::slice::from_ref(&configured_id) {
+            plan.aliases.insert(configured_id, ids);
+        }
+        plan.admitted.append(&mut admitted);
+        for (instance, (command, refusal)) in refusals {
+            let mut configured = entry.configured.clone();
+            configured.name.clone_from(&instance.config.name);
+            plan.refused
+                .push(refused(&configured, command, refusal, instance.scope));
+        }
+    }
+
+    /// The init config for one instance of `entry`, or the refusal and the
+    /// command it names.
+    fn admit(
+        &self,
+        entry: &ChosenEntry<'_>,
+        instance: LspServerConfig,
+    ) -> Result<ServerInitConfig, (ServerCommand, UntrustedRefusal)> {
+        let lsp_config = entry.configured;
+        let configured_command = lsp_config.command.server_command();
+        let configured = |refusal| (configured_command.clone(), refusal);
+        let (effective, working_dir, trust) = match self.mode {
+            PlanMode::Trusted => (instance, ChildWorkingDir::Inherit, SpawnTrust::Trusted),
+            PlanMode::Untrusted {
+                boundary,
+                login_home,
+            } => {
+                let login_home = login_home.as_deref();
+                let hardened =
+                    harden_for_untrusted(Cow::Owned(instance), boundary, login_home, &process_env)
+                        .map_err(configured)?;
+                let working_dir =
+                    untrusted_working_dir(boundary, login_home).map_err(configured)?;
+                let consent = match &self.config.workspace_trust {
+                    WorkspaceTrust::Untrusted(allowlist) => {
+                        allowlist.root_consent(&lsp_config.id())
+                    }
+                    WorkspaceTrust::Trusted => RootConsent::Withhold,
+                };
+                let vetting = UntrustedVetting::new(
+                    boundary.clone(),
+                    configured_command.clone(),
+                    lsp_config.id(),
+                )
+                .with_root_consent(consent);
+                vetting
+                    .boundary()
+                    .refuse_arguments(&lsp_config.args, &working_dir, lsp_config.env.host())
+                    .map_err(configured)?;
+                (hardened, working_dir, SpawnTrust::Untrusted(vetting))
+            }
+        };
+        let command = effective.command.server_command().clone();
+        let plan = tsserver_pin::plan_typescript(effective, process_env);
+        if let Some(vetting) = trust.vetting() {
+            plan.vet_untrusted(vetting)
+                .map_err(|refusal| (command, refusal))?;
+        }
+        if let Some(refusal) = script_refusal(lsp_config, &working_dir) {
+            return Err(configured(refusal));
+        }
+        let (server_config, pinned) = plan.apply(self.roots, &trust);
+        let init = ServerInitConfig::new(
+            server_config,
+            self.roots.clone(),
+            self.config.workspace.position_encodings.clone(),
+            Arc::clone(self.redactions),
+        )
+        .with_child_working_dir(working_dir)
+        .with_trust(trust);
+        Ok(match pinned {
+            Some(tsserver) => init.with_auto_pin(tsserver),
+            None => init,
+        })
+    }
+}
+
 /// A refusal of `configured`. The failure names `command`, the command that
-/// would have been spawned (after TypeScript selection and hardening); the
+/// would have been spawned (after server selection and hardening); the
 /// routing config stays the one as configured.
 fn refused(
     configured: &LspServerConfig,
     command: ServerCommand,
     refusal: UntrustedRefusal,
+    scope: Option<InstanceScope>,
 ) -> RefusedServer {
     RefusedServer {
         config: configured.clone(),
@@ -539,6 +776,7 @@ fn refused(
             command,
             reason: StartupFailure::RefusedUntrustedWorkspace(refusal),
         },
+        scope,
     }
 }
 
@@ -671,6 +909,180 @@ mod plan_tests {
         )
         .expect_err("two applicable nameless servers for one language must be ambiguous");
         std::assert_matches!(err, crate::error::Error::Config(_));
+    }
+
+    /// Workspace roots `r00`, `r01`, ...; those flagged hold `marker`.
+    fn roots_with_markers(marker: &str, flags: &[bool]) -> (tempfile::TempDir, WorkspaceRoots) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths: Vec<PathBuf> = flags
+            .iter()
+            .enumerate()
+            .map(|(number, marked)| {
+                let root = dir.path().join(format!("r{number:02}"));
+                std::fs::create_dir(&root).unwrap();
+                if *marked {
+                    std::fs::write(root.join(marker), "").unwrap();
+                }
+                root
+            })
+            .collect();
+        let roots = WorkspaceRoots::from_paths(&paths).unwrap();
+        (dir, roots)
+    }
+
+    fn phpactor() -> LspServerConfig {
+        let config: ServerConfig = toml::from_str(
+            r#"
+            [[lsp_servers]]
+            language_id = "php"
+            command = "phpactor"
+            [lsp_servers.heuristics]
+            project_markers = ["composer.json"]
+            "#,
+        )
+        .unwrap();
+        config.lsp_servers.into_iter().next().unwrap()
+    }
+
+    fn ids(names: &[&str]) -> Vec<ServerId> {
+        names
+            .iter()
+            .map(|name| ServerId::new((*name).to_owned()).unwrap())
+            .collect()
+    }
+
+    /// The positions, among `roots`, of the folders of each admitted server.
+    fn folders_of(plan: &StartPlan, roots: &WorkspaceRoots) -> Vec<Vec<usize>> {
+        plan.admitted
+            .iter()
+            .map(|init| {
+                init.folders()
+                    .canonical()
+                    .iter()
+                    .map(|folder| {
+                        roots
+                            .canonical()
+                            .iter()
+                            .position(|root| root == folder)
+                            .unwrap()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plan_runs_one_per_root_server_for_each_of_the_first_eight_matching_roots() {
+        let mut flags = [true; 10];
+        flags[9] = false;
+        let (_dir, roots) = roots_with_markers("composer.json", &flags);
+
+        let plan = plan(
+            &config_with(vec![phpactor()], WorkspaceTrust::Trusted),
+            &roots,
+        );
+
+        let expected = ids(&[
+            "php#1", "php#2", "php#3", "php#4", "php#5", "php#6", "php#7", "php#8",
+        ]);
+        assert_eq!(admitted_ids(&plan), expected);
+        assert_eq!(plan.aliases[&ServerId::from_static("php")], expected);
+        // Every root is in exactly one server: the ninth and the unmarked one
+        // fall to the first.
+        assert_eq!(
+            folders_of(&plan, &roots),
+            [
+                vec![0, 8, 9],
+                vec![1],
+                vec![2],
+                vec![3],
+                vec![4],
+                vec![5],
+                vec![6],
+                vec![7]
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_keeps_the_entry_id_when_one_root_holds_the_project() {
+        let (_dir, roots) = roots_with_markers("composer.json", &[false, true, false]);
+
+        let plan = plan(
+            &config_with(vec![phpactor()], WorkspaceTrust::Trusted),
+            &roots,
+        );
+
+        assert_eq!(admitted_ids(&plan), ids(&["php"]));
+        assert!(plan.aliases.is_empty());
+        assert_eq!(folders_of(&plan, &roots), [vec![1, 0, 2]]);
+    }
+
+    #[test]
+    fn plan_reports_one_refusal_when_every_instance_is_refused_for_one_cause() {
+        let (_dir, roots) = roots_with_markers("composer.json", &[true, true]);
+        let inside = crate::test_support::fake_executable(&roots.canonical()[0], "phpactor", "");
+        let mut entry = phpactor();
+        entry.command = ServerCommand::new(inside.to_string_lossy().into_owned())
+            .unwrap()
+            .into();
+        entry.root_uri = RootUri::PerRoot;
+        let config = config_with(
+            vec![entry],
+            WorkspaceTrust::untrusted([ServerId::from_static("php")]),
+        );
+
+        let plan = plan(&config, &roots);
+
+        assert!(plan.admitted.is_empty());
+        assert_eq!(refused_ids(&plan), ids(&["php"]));
+        assert!(plan.aliases.is_empty());
+    }
+
+    /// #1077 with #1144: `ty` takes over pyright's entry, under its own name
+    /// unless an entry is already called `ty`.
+    #[test]
+    fn plan_names_the_servers_of_a_ty_substitution() {
+        let tools = tempfile::TempDir::new().unwrap();
+        let ty = crate::test_support::fake_executable(tools.path(), "ty", "");
+        let mut python = LspServerConfig::pyright();
+        python.root_uri = RootUri::PerRoot;
+        python
+            .env
+            .insert(
+                crate::config::EnvKey::from_static("PATH"),
+                crate::config::EnvValue::new(tools.path().to_string_lossy()).unwrap(),
+            )
+            .unwrap();
+        let mut taken = LspServerConfig::rust_analyzer();
+        taken.name = Some(ServerId::from_static("ty"));
+        let mut named = python.clone();
+        named.name = Some(ServerId::from_static("types"));
+
+        for (flags, servers, expected) in [
+            (&[true, false][..], vec![python.clone()], ids(&["ty"])),
+            (
+                &[true, true][..],
+                vec![python.clone()],
+                ids(&["ty#1", "ty#2"]),
+            ),
+            (
+                &[true, true][..],
+                vec![python.clone(), taken],
+                ids(&["python#1", "python#2"]),
+            ),
+            (&[true, true][..], vec![named], ids(&["types#1", "types#2"])),
+        ] {
+            let (_dir, roots) = roots_with_markers("pyproject.toml", flags);
+
+            let plan = plan(&config_with(servers, WorkspaceTrust::Trusted), &roots);
+
+            assert_eq!(admitted_ids(&plan), expected);
+            assert_eq!(plan.aliases.values().collect::<Vec<_>>(), [&expected]);
+            let server = plan.admitted[0].server_config();
+            assert_eq!(Path::new(server.command.as_str()), ty);
+            assert_eq!(server.args, ["server"]);
+        }
     }
 
     #[test]
@@ -809,7 +1221,7 @@ mod plan_tests {
         use std::path::{Component, Path, PathBuf};
 
         use super::*;
-        use crate::config::ServerCommand;
+        use crate::config::{InitializationOptions, ServerAllowlist, ServerCommand};
         use crate::lsp::vetting::is_started_as_program;
 
         struct Fixture {
@@ -1374,6 +1786,238 @@ mod plan_tests {
             );
         }
 
+        fn trust_sending_root_uri() -> WorkspaceTrust {
+            let typescript = ServerId::from_static("typescript");
+            WorkspaceTrust::Untrusted(
+                ServerAllowlist::new([typescript.clone()])
+                    .allow_root_uri(&typescript)
+                    .unwrap(),
+            )
+        }
+
+        /// The default typescript entry asking for `rootUri`, with `user` as
+        /// its `initialization_options`.
+        fn typescript_asking_for_root(
+            install: &TypescriptInstall,
+            user: Option<serde_json::Value>,
+        ) -> LspServerConfig {
+            let mut config = typescript_with_path(install);
+            config.root_uri = RootUri::Workspace;
+            config.initialization_options = user.map(InitializationOptions::from);
+            config
+        }
+
+        fn user_tsserver(path: &Path) -> serde_json::Value {
+            serde_json::json!({"tsserver": {"path": path}})
+        }
+
+        /// A directory holding a `typescript` package, and its `tsserver.js`.
+        fn typescript_in(dir: &Path) -> PathBuf {
+            std::fs::create_dir_all(dir.join("lib")).unwrap();
+            std::fs::write(dir.join("package.json"), r#"{"version": "5.4.0"}"#).unwrap();
+            std::fs::write(dir.join("lib/tsserver.js"), "").unwrap();
+            dir.join("lib/tsserver.js")
+        }
+
+        fn refuses_for_want_of_a_pin(plan: &StartPlan) -> bool {
+            matches!(
+                plan.refused.first().map(|refused| &refused.failure.reason),
+                Some(StartupFailure::RefusedUntrustedWorkspace(
+                    UntrustedRefusal::RootWithoutTsserverPin { entry }
+                )) if *entry == ServerId::from_static("typescript")
+            )
+        }
+
+        /// #1145: a consented `rootUri` is only sent to a TypeScript server
+        /// that runs a tsserver from outside the workspace.
+        #[test]
+        fn plan_refuses_a_consented_root_without_a_tsserver_pinned_outside() {
+            let fx = fixture();
+            typescript_workspace(&fx);
+            let install = typescript_package(&fx.outside, None, "5.4.0", true);
+            let inside = typescript_in(&fx.workspace.join("own-typescript"));
+            let linked = fx.outside.join("linked-typescript");
+            std::os::unix::fs::symlink(fx.workspace.join("own-typescript"), &linked).unwrap();
+            let outside = typescript_in(&fx.outside.join("other-typescript"));
+            let renamed = fx.outside.join("renamed/lib/tsserver.js");
+            std::fs::create_dir_all(renamed.parent().unwrap()).unwrap();
+            std::fs::write(fx.outside.join("renamed/lib/other.js"), "").unwrap();
+            std::fs::write(
+                fx.outside.join("renamed/package.json"),
+                r#"{"version": "5.4.0"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("other.js", &renamed).unwrap();
+
+            let refused = [
+                ("relative path", user_tsserver(Path::new("lib/tsserver.js"))),
+                (
+                    "missing file",
+                    user_tsserver(&fx.outside.join("none/lib/tsserver.js")),
+                ),
+                ("inside the workspace", user_tsserver(&inside)),
+                (
+                    "a link into the workspace",
+                    user_tsserver(&linked.join("lib/tsserver.js")),
+                ),
+                ("a link to another file", user_tsserver(&renamed)),
+                (
+                    "options without a path",
+                    serde_json::json!({"preferences": {}}),
+                ),
+            ];
+            for (case, options) in refused {
+                let config = typescript_asking_for_root(&install, Some(options));
+
+                let consented = plan(
+                    &config_with(vec![config.clone()], trust_sending_root_uri()),
+                    &fx.roots,
+                );
+                let withheld = plan(
+                    &config_with(vec![config], untrusted_allowing_typescript()),
+                    &fx.roots,
+                );
+
+                assert!(refuses_for_want_of_a_pin(&consented), "{case}");
+                assert_eq!(withheld.admitted.len(), 1, "{case}");
+            }
+
+            for user in [None, Some(user_tsserver(&outside))] {
+                let config = typescript_asking_for_root(&install, user);
+                let consented = plan(
+                    &config_with(vec![config], trust_sending_root_uri()),
+                    &fx.roots,
+                );
+                assert_eq!(consented.admitted.len(), 1, "{:?}", refused_ids(&consented));
+            }
+        }
+
+        /// #1145: a TypeScript entry whose command does not name the server may
+        /// still start one, which neither a pin nor a user path is known to
+        /// reach. The native server of TypeScript 7 loads no tsserver.
+        #[test]
+        fn plan_refuses_a_consented_root_behind_an_unrecognized_typescript_command() {
+            let fx = fixture();
+            typescript_workspace(&fx);
+            let wrapper = crate::test_support::fake_executable(&fx.outside, "tsls", "#!/bin/sh\n");
+            let tsserver = typescript_in(&fx.outside.join("other-typescript"));
+
+            for user in [None, Some(user_tsserver(&tsserver))] {
+                let mut config = LspServerConfig::typescript();
+                config.command = ServerCommand::new(wrapper.to_string_lossy().into_owned())
+                    .unwrap()
+                    .into();
+                config.root_uri = RootUri::Workspace;
+                config.initialization_options = user.map(InitializationOptions::from);
+
+                let consented = plan(
+                    &config_with(vec![config.clone()], trust_sending_root_uri()),
+                    &fx.roots,
+                );
+                let withheld = plan(
+                    &config_with(vec![config], untrusted_allowing_typescript()),
+                    &fx.roots,
+                );
+
+                assert!(refuses_for_want_of_a_pin(&consented));
+                assert_eq!(withheld.admitted.len(), 1);
+            }
+
+            let install = typescript_package(&fx.outside, None, "7.0.1", false);
+            let native = plan(
+                &config_with(
+                    vec![typescript_asking_for_root(&install, None)],
+                    trust_sending_root_uri(),
+                ),
+                &fx.roots,
+            );
+            assert_eq!(native.admitted.len(), 1, "{:?}", refused_ids(&native));
+            let command = native.admitted[0].server_config().command.as_str();
+            assert!(command.ends_with("typescript/bin/tsc"), "{command}");
+        }
+
+        /// The vetted file is what the server is given, so repointing a link
+        /// in the workspace afterwards changes nothing.
+        #[test]
+        fn plan_gives_an_untrusted_server_the_canonical_path_of_the_users_tsserver() {
+            let fx = fixture();
+            typescript_workspace(&fx);
+            let install = typescript_package(&fx.outside, None, "5.4.0", true);
+            let tsserver = typescript_in(&fx.outside.join("other-typescript"));
+            std::os::unix::fs::symlink(
+                fx.outside.join("other-typescript"),
+                fx.workspace.join("linked"),
+            )
+            .unwrap();
+            let through = fx.workspace.join("linked/lib/tsserver.js");
+            let config = typescript_asking_for_root(&install, Some(user_tsserver(&through)));
+
+            for (trust, given) in [
+                (trust_sending_root_uri(), &tsserver),
+                (untrusted_allowing_typescript(), &tsserver),
+                (WorkspaceTrust::Trusted, &through),
+            ] {
+                let plan = plan(&config_with(vec![config.clone()], trust), &fx.roots);
+
+                assert_eq!(
+                    lsp::tsserver_pin::configured_tsserver_path(
+                        plan.admitted[0]
+                            .server_config()
+                            .initialization_options
+                            .as_ref()
+                    )
+                    .as_ref(),
+                    Some(given)
+                );
+            }
+        }
+
+        /// Flags take entry ids, so the refusal of a split entry names the
+        /// entry and not one of its instances.
+        #[test]
+        fn plan_refuses_a_split_entry_under_its_own_id() {
+            let fx = fixture();
+            typescript_workspace(&fx);
+            let second = fx.workspace.parent().unwrap().join("second");
+            std::fs::create_dir(&second).unwrap();
+            std::fs::write(second.join("package.json"), "{}").unwrap();
+            let roots = WorkspaceRoots::from_paths(&[fx.workspace.clone(), second]).unwrap();
+            let install = typescript_package(&fx.outside, None, "5.4.0", true);
+            let mut config =
+                typescript_asking_for_root(&install, Some(serde_json::json!({"preferences": {}})));
+            config.root_uri = RootUri::PerRoot;
+
+            let plan = plan(&config_with(vec![config], trust_sending_root_uri()), &roots);
+
+            assert!(plan.admitted.is_empty());
+            assert_eq!(refused_ids(&plan), [ServerId::from_static("typescript")]);
+            assert!(refuses_for_want_of_a_pin(&plan));
+            let message = plan.refused[0].failure.failed_to_start().to_string();
+            assert!(
+                message.contains("`--allow-root-uri typescript`"),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn a_consented_server_is_not_respawned_once_the_users_tsserver_is_gone() {
+            let fx = fixture();
+            typescript_workspace(&fx);
+            let install = typescript_package(&fx.outside, None, "5.4.0", true);
+            let tsserver = typescript_in(&fx.outside.join("other-typescript"));
+            let config = typescript_asking_for_root(&install, Some(user_tsserver(&tsserver)));
+            let plan = plan(
+                &config_with(vec![config], trust_sending_root_uri()),
+                &fx.roots,
+            );
+            assert!(plan.admitted[0].plan_respawn().is_ok());
+
+            std::fs::remove_file(&tsserver).unwrap();
+
+            let error = plan.admitted[0].plan_respawn().unwrap_err().to_string();
+            assert!(error.contains("--allow-root-uri typescript"), "{error}");
+        }
+
         #[test]
         fn plan_untrusted_refuses_a_pin_that_lies_inside_the_workspace() {
             let fx = fixture();
@@ -1540,6 +2184,31 @@ mod plan_tests {
                 UntrustedRefusal::AutoSelectionTarget { executable, .. }
                     if executable.as_str().ends_with("some-other-tool")
             );
+        }
+
+        #[test]
+        fn harden_keeps_ty_from_running_uv_even_when_the_entry_asks_for_it() {
+            let fx = fixture();
+            let exe = host_executable(HostOs::Other, &fx);
+            let mut config = rust_on(HostOs::Other, exe.to_str().unwrap());
+            config
+                .env
+                .insert(
+                    EnvKey::from_static("TY_UV"),
+                    crate::config::EnvValue::from_static("1"),
+                )
+                .unwrap();
+            let boundary = WorkspaceRoots::from_paths(std::slice::from_ref(&fx.workspace)).unwrap();
+
+            let hardened = harden_for_untrusted(
+                Cow::Owned(config),
+                &boundary,
+                Some(&fx.outside),
+                &|_: &str| None,
+            )
+            .unwrap();
+
+            assert_eq!(hardened.env.get("TY_UV"), Some("off"));
         }
 
         #[test]
@@ -2530,7 +3199,10 @@ mod plan_tests {
 
             assert_eq!(admitted.len(), 1);
             assert_eq!(
-                refused.iter().map(LspServerConfig::id).collect::<Vec<_>>(),
+                refused
+                    .iter()
+                    .map(|(config, _)| config.id())
+                    .collect::<Vec<_>>(),
                 [ServerId::from_static("go")]
             );
             assert_eq!(failures.len(), 1);
@@ -2626,7 +3298,7 @@ mod refusal_spawn_tests {
             admitted
                 .iter()
                 .map(ServerInitConfig::server_config)
-                .chain(&refused),
+                .chain(refused.iter().map(|(config, _)| config)),
         )
         .unwrap();
         let cancel = CancellationToken::new();

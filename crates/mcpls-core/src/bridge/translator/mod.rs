@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -21,8 +21,8 @@ use crate::bridge::indexing::IndexingReset;
 use crate::bridge::state::ResourceLimits;
 use crate::bridge::{DocumentOpenState, DocumentTracker, NotificationCache, WorkspaceRoots};
 use crate::config::{
-    FilePattern, LanguageId, LanguageMap, ServerId, ServerSettlement, ToolKind, ToolRouter,
-    WorkspaceTrust,
+    FilePattern, LanguageId, LanguageMap, ServerId, ServerSettlement, ServerStartConcurrency,
+    ToolKind, ToolRouter, WorkspaceTrust,
 };
 use crate::error::{ErrorChain, ServerSpawnFailure, StartupFailure};
 use crate::lsp::{LspServer, ServerInitConfig};
@@ -174,6 +174,11 @@ pub struct Translator {
     /// settlement, and it lets a failed lookup be traced back to the server
     /// that would have served it, to report that server's [`StartupFailure`].
     configured_router: Arc<ToolRouter>,
+    /// The servers `per_root` entries run, and the ids of entries that run
+    /// under other ids than their own. Read-only after `serve()` setup.
+    entry_servers: EntryServers,
+    /// Bounds the servers a workspace symbol search starts at once.
+    search_starts: Arc<Semaphore>,
     /// Diagnostics cache, shared with `serve_with`'s notification pump.
     ///
     /// `None` for a `Translator` built without [`TranslatorBuilder::with_notification_cache`]
@@ -209,7 +214,28 @@ pub struct Translator {
     workspace_trust: WorkspaceTrust,
 }
 
+/// How configured entries map onto server ids.
+#[derive(Debug, Default)]
+pub(super) struct EntryServers {
+    /// The instances of entries that run more than one server.
+    pub(crate) split: HashSet<ServerId>,
+    /// Entry id to server ids, for entries that run under other ids.
+    pub(crate) aliases: HashMap<ServerId, Vec<ServerId>>,
+}
+
 impl Translator {
+    /// The split servers, the entry aliases and the free search-start permits.
+    #[cfg(test)]
+    pub(crate) fn search_wiring(
+        &self,
+    ) -> (&HashSet<ServerId>, &HashMap<ServerId, Vec<ServerId>>, usize) {
+        (
+            &self.entry_servers.split,
+            &self.entry_servers.aliases,
+            self.search_starts.available_permits(),
+        )
+    }
+
     /// Starts building a translator.
     ///
     /// The builder is the only way to obtain a [`Translator`]: it ends in an
@@ -253,6 +279,8 @@ impl Translator {
             file_patterns: Arc::default(),
             router: Arc::new(StdMutex::new(Arc::new(ToolRouter::default()))),
             configured_router: Arc::new(ToolRouter::default()),
+            entry_servers: EntryServers::default(),
+            search_starts: Arc::new(Semaphore::new(ServerStartConcurrency::default().get())),
             notification_cache: None,
             wiring: None,
             watch_signal: None,
@@ -440,7 +468,7 @@ impl Translator {
         let catch_all_states: Vec<String> = languages
             .iter()
             .map(|language| {
-                let state = match self.configured_router.catch_all_for(language) {
+                let state = match self.configured_router.catch_all_beside(language, id) {
                     None => "no catch-all".to_string(),
                     Some(catch_all) if catch_all == id => "it was the catch-all".to_string(),
                     Some(catch_all) if lock_std(&self.servers).client(catch_all).is_some() => {
@@ -463,14 +491,14 @@ impl Translator {
     }
 
     /// The `DiagnosticsRole` of `id` for `language_id`: `Authoritative` when
-    /// it is the server the router currently resolves `ToolKind::Diagnostics`
-    /// to, `Secondary` otherwise.
+    /// the router currently resolves `ToolKind::Diagnostics` to it for some
+    /// part of the workspace, `Secondary` otherwise.
     ///
     /// Keeps the router's lock guard inside this module; used for each pump's
     /// role and for the startup diagnostics-route count.
     #[must_use]
     pub fn diagnostics_role(&self, language_id: &LanguageId, id: &ServerId) -> DiagnosticsRole {
-        if lock_std(&self.router).resolve(language_id, ToolKind::Diagnostics) == Some(id) {
+        if lock_std(&self.router).routes_anywhere(language_id, ToolKind::Diagnostics, id) {
             DiagnosticsRole::Authoritative
         } else {
             DiagnosticsRole::Secondary

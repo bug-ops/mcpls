@@ -39,11 +39,12 @@ use super::session::{
 use super::tool_support::{McpTool, ToolNames, ToolSupportReport, prefixed_tool_name};
 use super::tools::{
     CachedDiagnosticsParams, CallHierarchyCallsParams, CodeActionsParams, CompletionsParams,
-    DeclarationParams, DiagnosticsParams, DocumentSymbolsParams, FoldingRangesParams,
-    FormatDocumentParams, FormatRangeParams, InlayHintsParams, NavigationParams, PositionParams,
-    RangeParams, ReferencesParams, RenameParams, RestartServerParams, ServerLogsParams,
-    ServerMessagesParams, SymbolTargetInput, SymbolTargetParams, ToolSupportParams,
-    TypeHierarchyWalkParams, WorkspaceSymbolParams,
+    DeclarationParams, DiagnosticsParams, DocumentSymbolsParams, FileRenameParams,
+    FoldingRangesParams, FormatDocumentParams, FormatRangeParams, InlayHintsParams,
+    NavigationParams, PositionParams, RangeParams, ReferencesParams, RenameParams,
+    RestartServerParams, ServerLogsParams, ServerMessagesParams, SymbolTargetInput,
+    SymbolTargetParams, ToolSupportParams, TypeHierarchyWalkParams, WorkspaceDiagnosticsParams,
+    WorkspaceSymbolParams,
 };
 use super::usage_skill::{SKILL_MIME_TYPE, SKILL_URI, UsageSkill};
 use crate::bridge::resources::{
@@ -61,8 +62,8 @@ use crate::bridge::{
     LocationsResult, NotificationCache, OutgoingCallsResult, Position, PositionEncoding,
     PositionRange, PrepareRenameResult, ReferencesResult, RenameResult, RestartServerResult,
     RouteSignals, SelectionRangesResult, ServerLogsResult, ServerMessagesResult,
-    SignatureHelpResult, SymbolTarget, TabSize, Translator, TypeHierarchyResult, WorkspaceQuery,
-    WorkspaceRoots, WorkspaceSymbolResult, disclosing,
+    SignatureHelpResult, SymbolTarget, TabSize, Translator, TypeHierarchyResult,
+    WorkspaceDiagnosticsResult, WorkspaceQuery, WorkspaceRoots, WorkspaceSymbolResult, disclosing,
 };
 use crate::config::{LocationFormat, McpConfig, ProjectConfigStatus, ServerId};
 use crate::error::BackgroundTask;
@@ -96,7 +97,11 @@ const ADVERTISED_CAPABILITIES: [(&str, &[McpTool]); 8] = [
     ("references", &[McpTool::GetReferences]),
     (
         "diagnostics",
-        &[McpTool::GetDiagnostics, McpTool::GetCachedDiagnostics],
+        &[
+            McpTool::GetDiagnostics,
+            McpTool::GetCachedDiagnostics,
+            McpTool::GetWorkspaceDiagnostics,
+        ],
     ),
     ("rename", &[McpTool::RenameSymbol]),
     ("completions", &[McpTool::GetCompletions]),
@@ -983,6 +988,26 @@ impl McplsServer {
         .await
     }
 
+    /// Get the edits a server wants applied when a file is renamed.
+    // read-only: returns a proposed WorkspaceEdit, writes and renames nothing.
+    #[tool(
+        description = concat!("Edits the language server wants applied when the file `old_path` is renamed to `new_path` (`workspace/willRenameFiles`), such as updated imports. Nothing is written or renamed: apply `changes` in order, then rename the file. A non-empty `dropped` field means the edits are incomplete, so do not apply blindly. Fails for a server that did not register for the file. ", positions_note_response!()),
+        title = "File Rename Edits"
+    )]
+    async fn get_file_rename_edits(
+        &self,
+        Parameters(FileRenameParams { old_path, new_path }): Parameters<FileRenameParams>,
+    ) -> Result<Json<RenameResult>, McpError> {
+        let old_path = parse_client_path(old_path)?;
+        let new_path = parse_client_path(new_path)?;
+        self.structured_result(
+            self.context
+                .translator
+                .handle_file_rename_edits(old_path, new_path)
+                .await,
+        )
+    }
+
     /// Get code completion suggestions.
     #[tool(
         description = "Completion suggestions at position. Returns methods, functions, variables, types, and snippets. `positions_degraded: \"request\"` (non-UTF-16 servers only) means the queried position was sent unconverted, so the result may not match the position asked about and should not be trusted. At most 100 items are returned, best matches for the typed prefix first; `truncated: true` means more existed, so type more of the identifier.",
@@ -1053,7 +1078,7 @@ impl McplsServer {
 
     /// Search for symbols across the workspace.
     #[tool(
-        description = concat!("Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed{{?restart_server}}; `{{restart_server}}` revives an `unavailable` one{{/}}. With several, a dormant on-demand server is not asked or started: outcome `not_started`. ", positions_note_response!(), " ", out_of_workspace_note!(), " ", index_coverage_note!()),
+        description = concat!("Search workspace symbols by name. Supports partial matching and fuzzy search. `limit` is capped at a fixed server-side maximum regardless of the value requested; `truncated: true` on the result means more matches exist than are returned. With several servers eligible every capable one is asked: each symbol names its `server`, and `servers` holds one outcome per asked server, each with its own `index_coverage`. A server whose `handles` omit this tool, or that untrusted mode refused, is neither asked nor listed{{?restart_server}}; `{{restart_server}}` revives an `unavailable` one{{/}}. With several, a dormant on-demand server is not asked or started (outcome `not_started`), except the instances of a `per_root` server (`<id>#1`, ...), which are started or respawned; one not up in time is reported instead. ", positions_note_response!(), " ", out_of_workspace_note!(), " ", index_coverage_note!()),
         title = "Workspace Symbol Search"
     )]
     async fn workspace_symbol_search(
@@ -1364,6 +1389,27 @@ impl McplsServer {
         self.structured_result(result)
     }
 
+    /// Count the cached diagnostics of every file.
+    #[tool(
+        description = "Error, warning, information and hint counts per file over the whole workspace, most errors first. Starts no server; only published diagnostics count, so a missing file is not proven clean and `evicted: true` means some were dropped.{{?get_cached_diagnostics}} `{{get_cached_diagnostics}}` gives a file's messages.{{/}}",
+        title = "Workspace Diagnostics"
+    )]
+    async fn get_workspace_diagnostics(
+        &self,
+        Parameters(WorkspaceDiagnosticsParams {
+            min_severity,
+            limit,
+        }): Parameters<WorkspaceDiagnosticsParams>,
+    ) -> Result<Json<WorkspaceDiagnosticsResult>, McpError> {
+        self.structured_result(Ok(Translator::handle_workspace_diagnostics(
+            &self.context.notification_cache,
+            &self.context.workspace_roots,
+            min_severity,
+            limit,
+        )
+        .await))
+    }
+
     /// Get recent LSP server log messages.
     #[tool(
         description = "Recent server log messages, each naming its `server`. Filter by level (error, warning, info, log, debug) or server id for debugging.",
@@ -1536,15 +1582,14 @@ impl McplsServer {
     ) -> Result<Json<ToolSupportReport>, McpError> {
         let file_path = file_path.map(parse_client_path).transpose()?;
         let translator = &self.context.translator;
-        let file_language = match file_path.as_ref() {
-            Some(path) => translator.language_for_path(path).await.map(Some),
+        let file = match file_path.as_ref() {
+            Some(path) => translator.report_file(path).await.map(Some),
             None => Ok(None),
         };
         let snapshot = translator.tool_support_snapshot();
-        self.structured_result(file_language.map(|file_language| {
-            let languages =
-                file_language.map_or_else(|| snapshot.languages(), |language| vec![language]);
-            ToolSupportReport::build(&snapshot, &languages, &self.context.mcp)
+        self.structured_result(file.map(|file| {
+            let snapshot = snapshot.restricted_to(file);
+            ToolSupportReport::build(&snapshot, &snapshot.languages(), &self.context.mcp)
         }))
     }
 
@@ -5687,11 +5732,13 @@ sleep 0.3
             ("get_supertypes", true, false, true),
             ("get_subtypes", true, false, true),
             ("prepare_rename", true, false, true),
+            ("get_file_rename_edits", true, false, true),
             ("get_document_highlights", true, false, true),
             ("format_range", true, false, true),
             ("get_selection_ranges", true, false, true),
             ("get_folding_ranges", true, false, true),
             ("get_cached_diagnostics", true, false, true),
+            ("get_workspace_diagnostics", true, false, true),
             ("get_server_logs", true, false, true),
             ("get_server_messages", true, false, true),
             ("get_signature_help", true, false, true),
@@ -7442,6 +7489,11 @@ sleep 0.3
             Capability::PrepareRename => {
                 serde_json::json!({ "renameProvider": { "prepareProvider": true } })
             }
+            Capability::WillRenameFiles => {
+                serde_json::json!({ "workspace": { "fileOperations": { "willRename": {
+                    "filters": [{ "pattern": { "glob": "**/*" } }]
+                } } } })
+            }
             _ => serde_json::json!({ capability.as_str(): true }),
         };
         serde_json::from_value(json).unwrap()
@@ -7608,6 +7660,13 @@ sleep 0.3
                 }))
                 .await
                 .map(|_| ()),
+            McpTool::GetFileRenameEdits => server
+                .get_file_rename_edits(Parameters(FileRenameParams {
+                    old_path: PathBuf::from(file_path.clone()),
+                    new_path: PathBuf::from(file_path.clone()).with_added_extension("renamed"),
+                }))
+                .await
+                .map(|_| ()),
             McpTool::GetCompletions => server
                 .get_completions(Parameters(CompletionsParams {
                     position: position(),
@@ -7703,6 +7762,13 @@ sleep 0.3
                 }))
                 .await
                 .map(|_| ()),
+            McpTool::GetWorkspaceDiagnostics => server
+                .get_workspace_diagnostics(Parameters(WorkspaceDiagnosticsParams {
+                    min_severity: crate::bridge::ReportedSeverity::Hint,
+                    limit: 1,
+                }))
+                .await
+                .map(|_| ()),
             McpTool::GetServerLogs => server
                 .get_server_logs(Parameters(ServerLogsParams {
                     limit: 1,
@@ -7788,11 +7854,13 @@ sleep 0.3
                 let (reported, expected_refusal) = match tool.spec().backend {
                     ToolBackend::Local => (None, false),
                     ToolBackend::Document(kind) => (
-                        Some(snapshot.document_support_gated(
-                            &LanguageId::from_static("rust"),
-                            kind,
-                            tool.capability(),
-                        )),
+                        snapshot
+                            .document_supports(
+                                &LanguageId::from_static("rust"),
+                                kind,
+                                tool.capability(),
+                            )
+                            .pop(),
                         tool.capability()
                             .is_some_and(|cap| !cap.is_supported(&caps)),
                     ),
@@ -7862,7 +7930,7 @@ sleep 0.3
         let report = report_json(&fixture.server, None).await;
 
         assert_eq!(report["languages"], serde_json::json!(["python", "rust"]));
-        assert_eq!(report["tools"].as_array().unwrap().len(), 31);
+        assert_eq!(report["tools"].as_array().unwrap().len(), 33);
 
         let hover = tool_entry(&report, "get_hover");
         assert_eq!(hover["coverage"], "some");
@@ -8068,11 +8136,13 @@ sleep 0.3
                     .is_err_and(|e| e.message.contains(CAPABILITY_REFUSAL));
                 let reported = match tool.spec().backend {
                     ToolBackend::Local => continue,
-                    ToolBackend::Document(kind) => snapshot.document_support_gated(
-                        &LanguageId::from_static("rust"),
-                        kind,
-                        tool.capability(),
-                    ),
+                    ToolBackend::Document(kind) => snapshot
+                        .document_supports(
+                            &LanguageId::from_static("rust"),
+                            kind,
+                            tool.capability(),
+                        )
+                        .remove(0),
                     ToolBackend::Workspace(kind) => snapshot.workspace_support(kind),
                 };
                 assert_eq!(

@@ -399,19 +399,21 @@ fn spawn_failure(config: &ServerInitConfig, reason: StartupFailure) -> ServerSpa
 mod tests {
     use std::assert_matches;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::future::BoxFuture;
     use tokio::task::AbortHandle;
 
     use super::*;
+    use crate::bridge::translator::TranslatorBuilder;
     use crate::bridge::{
         DiagnosticsKey, DiagnosticsRole, NotificationReceivers, NotificationWiring, RestartFailure,
         RestartOutcome, RestartTarget, ServerIds,
     };
     use crate::config::{
-        FileExtension, IdleStopSecs, LspServerConfig, PositionEncodings, ServerCommand,
-        StartPolicy, ToolRouter,
+        FileExtension, IdleStopSecs, InstanceScope, LspServerConfig, PositionEncodings,
+        RootAssignment, ServerCommand, StartPolicy, ToolRouter,
     };
     use crate::lsp::fake_lsp_server_with_config;
 
@@ -766,5 +768,273 @@ mod tests {
         };
         assert_eq!(data.code(), crate::error::SERVER_NOT_STARTED_ERROR_CODE);
         assert!(error.to_string().contains("starts on demand"), "{error}");
+    }
+
+    async fn instances(configs: Vec<ServerInitConfig>) -> Arc<Translator> {
+        instances_on(Translator::builder(), configs).await
+    }
+
+    /// Builds a translator whose servers are the instances of the split entry
+    /// `rust`, and registers each as dormant.
+    async fn instances_on(
+        builder: TranslatorBuilder,
+        configs: Vec<ServerInitConfig>,
+    ) -> Arc<Translator> {
+        let ids: Vec<ServerId> = configs
+            .iter()
+            .map(|init| init.server_config().id())
+            .collect();
+        let roots: Vec<PathBuf> = (0..configs.len())
+            .map(|number| PathBuf::from(format!("/instance/{number}")))
+            .collect();
+        let matched: Vec<usize> = (0..configs.len()).collect();
+        let assignment = RootAssignment::new(&roots, &matched).unwrap();
+        let scopes: Vec<InstanceScope> = InstanceScope::all(assignment).collect();
+        let router = ToolRouter::from_instances(
+            configs
+                .iter()
+                .map(ServerInitConfig::server_config)
+                .zip(scopes.iter().map(Some)),
+            &roots,
+        )
+        .unwrap();
+        let translator = builder
+            .with_router(router)
+            .with_entry_servers(
+                ids.iter().cloned().collect(),
+                HashMap::from([(ServerId::from_static("rust"), ids.clone())]),
+            )
+            .with_notification_wiring(Arc::new(NoopWiring::default()))
+            .build();
+        for init in configs {
+            translator.register_dormant(init).await;
+        }
+        translator
+    }
+
+    fn named(mut init: ServerInitConfig, number: usize) -> ServerInitConfig {
+        init.server_config_mut().name = Some(ServerId::new(format!("rust#{number}")).unwrap());
+        init
+    }
+
+    #[cfg(unix)]
+    mod symbol_search {
+        use std::path::Path;
+
+        use super::*;
+        use crate::bridge::WorkspaceQuery;
+        use crate::bridge::translator::ServerStatus;
+        use crate::config::{IndexingReadyTimeoutSecs, ServerStartConcurrency};
+
+        /// An `sh` server answering `initialize` and `workspace/symbol`. With
+        /// `crash_once`, its first run exits right after `initialize`.
+        fn symbol_server(dir: &Path, number: usize, crash_once: bool) -> ServerInitConfig {
+            let dir = dir.join(number.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let crashed = dir.join("crashed");
+            if !crash_once {
+                std::fs::write(&crashed, "").unwrap();
+            }
+            let script = format!(
+                r#"while :; do
+len=0
+while IFS= read -r header; do
+  header=$(printf '%s' "$header" | tr -d '\r')
+  [ -z "$header" ] && break
+  case "$header" in Content-Length:*) len=${{header#Content-Length: }} ;; esac
+done
+[ "$len" -gt 0 ] || exit 0
+request=$(dd bs=1 count="$len" 2>/dev/null)
+id=$(printf '%s' "$request" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+case "$request" in *'"method":"exit"'*) exit 0 ;; esac
+[ -n "$id" ] || continue
+case "$request" in
+  *'"initialize"'*) result='{{"capabilities":{{"workspaceSymbolProvider":true}}}}' ;;
+  *'"workspace/symbol"'*) result='[]' ;;
+  *) result=null ;;
+esac
+body="{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}}"
+printf 'Content-Length: %d\r\n\r\n%s' ${{#body}} "$body"
+case "$request" in
+  *'"initialize"'*) [ -f '{crashed}' ] || {{ touch '{crashed}'; exit 1; }} ;;
+esac
+done
+"#,
+                crashed = crashed.display()
+            );
+            named(
+                crate::test_lsp::sh_script_init_config(&dir, &script),
+                number,
+            )
+        }
+
+        async fn search(translator: &Translator) -> Vec<(String, ServerStatus)> {
+            let query = WorkspaceQuery::new("x").unwrap();
+            translator
+                .handle_workspace_symbol(query, None, 10)
+                .await
+                .unwrap()
+                .servers
+                .into_iter()
+                .map(|outcome| (outcome.server.to_string(), outcome.status))
+                .collect()
+        }
+
+        fn answered(status: &ServerStatus) -> bool {
+            matches!(status, ServerStatus::Answered { .. })
+        }
+
+        /// #1144: a search covers every root, so the instances of a split entry
+        /// are started for it.
+        #[tokio::test]
+        async fn a_symbol_search_starts_every_dormant_instance() {
+            let dir = tempfile::tempdir().unwrap();
+            let translator = instances(vec![
+                symbol_server(dir.path(), 1, false),
+                symbol_server(dir.path(), 2, false),
+            ])
+            .await;
+
+            let outcomes = search(&translator).await;
+
+            assert_eq!(outcomes.len(), 2);
+            assert!(
+                outcomes.iter().all(|(_, status)| answered(status)),
+                "{outcomes:?}"
+            );
+            assert_eq!(translator.registered_server_count(), 2);
+            translator.shutdown_servers().await;
+        }
+
+        #[tokio::test]
+        async fn a_symbol_search_respawns_a_crashed_instance() {
+            let dir = tempfile::tempdir().unwrap();
+            let translator = instances(vec![
+                symbol_server(dir.path(), 1, true),
+                symbol_server(dir.path(), 2, false),
+            ])
+            .await;
+            let crashed = ServerId::from_static("rust#1");
+            translator
+                .start_on_demand(&crashed, far(), BackoffPolicy::Honor)
+                .await
+                .unwrap();
+            while translator.dead_server_config(&crashed).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // A crash within the first second counts towards the respawn backoff.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+
+            let outcomes = search(&translator).await;
+
+            assert!(
+                outcomes.iter().all(|(_, status)| answered(status)),
+                "{outcomes:?}"
+            );
+            translator.shutdown_servers().await;
+        }
+
+        /// A server that never answers `initialize`.
+        fn silent_server(dir: &Path, number: usize) -> ServerInitConfig {
+            let dir = dir.join(number.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let init = crate::test_lsp::sh_script_init_config(&dir, "exec sleep 60\n");
+            named(init, number)
+        }
+
+        /// Searches start one server at a time and wait the shortest time for it.
+        fn one_start_at_a_time() -> TranslatorBuilder {
+            Translator::builder()
+                .with_max_concurrent_server_starts(ServerStartConcurrency::new(1).unwrap())
+                .with_indexing_ready_timeout(IndexingReadyTimeoutSecs::new(4).unwrap())
+        }
+
+        /// The first instance holds the only start slot past the deadline, so
+        /// the second stays queued, while the running third needs none.
+        #[tokio::test]
+        async fn a_symbol_search_starts_instances_within_the_start_limit() {
+            let dir = tempfile::tempdir().unwrap();
+            let servers = vec![
+                silent_server(dir.path(), 1),
+                silent_server(dir.path(), 2),
+                symbol_server(dir.path(), 3, false),
+            ];
+            let translator = instances_on(one_start_at_a_time(), servers).await;
+            translator
+                .start_on_demand(
+                    &ServerId::from_static("rust#3"),
+                    far(),
+                    BackoffPolicy::Honor,
+                )
+                .await
+                .unwrap();
+
+            let outcomes = search(&translator).await;
+
+            assert_eq!(
+                outcomes[..2],
+                [
+                    ("rust#1".to_owned(), ServerStatus::Initializing),
+                    ("rust#2".to_owned(), ServerStatus::NotStarted),
+                ]
+            );
+            assert!(answered(&outcomes[2].1), "{outcomes:?}");
+            // The hung start would hold shutdown for its whole grace period.
+            translator.abort_transitions.cancel();
+            translator.shutdown_servers().await;
+        }
+
+        #[tokio::test]
+        async fn a_symbol_search_reports_an_instance_that_fails_to_start() {
+            let dir = tempfile::tempdir().unwrap();
+            let broken = named(
+                ServerInitConfig::new(
+                    unstartable(),
+                    crate::bridge::WorkspaceRoots::default(),
+                    PositionEncodings::DEFAULT,
+                    Arc::default(),
+                ),
+                2,
+            );
+            let translator = instances(vec![symbol_server(dir.path(), 1, false), broken]).await;
+
+            let outcomes = search(&translator).await;
+
+            assert!(answered(&outcomes[0].1), "{outcomes:?}");
+            assert_eq!(
+                outcomes[1],
+                ("rust#2".to_owned(), ServerStatus::Unavailable)
+            );
+            translator.shutdown_servers().await;
+        }
+    }
+
+    /// `restart_server` takes the entry id for all of its instances.
+    #[tokio::test]
+    async fn restarting_the_entry_id_restarts_every_instance() {
+        let configs = [1, 2].map(|number| {
+            named(
+                ServerInitConfig::new(
+                    unstartable(),
+                    crate::bridge::WorkspaceRoots::default(),
+                    PositionEncodings::DEFAULT,
+                    Arc::default(),
+                ),
+                number,
+            )
+        });
+        let translator = instances(configs.into()).await;
+
+        let result = translator
+            .restart_servers(restart_of(&ServerId::from_static("rust")))
+            .await
+            .unwrap();
+
+        let restarted: Vec<&str> = result
+            .servers
+            .iter()
+            .map(|entry| entry.server_id.as_str())
+            .collect();
+        assert_eq!(restarted, ["rust#1", "rust#2"]);
     }
 }

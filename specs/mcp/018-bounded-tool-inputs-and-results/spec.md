@@ -24,7 +24,7 @@ related:
 > [!info] Metadata
 > **Type**: enhancement (retroactive, hardening)
 > **Priority**: P3
-> **Related issues**: #519, #606, #607, #730, #971, #998, #1007
+> **Related issues**: #519, #606, #607, #730, #971, #981, #982, #998, #1007
 > **Baseline commit**: c408aa5 (31 tools)
 
 > [!abstract]
@@ -100,6 +100,7 @@ SO THAT one call cannot flood my context or the mcpls process
 | FR-021 | THE documentation of completion items, signatures and parameters SHALL be cut to 512 B per text (preferably at a late blank line, with a truncation marker) and to 16 KiB per call, after which items carry none; `truncated: true` SHALL report it. Labels are never cut. Redaction SHALL be applied before the cut, so a secret split by it cannot escape (#998). Completion `detail` follows the same rule: redacted, then cut, against the same 16 KiB per-call budget. `insert_text` is never cut or masked, since either would make it wrong: it is dropped when it holds a secret, exceeds the 512 B item bound or the budget is spent, and `truncated: true` reports a drop for size or budget (#1022) | must |
 | FR-022 | THE `get_completions` item SHALL carry `insert_text` (from `textEdit.newText`, else `insertText`) only when it is whole (never cut or masked; see FR-021), differs from the label and its `insertTextFormat` is not snippet (snippets are not declared as supported), and `additional_edits: true` only when the server reported `additionalTextEdits`, eagerly or through a successful resolve (eager edits win). Both fields are omitted when empty or false (#1006). THE item SHALL carry `replace_range` (1-based `start` and `end`), the range that `insert_text`, else `label`, replaces, taken from the `textEdit` (the `insert` range of an insert-replace edit), only when the item is not a snippet and either the edit's new text equals the label or `insert_text` is reported; it is omitted without a text edit and when the new text is dropped for a secret, the item bound or the budget (#1091) | must |
 | FR-023 | WHEN the server advertises `completionProvider.resolveProvider` THE SYSTEM SHALL send `completionItem/resolve` for the first 5 resolve candidates (items without documentation, in server order, or in ranked order when the 100-item cap applied), concurrently under one 2 s budget, and merge `detail`, `documentation` and `additionalTextEdits` before bounding. The result lists, in `unresolved_items`, the 0-based indices of candidates whose details were not fetched (beyond the first 5, failed or past the budget); the field is omitted when empty. For those items an absent `detail`, `documentation` or `additional_edits` means unknown, not none. `resolveSupport` is not declared to the server (#989, #1006) | must |
+| FR-024 | THE `get_workspace_diagnostics` result SHALL list at most `MAX_DIAGNOSTIC_FILES` (200) files whatever `limit` asks for, and of a server's `willRename` filters only the first 32 SHALL be matched, a glob longer than 4,096 bytes matching nothing | must |
 
 ### Transport input
 

@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use lsp_types::{
     BaseSymbolInformation, DocumentSymbol, PartialResultParams, WorkDoneProgressParams,
     WorkspaceSymbolParams as LspWorkspaceSymbolParams,
 };
+use tokio::time::{Instant, timeout_at};
 
 use super::Translator;
 use super::addressing::bounded_name;
@@ -26,7 +28,7 @@ use super::routing::{
 use crate::bridge::{ClientPath, Indexed, IndexingSignal, disclosing};
 use crate::config::{ServerId, ToolKind};
 use crate::error::{Error, Result, ServerSpawnFailure};
-use crate::util::lock_std;
+use crate::util::{deadline_after, lock_std};
 
 /// The `workspace/symbol` request for `query`.
 fn workspace_symbol_params(query: WorkspaceQuery) -> LspWorkspaceSymbolParams {
@@ -336,10 +338,13 @@ impl Translator {
     ) -> Result<WorkspaceSymbolResult> {
         let asked = query.clone();
         let params = workspace_symbol_params(query);
+        let deadline = self.on_demand_deadline();
         let ask = |(id, presence): (ServerId, MemberPresence)| {
             let params = params.clone();
             async move {
-                let answer = self.ask_workspace_member(&id, presence, params).await;
+                let answer = self
+                    .ask_workspace_member(&id, presence, params, deadline)
+                    .await;
                 (id, answer)
             }
         };
@@ -424,7 +429,9 @@ impl Translator {
         })
     }
 
-    /// Asks one fan-out member for its workspace symbols, never respawning it.
+    /// Asks one fan-out member for its workspace symbols. An instance of a
+    /// `per_root` entry is started or respawned first, so that a search covers
+    /// every root; other servers are never spawned by a search.
     ///
     /// The indexing state is sampled around the request, so an answer that
     /// overlapped indexing is flagged.
@@ -433,7 +440,15 @@ impl Translator {
         id: &ServerId,
         presence: MemberPresence,
         params: LspWorkspaceSymbolParams,
+        deadline: Instant,
     ) -> Answer {
+        let brought_up =
+            self.entry_servers.split.contains(id) && self.bring_up_instance(id, deadline).await?;
+        let presence = if brought_up {
+            MemberPresence::Registered
+        } else {
+            presence
+        };
         match presence {
             MemberPresence::Registered => {}
             MemberPresence::Dormant => {
@@ -483,6 +498,74 @@ impl Translator {
             response.map_err(MemberFailure::from_request_error)?,
             indexing,
         ))
+    }
+
+    /// Starts the dormant instance `id`, or respawns it when it crashed,
+    /// waiting until `deadline`; `false` when there is nothing to bring up.
+    ///
+    /// The server-start limit applies, and a start still running at the
+    /// deadline goes on.
+    async fn bring_up_instance(
+        &self,
+        id: &ServerId,
+        deadline: Instant,
+    ) -> std::result::Result<bool, MemberFailure> {
+        let crashed = self.dead_server_config(id).is_some();
+        let dormant = {
+            let servers = lock_std(&self.servers);
+            servers.client(id).is_none() && servers.idle_state(id).is_some()
+        };
+        if !crashed && !dormant {
+            return Ok(false);
+        }
+        let not_started = || {
+            MemberFailure::NotStarted(Error::ServerNotStarted {
+                server_id: id.clone(),
+            })
+        };
+        let Ok(Ok(permit)) =
+            timeout_at(deadline, Arc::clone(&self.search_starts).acquire_owned()).await
+        else {
+            return Err(not_started());
+        };
+        // Only empty while the translator is being dropped.
+        let Some(translator) = self.myself.upgrade() else {
+            return Err(not_started());
+        };
+        let server = id.clone();
+        let aborted = self.abort_transitions.clone();
+        // A task of its own, holding the permit until the server is up.
+        let start = self.transitions.spawn(async move {
+            let _permit = permit;
+            let bring_up = async {
+                if crashed {
+                    translator.respawn_if_dead(&server).await
+                } else {
+                    let unbounded = deadline_after(Instant::now(), Duration::MAX);
+                    translator
+                        .start_on_demand(&server, unbounded, BackoffPolicy::Honor)
+                        .await
+                }
+            };
+            tokio::select! {
+                () = aborted.cancelled() => Err(Error::ServerTerminated),
+                brought_up = bring_up => brought_up,
+            }
+        });
+        match timeout_at(deadline, start).await {
+            Err(_) => Err(MemberFailure::Initializing {
+                server_id: id.clone(),
+            }),
+            Ok(Err(_panicked)) => Err(MemberFailure::Unavailable(Error::ServerTerminated)),
+            Ok(Ok(Ok(()))) => Ok(true),
+            Ok(Ok(Err(error))) => Err(match error {
+                Error::ServerInitializing { server_id } => {
+                    MemberFailure::Initializing { server_id }
+                }
+                error @ Error::ServerUnavailable { .. } => MemberFailure::Unavailable(error),
+                error => MemberFailure::from_request_error(error),
+            }),
+        }
     }
 
     /// The server a workspace symbol search goes to.

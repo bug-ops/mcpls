@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::bridge::{WorkspaceRoots, lexically_normalize};
-use crate::config::{HostOs, ServerCommand};
+use crate::config::{HostOs, RootConsent, ServerCommand, ServerId};
 use crate::error::UntrustedRefusal;
 use crate::lsp::ChildWorkingDir;
 
@@ -68,15 +68,38 @@ impl UntrustedBoundary {
 pub struct UntrustedVetting {
     boundary: UntrustedBoundary,
     configured: ServerCommand,
+    /// The id of the configured entry, as `--allow-server` names it.
+    entry: ServerId,
+    root_consent: RootConsent,
 }
 
 impl UntrustedVetting {
-    /// Vetting against `boundary` for the server configured as `configured`.
-    pub const fn new(boundary: WorkspaceRoots, configured: ServerCommand) -> Self {
+    /// Vetting against `boundary` for the server of the entry `entry`,
+    /// configured as `configured`.
+    pub const fn new(boundary: WorkspaceRoots, configured: ServerCommand, entry: ServerId) -> Self {
         Self {
             boundary: UntrustedBoundary::new(boundary),
             configured,
+            entry,
+            root_consent: RootConsent::Withhold,
         }
+    }
+
+    /// The vetting with what the user consented to about `rootUri`.
+    #[must_use]
+    pub const fn with_root_consent(mut self, consent: RootConsent) -> Self {
+        self.root_consent = consent;
+        self
+    }
+
+    /// The id of the configured entry.
+    pub const fn entry(&self) -> &ServerId {
+        &self.entry
+    }
+
+    /// Whether the user consented to this server getting `rootUri`.
+    pub const fn root_consent(&self) -> RootConsent {
+        self.root_consent
     }
 
     /// The boundary the server's executables and arguments must keep clear of.

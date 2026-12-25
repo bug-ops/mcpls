@@ -124,12 +124,17 @@ fn walk_names(
 #[derive(Debug, Clone, Default)]
 pub struct MarkerScan {
     found: Vec<ProjectMarker>,
+    /// For each marker of a `per_root` entry, the positions of the roots that
+    /// hold it.
+    matched: Vec<(ProjectMarker, Vec<usize>)>,
+    root_count: usize,
 }
 
 impl MarkerScan {
     /// Looks for every marker any of `servers` asks for under `roots`: the
     /// roots themselves first, then one walk per root while a marker is still
-    /// missing, stopping as soon as all are found.
+    /// missing, stopping as soon as all are found. A marker of a
+    /// [`RootUri::PerRoot`] entry is searched in every root.
     #[must_use]
     pub fn collect<'a>(
         roots: &[PathBuf],
@@ -137,46 +142,67 @@ impl MarkerScan {
         max_depth: SearchDepth,
     ) -> Self {
         let mut missing: Vec<&ProjectMarker> = Vec::new();
-        for marker in servers
-            .into_iter()
-            .filter_map(|server| server.heuristics.as_ref())
-            .flat_map(|heuristics| &heuristics.project_markers)
-        {
-            if !missing.contains(&marker) {
-                missing.push(marker);
+        let mut per_root: Vec<&ProjectMarker> = Vec::new();
+        for server in servers {
+            let markers = server
+                .heuristics
+                .iter()
+                .flat_map(|heuristics| &heuristics.project_markers);
+            for marker in markers {
+                if !missing.contains(&marker) {
+                    missing.push(marker);
+                }
+                if server.root_uri == RootUri::PerRoot && !per_root.contains(&marker) {
+                    per_root.push(marker);
+                }
             }
         }
-        let mut found = Vec::new();
-        for root in roots {
-            if missing.is_empty() {
+        let mut scan = Self {
+            found: Vec::new(),
+            matched: per_root
+                .iter()
+                .map(|marker| ((*marker).clone(), Vec::new()))
+                .collect(),
+            root_count: roots.len(),
+        };
+        for (position, root) in roots.iter().enumerate() {
+            let mut wanted = per_root.clone();
+            wanted.extend(missing.iter().filter(|marker| !per_root.contains(marker)));
+            if wanted.is_empty() {
                 break;
             }
-            missing.retain(|marker| {
+            let mut record = |marker: &ProjectMarker| {
+                if let Some(index) = missing.iter().position(|candidate| *candidate == marker) {
+                    scan.found.push(missing.swap_remove(index).clone());
+                }
+                if let Some((_, roots)) = scan.matched.iter_mut().find(|(known, _)| known == marker)
+                {
+                    roots.push(position);
+                }
+            };
+            wanted.retain(|marker| {
                 let present = root.join(marker.as_str()).exists();
                 if present {
-                    found.push((*marker).clone());
+                    record(marker);
                 }
                 !present
             });
-            if missing.is_empty() {
-                break;
+            if wanted.is_empty() {
+                continue;
             }
-            let all_found = walk_names(root, max_depth, |name| {
-                if let Some(index) = missing.iter().position(|marker| *marker == name) {
-                    found.push(missing.swap_remove(index).clone());
+            // The walk's own result only says whether it stopped early.
+            let _ = walk_names(root, max_depth, |name| {
+                if let Some(index) = wanted.iter().position(|marker| *marker == name) {
+                    record(wanted.swap_remove(index));
                 }
-                if missing.is_empty() {
+                if wanted.is_empty() {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())
                 }
-            })
-            .is_break();
-            if all_found {
-                break;
-            }
+            });
         }
-        Self { found }
+        scan
     }
 
     /// Whether `server` applies to the scanned workspace: it has no markers,
@@ -191,13 +217,35 @@ impl MarkerScan {
                     .any(|marker| self.found.contains(marker))
         })
     }
+
+    /// The positions, ascending, of the scanned roots that hold a marker of the
+    /// `per_root` entry `server`; every root for an entry without markers.
+    #[must_use]
+    pub(crate) fn matching_roots(&self, server: &LspServerConfig) -> Vec<usize> {
+        let markers = server
+            .heuristics
+            .as_ref()
+            .map_or_default(|heuristics| heuristics.project_markers.as_slice());
+        if markers.is_empty() {
+            return (0..self.root_count).collect();
+        }
+        let mut roots: Vec<usize> = self
+            .matched
+            .iter()
+            .filter(|(marker, _)| markers.contains(marker))
+            .flat_map(|(_, roots)| roots.iter().copied())
+            .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots
+    }
 }
 
 /// Whether mcpls may replace a server entry's `command` and `args` at startup.
 ///
 /// Records provenance and consent, not the chosen server: only the generated
-/// default TypeScript entry carries [`Self::Auto`], so a hand-written entry
-/// is never rewritten.
+/// default TypeScript and Python entries carry [`Self::Auto`], so a
+/// hand-written entry is never rewritten.
 ///
 /// # Examples
 ///
@@ -213,10 +261,12 @@ pub enum ServerSelection {
     /// Start exactly the configured `command` and `args`.
     #[default]
     Explicit,
-    /// Start the native TypeScript server (`tsc --lsp --stdio`) instead of
-    /// the configured `typescript-language-server` when a TypeScript 7
-    /// install outside every workspace root is found. Valid only on
-    /// `typescript-language-server` entries.
+    /// Start another server instead of the configured one when it fits
+    /// better: on a `typescript-language-server` entry the native TypeScript
+    /// server (`tsc --lsp --stdio`) when a TypeScript 7 install outside every
+    /// workspace root is found, and on a `pyright-langserver` entry
+    /// `ty server` when pyright is not on `PATH` and `ty` is, outside every
+    /// workspace root. Valid only on those two commands.
     Auto,
 }
 
@@ -325,15 +375,19 @@ impl AsRef<Path> for ServerCommand {
     }
 }
 
-/// `selection = "auto"` on a command that is not typescript-language-server.
+/// `selection = "auto"` on a command that has no alternative server.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
-#[error("selection = \"auto\" is only valid for typescript-language-server entries")]
+#[error(
+    "selection = \"auto\" is only valid for typescript-language-server and \
+     pyright-langserver entries"
+)]
 pub struct InvalidAutoSelection;
 
 /// The command of a server entry together with the consent to replace it.
 ///
 /// Binds [`ServerCommand`] to [`ServerSelection`] so that [`ServerSelection::Auto`]
-/// can only accompany a typescript-language-server command; the combination
+/// can only accompany a typescript-language-server or pyright-langserver
+/// command; the combination
 /// `rust-analyzer` plus `auto` cannot be built. The fields are private, so a
 /// command cannot be swapped without re-checking the selection: use
 /// [`Self::retarget`].
@@ -370,11 +424,13 @@ impl LaunchCommand {
         }
     }
 
-    /// `command` that mcpls may replace with the native TypeScript server.
+    /// `command` that mcpls may replace with an alternative server, as
+    /// [`ServerSelection::Auto`] describes.
     ///
     /// # Errors
     ///
-    /// [`InvalidAutoSelection`] unless `command` is typescript-language-server.
+    /// [`InvalidAutoSelection`] unless `command` is typescript-language-server
+    /// or pyright-langserver.
     pub fn auto(command: ServerCommand) -> Result<Self, InvalidAutoSelection> {
         Self::new(command, ServerSelection::Auto)
     }
@@ -384,23 +440,27 @@ impl LaunchCommand {
     /// # Errors
     ///
     /// [`InvalidAutoSelection`] for [`ServerSelection::Auto`] on a command that
-    /// is not typescript-language-server.
+    /// is neither typescript-language-server nor pyright-langserver.
     pub fn new(
         command: ServerCommand,
         selection: ServerSelection,
     ) -> Result<Self, InvalidAutoSelection> {
-        if selection == ServerSelection::Auto
-            && !BuiltinServer::TypescriptLanguageServer.matches_command(command.as_str())
-        {
+        let has_alternative = [
+            BuiltinServer::TypescriptLanguageServer,
+            BuiltinServer::Pyright,
+        ]
+        .iter()
+        .any(|builtin| builtin.matches_command(command.as_str()));
+        if selection == ServerSelection::Auto && !has_alternative {
             return Err(InvalidAutoSelection);
         }
         Ok(Self { command, selection })
     }
 
-    /// The default entry's command: typescript-language-server, auto-selected.
-    const fn typescript() -> Self {
+    /// A default entry's command: `builtin`, auto-selected.
+    const fn auto_builtin(builtin: BuiltinServer) -> Self {
         Self {
-            command: ServerCommand::from_static(BuiltinServer::TypescriptLanguageServer.as_str()),
+            command: ServerCommand::from_static(builtin.as_str()),
             selection: ServerSelection::Auto,
         }
     }
@@ -410,8 +470,8 @@ impl LaunchCommand {
     ///
     /// # Errors
     ///
-    /// [`InvalidAutoSelection`] when the selection is auto and `command` is not
-    /// typescript-language-server.
+    /// [`InvalidAutoSelection`] when the selection is auto and `command` has no
+    /// alternative server.
     pub fn retarget(self, command: ServerCommand) -> Result<Self, InvalidAutoSelection> {
         Self::new(command, self.selection)
     }
@@ -531,23 +591,25 @@ pub enum ClientFileWatching {
     Disabled,
 }
 
-/// What `initialize` carries as `rootUri`.
+/// What `initialize` carries as `rootUri`, and how many servers the entry runs.
 ///
 /// An entry without the `root_uri` key gets [`Self::None`] when its
 /// `language_id` is `typescript`, `javascript`, `typescriptreact` or
-/// `javascriptreact` in any ASCII case, and [`Self::Workspace`] otherwise.
+/// `javascriptreact` in any ASCII case, else [`Self::PerRoot`] when its
+/// command is `phpactor`, and [`Self::Workspace`] otherwise.
 ///
 /// # Examples
 ///
 /// ```
 /// use mcpls_core::config::{LspServerConfig, RootUri};
 ///
-/// let entry = |language: &str| {
-///     let text = format!("language_id = \"{language}\"\ncommand = \"some-lsp\"");
+/// let entry = |language: &str, command: &str| {
+///     let text = format!("language_id = \"{language}\"\ncommand = \"{command}\"");
 ///     toml::from_str::<LspServerConfig>(&text).unwrap().root_uri
 /// };
-/// assert_eq!(entry("typescript"), RootUri::None);
-/// assert_eq!(entry("php"), RootUri::Workspace);
+/// assert_eq!(entry("typescript", "some-lsp"), RootUri::None);
+/// assert_eq!(entry("php", "intelephense"), RootUri::Workspace);
+/// assert_eq!(entry("php", "phpactor"), RootUri::PerRoot);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -556,16 +618,25 @@ pub enum RootUri {
     Workspace,
     /// Null.
     None,
+    /// One server for each workspace root where the entry's project markers
+    /// are found (at most 8), each with that root as `rootUri`; for servers
+    /// without workspace folder support. An entry without project markers
+    /// matches every root.
+    PerRoot,
 }
 
 impl RootUri {
-    /// The value of an entry for `language` that does not set `root_uri`.
+    /// The value of an entry for `language` running `command` that does not
+    /// set `root_uri`.
     ///
     /// TypeScript and JavaScript servers use `rootUri` to run the workspace's
-    /// own tsserver, so for them the root is opt-in (#1140).
-    pub(crate) fn default_for(language: &LanguageId) -> Self {
+    /// own tsserver, so for them the root is opt-in (#1140). phpactor has no
+    /// workspace folder support, so it gets one server per root (#1144).
+    pub(crate) fn default_for(language: &LanguageId, command: &str) -> Self {
         if is_typescript_or_javascript(language) {
             Self::None
+        } else if CommandStem::of(command).is("phpactor") {
+            Self::PerRoot
         } else {
             Self::Workspace
         }
@@ -676,13 +747,15 @@ pub struct LspServerConfig {
     /// files itself. Without effect in an untrusted workspace.
     pub client_file_watching: Option<ClientFileWatching>,
 
-    /// Whether `initialize` carries the first workspace root as `rootUri`,
-    /// which a server without workspace folder support needs.
-    /// typescript-language-server uses it to run the workspace's own tsserver,
-    /// so an entry for a TypeScript or JavaScript `language_id` defaults to
-    /// [`RootUri::None`] and every other entry to [`RootUri::Workspace`].
-    /// Without effect in an untrusted workspace, where no server gets a
-    /// `rootUri`.
+    /// Whether `initialize` carries a workspace root as `rootUri`, which a
+    /// server without workspace folder support needs, and whether the entry
+    /// runs one server per matching root ([`RootUri::PerRoot`]).
+    /// typescript-language-server uses `rootUri` to run the workspace's own
+    /// tsserver, so an entry for a TypeScript or JavaScript `language_id`
+    /// defaults to [`RootUri::None`], a `phpactor` entry to
+    /// [`RootUri::PerRoot`] and every other entry to [`RootUri::Workspace`].
+    /// In an untrusted workspace a server gets `rootUri` only when the user
+    /// consented with `--allow-root-uri`.
     pub root_uri: RootUri,
 }
 
@@ -752,7 +825,8 @@ impl From<LspServerConfig> for RawLspServerConfig {
             root_uri,
         } = config;
         let (command, selection) = command.into_parts();
-        let root_uri = (root_uri != RootUri::default_for(&language_id)).then_some(root_uri);
+        let root_uri =
+            (root_uri != RootUri::default_for(&language_id, command.as_str())).then_some(root_uri);
         Self {
             language_id,
             command,
@@ -847,7 +921,8 @@ impl TryFrom<RawLspServerConfig> for LspServerConfig {
                 })
             })
             .collect::<Result<_, _>>()?;
-        let root_uri = root_uri.unwrap_or_else(|| RootUri::default_for(&language_id));
+        let root_uri =
+            root_uri.unwrap_or_else(|| RootUri::default_for(&language_id, command.as_str()));
         Ok(Self {
             language_id,
             command,
@@ -1013,7 +1088,7 @@ impl LspServerConfig {
         file_patterns: &[&'static str],
         markers: impl IntoIterator<Item = &'static str>,
     ) -> Self {
-        let root_uri = RootUri::default_for(&language_id);
+        let root_uri = RootUri::default_for(&language_id, server.as_str());
         Self {
             language_id,
             command: ServerCommand::from_static(server.as_str()).into(),
@@ -1053,20 +1128,27 @@ impl LspServerConfig {
     }
 
     /// Create a default configuration for pyright.
+    ///
+    /// The entry is [`ServerSelection::Auto`], so mcpls starts `ty server`
+    /// instead when pyright is not on `PATH` and `ty` is.
     #[must_use]
     pub fn pyright() -> Self {
-        Self::builtin(
-            const { LanguageId::from_static("python") },
-            BuiltinServer::Pyright,
-            &["--stdio"],
-            &["**/*.py"],
-            [
-                "pyproject.toml",
-                "setup.py",
-                "requirements.txt",
-                "pyrightconfig.json",
-            ],
-        )
+        Self {
+            command: LaunchCommand::auto_builtin(BuiltinServer::Pyright),
+            ..Self::builtin(
+                const { LanguageId::from_static("python") },
+                BuiltinServer::Pyright,
+                &["--stdio"],
+                &["**/*.py"],
+                [
+                    "pyproject.toml",
+                    "setup.py",
+                    "requirements.txt",
+                    "pyrightconfig.json",
+                    "ty.toml",
+                ],
+            )
+        }
     }
 
     /// Create a default configuration for TypeScript language server.
@@ -1079,7 +1161,7 @@ impl LspServerConfig {
     #[must_use]
     pub fn typescript() -> Self {
         Self {
-            command: LaunchCommand::typescript(),
+            command: LaunchCommand::auto_builtin(BuiltinServer::TypescriptLanguageServer),
             ..Self::builtin(
                 const { LanguageId::from_static("typescript") },
                 BuiltinServer::TypescriptLanguageServer,
@@ -1147,6 +1229,20 @@ mod tests {
 
     fn heuristics_with<const N: usize>(markers: [&'static str; N]) -> ServerHeuristics {
         ServerHeuristics::with_markers(markers.map(ProjectMarker::from_static))
+    }
+
+    #[test]
+    fn a_ty_toml_alone_makes_the_python_entry_applicable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let python = LspServerConfig::pyright();
+        let applies = || {
+            let roots = [dir.path().to_path_buf()];
+            MarkerScan::collect(&roots, [&python], SearchDepth::DEFAULT).applies_to(&python)
+        };
+
+        assert!(!applies());
+        std::fs::write(dir.path().join("ty.toml"), "").unwrap();
+        assert!(applies());
     }
 
     #[test]

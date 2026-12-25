@@ -27,7 +27,7 @@ The codebase is organized into four modules that match the four-block spec numbe
 
 - **`config/`** — TOML config loading, LSP server discovery with project-marker heuristics (Cargo.toml → rust-analyzer, package.json → typescript-language-server, etc.), auto-generates default config with 30 language mappings on first run
 - **`lsp/`** — LSP client: spawns server processes, manages JSON-RPC 2.0 over stdin/stdout, handles lifecycle (initialize → shutdown)
-- **`mcp/`** — MCP server (via `rmcp` crate): defines 31 tools (hover, definition, references, diagnostics, rename and `prepare_rename`, document and range format, call and type hierarchy, document highlights, signature help, implementation/type-definition/declaration, inlay hints, `restart_server`, etc.), dispatches tool calls to the bridge
+- **`mcp/`** — MCP server (via `rmcp` crate): defines 33 tools (hover, definition, references, diagnostics, rename and `prepare_rename`, document and range format, call and type hierarchy, document highlights, signature help, implementation/type-definition/declaration, inlay hints, `restart_server`, etc.), dispatches tool calls to the bridge
 - **`bridge/`** — protocol translation layer:
   - `translator/` — core MCP→LSP request/response mapping, one submodule per tool family or cross-cutting concern (navigation, edits, diagnostics, symbols, hierarchies, routing, restart, respawn, on-demand start, file-change flushing, ...)
   - `state.rs` — lazy document state tracking (textDocument/didOpen sent on first access)

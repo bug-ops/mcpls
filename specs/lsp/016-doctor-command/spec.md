@@ -43,7 +43,7 @@ THEN the JSON report names both outcomes and the exit code is non-zero
 | ID | Requirement | Priority |
 |----|-------------|----------|
 | FR-001 | `mcpls doctor` SHALL load, validate and plan servers exactly as a normal run does, including `--workspace-trust` and `--allow-server` | must |
-| FR-002 | THE report SHALL give per server: id, applicability (admitted, refused with reason, not applicable), resolved executable, initialize outcome, and tool coverage per language and tool kind as `get_tool_support` computes it | must |
+| FR-002 | THE report SHALL give per server (for a `per_root` entry, per instance, [[lsp/018-per-root-server-instances/spec\|lsp/018]]): id, applicability (admitted, refused with reason, not applicable), resolved executable, initialize outcome, and tool coverage per language and tool kind as `get_tool_support` computes it | must |
 | FR-003 | A refused server SHALL never be started | must |
 | FR-004 | Every started server SHALL be shut down before the command returns | must |
 | FR-005 | The verdict SHALL be unhealthy, and the exit code non-zero, if and only if an admitted server fails to initialize | must |

@@ -31,7 +31,7 @@ related:
 > **Priority**: P3
 > **Author**: Andrei G.
 > **Source**: continuous-improvement competitor gap analysis
-> **Issue**: #889; #1051; #1049, #1073, #1074, #1078, #1088, #1089, #1092, #1093
+> **Issue**: #889; #1051; #1049, #1073, #1074, #1078, #1088, #1089, #1092, #1093; #1143, #1098, #1069
 
 > [!abstract]
 > mcpls re-syncs a document it has open when its `(mtime, size)` changes, but it never tells a
@@ -115,8 +115,8 @@ notification, so its cross-file results do not stay stale until a restart.
 - Automatic restart of a server when a notification is not honored; `restart_server` remains the
   fallback.
 - An explicit watched-files MCP tool (Section 9).
-- Reading `.gitignore`, kqueue platforms, periodic polling of a fully watched root, and
-  detection of deletions of files mcpls never reported.
+- Reading `.gitignore`, kqueue platforms, periodic sweeps of a fully watched root on Linux and
+  Windows (macOS has one, FR-024), and detection of deletions of files mcpls never reported.
 
 ## 2. User Stories
 
@@ -238,8 +238,8 @@ THEN memory held for pending events never exceeds the bound
 |----|------------|----------|
 | FR-022 | THE capability SHALL be resolved per server per spawn: disabled in an untrusted workspace or on a platform other than Linux, macOS or Windows; otherwise the `client_file_watching` key (`enabled` or `disabled`) when set; otherwise disabled for the command stem `rust-analyzer` (which watches for itself) and enabled for every other server. Enabled advertises `dynamicRegistration` and `relativePatternSupport`. A wrapped launch does not match the stem. Without a watcher listening (as under `mcpls doctor`) nothing is advertised | must |
 | FR-023 | THE roots SHALL be watched only while some running connection has a non-empty registry, without following symlinks. `.git`, `.hg`, `.svn`, `.jj`, `target` and `__pycache__` are never entered or reported; direct entries of `node_modules` are reported and nothing deeper; `.gitignore` is not read. Linux watches directory by directory (batches of 1,024, at most 65,536 per process); macOS and Windows use one recursive watch per root | must |
-| FR-024 | THE SYSTEM SHALL sweep (walk and compare modification times, at most 100,000 entries) only on a trigger: lost events (`Rescan`), a failed or refused delivery or a registration lapse (`Lost`), the first registration of a connection, once, 1 s after it, and again for a root when its Linux directory enumeration finishes (`Registered`), a partially watched root every 120 s (`Partial`), and a directory whose listing was cut (`Cut`). `Registered` and `Cut` sweeps are exempt from the spacing that otherwise separates sweeps of one root by at least 10 s and 20 times the last sweep duration. There is no periodic polling of a fully watched root | must |
-| FR-025 | AFTER a `Rescan`, `Lost` or `Partial` sweep THE SYSTEM SHALL report as deleted every known path under the swept directory that is gone, closing its tracked document. Known paths are a bounded set of 10,000 reported files. A failed sweep delivery is made up for from that sweep's own starting point, and a failed `Cut` delivery lists that directory again | must |
+| FR-024 | THE SYSTEM SHALL sweep (walk and compare modification times, at most 100,000 entries) only on a trigger: lost events (`Rescan`), a failed or refused delivery or a registration lapse (`Lost`), the first registration of a connection, once, 1 s after it, and again for a root when its Linux directory enumeration finishes (`Registered`), a partially watched root every 120 s (`Partial`), on macOS a fully watched root every 300 s (`Backstop`, #1143), and a directory whose listing was cut (`Cut`). `Registered` and `Cut` sweeps are exempt from the spacing that otherwise separates sweeps of one root by at least 10 s and 20 times the last sweep duration. Rules for `Backstop` below. Linux and Windows do not sweep a fully watched root periodically | must |
+| FR-025 | AFTER a `Rescan`, `Lost`, `Partial` or `Backstop` sweep THE SYSTEM SHALL report as deleted every known path under the swept directory that is gone, closing its tracked document. Known paths are a bounded set of 10,000 reported files. A failed sweep delivery is made up for from that sweep's own starting point, and a failed `Cut` delivery lists that directory again | must |
 | FR-026 | WHEN a directory appears (created or moved in) THE SYSTEM SHALL list it, at most 10,000 files and 10,000 directories, and report the files as created. A cut listing gets one `Cut` sweep of that directory, which also reports files with old modification times and recovers no deletions | must |
 | FR-027 | A root SHALL be partial only when part of it may go unreported: on Linux a directory-capped listing, the watch cap, the system watch limit, a directory whose watch was refused (it is asked for again), or new directories still appearing after 64 watch-and-list rounds or `MAX_SCANNED_DIRS` (10,000); on any platform a directory or entry that cannot be read (FR-036), a recursive watch that could not be installed, or a watcher that failed to start. A recursive backend never becomes partial from a cut listing. A newly watched directory SHALL be listed again after its watch is installed, so a file created between the first listing and the watch is reported (#1092, #1093) | must |
 | FR-028 | BEFORE a routed request to a server with at least one registered watcher THE SYSTEM SHALL send it the pending changes, waiting at most 250 ms and never for another server. Pending means delivered by the operating system: the ordering does not cover an event that has not arrived yet (see Documented residuals) | must |
@@ -260,6 +260,16 @@ THEN memory held for pending events never exceeds the bound
 - When something was recorded, the spawn waits a further 50 ms. Assumption: where the sub-second part is non-zero, change-time granularity is at most 50 ms, so a write in the same tick as its fingerprint precedes the spawn and the server reads it.
 - The baseline is dropped once the connection's first sweeps of every root have finished, including the catch-up sweeps of a Linux directory enumeration, or 60 s after spawn, whichever comes first.
 
+#### Periodic sweep of a fully watched root (FR-024, #1143)
+
+`FSEvents` can lose a change without a callback and without a rescan flag, so on macOS nothing else would report it.
+
+- A `Backstop` sweep looks back to the start of the previous one minus 1 s (the first to the start of the watch), skips files already reported, recovers deletions of known files and tells every connection. It is bounded by the 100,000 entries and the spacing of FR-024, so it takes at most about 5% of the time.
+- A `Backstop` or `Partial` sweep that fails or panics is queued again one period later, from the same start.
+- A partial root has no `Backstop` sweep: its `Partial` sweep replaces it and takes over its look-back.
+- A stop owes the look-back of a queued or running `Backstop` sweep to every `Covered` connection, which its next lapse sweep honors (FR-032).
+- A sweep that finds something is logged at `info!` with the counts only.
+
 #### Unreadable directories (FR-036)
 
 - Only an access or other I/O error counts as unreadable; a directory that is missing or no longer a directory has vanished and does not affect coverage.
@@ -267,7 +277,7 @@ THEN memory held for pending events never exceeds the bound
 - A sweep whose only gaps are already remembered directories counts as `Complete`: it settles a `Lost` delivery, advances the partial watermark and makes the root `Covered`, so a permanently unreadable directory does not freeze the root.
 - A sweep with a gap that is new or names no place is not `Complete`: it settles no loss, a `Partial` sweep keeps its starting point, and a `Registered` sweep leaves the connection `First` and the root partial.
 - At most 1,024 directories are remembered per root; past that, every sweep with an unreadable directory counts as not `Complete` for that root.
-- The record of unreadable directories ends when watching stops (tracked in #1098).
+- The record of unreadable directories survives a stop (#1098): the next run starts those roots partial, sweeping from the earliest recorded time. It ends with the watcher task. A stop between finding a directory readable again and sweeping it loses that directory's span.
 
 ## 4. Non-Functional Requirements
 
@@ -278,7 +288,7 @@ THEN memory held for pending events never exceeds the bound
 | NFR-003 | Event rate | Notifications are coalesced by the settle window and bounded per notification (FR-030); there is no separate per-interval rate limit |
 | NFR-004 | Security | No path outside the workspace roots is reported; no symlink is followed out of a root; path and pattern lengths are bounded; server-supplied glob patterns cannot cause unbounded matching time |
 | NFR-005 | Untrusted mode | In `--workspace-trust untrusted` the feature is fully off |
-| NFR-006 | Portability | Tests do not rely on platform-specific event ordering or symlink availability on Windows, and fake executables use `.exe` on Windows. Engine tests use an injected clock where one exists. Tests that drive a real watcher or a real process (the native-watcher engine test and the process-level `lifecycle_acceptance` tests) may poll until a deadline for an observable condition, and may use one bounded wait where the absence of an event is asserted or the first-sweep settle is awaited; they do not use a fixed sleep as the only synchronisation, except a deliberate delay that simulates operating-system event latency (#1068). A deadline on an event of the real watcher allows for late delivery (3 min, #1141), and those tests run first and with no other test beside them (`.config/nextest.toml`), because `FSEvents` lost events while the test suite churned the file system. The order of FR-028 is checked without a clock by an engine test; the process-level test keeps the tree busy, so that for 1 s (FR-030) only a flush sends the change, waits 500 ms for the event and passes if one of 5 attempts shows the order (#1134) |
+| NFR-006 | Portability | Tests do not rely on platform-specific event ordering or symlink availability on Windows, and fake executables use `.exe` on Windows. Engine tests use an injected clock where one exists. Tests that drive a real watcher or a real process (the native-watcher engine test and the process-level `lifecycle_acceptance` tests) may poll until a deadline for an observable condition, and may use one bounded wait where the absence of an event is asserted or the first-sweep settle is awaited; they do not use a fixed sleep as the only synchronisation, except a deliberate delay that simulates operating-system event latency (#1068). A deadline on an event of the real watcher allows for late delivery (3 min, #1141), and those tests run first and with no other test beside them (`.config/nextest.toml`), because `FSEvents` lost events while the test suite churned the file system; in CI they get one retry, so two attempts fit the job timeout (#1143). The process-level `lifecycle_acceptance` tests run on Linux, macOS and Windows; only the shell-wrapper test and the symlink part are Unix-only (#1069). The order of FR-028 is checked without a clock by an engine test; the process-level test keeps the tree busy, so that for 1 s (FR-030) only a flush sends the change, waits 500 ms for the event and passes if one of 5 attempts shows the order (#1134) |
 | NFR-007 | Isolation | A slow or failed server does not block event processing for another server (graceful degradation, [[constitution]] Section I) |
 | NFR-008 | Concurrency | No registry or tracker lock is held across an `await` on an LSP write |
 | NFR-009 | Compatibility | Any new tool or capability field is recorded in `CHANGELOG.md` with its PR link; pre-1.0 compatibility is not a constraint |
@@ -335,9 +345,11 @@ THEN memory held for pending events never exceeds the bound
   server-dependent.
 - Neither the latency nor the delivery of an event is guaranteed. On a heavily loaded machine
   macOS `FSEvents` has delivered a rename 15 minutes late, and has delivered nothing for a write
-  within 30 minutes, with no rescan flag (#1141). mcpls cannot detect such a loss and does not
-  poll to make up for it, so the change stays unreported until a later event or sweep covers
-  the file.
+  within 30 minutes, with no rescan flag (#1141). mcpls cannot detect such a loss: on macOS the
+  `Backstop` sweep bounds it to one period plus spacing for a change that gives a file a new
+  modification time, below the entry limit. It does not cover a file moved in with an old
+  modification time, the deletion of a file never reported, or a tree above 100,000 entries;
+  those stay unreported until a later event or sweep covers the file.
 - A request does not wait for a sweep.
 
 ### Known bounds tracked as follow-ups

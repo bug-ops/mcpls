@@ -135,7 +135,7 @@ struct ClearEpoch(u64);
 
 /// A pull request's claim on the cache, issued by [`NotificationCache::begin_pull`]
 /// before the request is sent and redeemed by
-/// [`NotificationCache::store_pulled_diagnostics`].
+/// [`NotificationCache::store_pulled_diagnostics_with`].
 #[derive(Debug, Clone, Copy)]
 pub struct PullStamp {
     ticket: PullTicket,
@@ -225,7 +225,7 @@ struct NoRoom {
     evicted: Vec<DiagnosticsKey>,
 }
 
-/// Result of [`NotificationCache::store_pulled_diagnostics`].
+/// Result of [`NotificationCache::store_pulled_diagnostics_with`].
 #[derive(Debug)]
 #[must_use]
 pub enum PullWrite {
@@ -719,6 +719,14 @@ impl EvictionMarks {
 
     fn has_overflowed(&self, server: &ServerId) -> bool {
         self.overflowed.contains(server)
+    }
+
+    fn any_lost(&self) -> bool {
+        !self.overflowed.is_empty()
+            || self
+                .by_file
+                .values()
+                .any(|mark| mark.content == EvictedContent::Lost)
     }
 
     /// Ends `server`'s overflow and returns whether it was set. Called before
@@ -1621,7 +1629,7 @@ impl NotificationCache {
     }
 
     /// Issues the claim a pull of `server`'s diagnostics for a document at
-    /// `version` needs to redeem in [`Self::store_pulled_diagnostics`].
+    /// `version` needs to redeem in [`Self::store_pulled_diagnostics_with`].
     ///
     /// Taken before the request is sent: the ticket orders concurrent pulls
     /// of one file and the epoch exposes a clear that happened meanwhile.
@@ -1635,17 +1643,7 @@ impl NotificationCache {
         }
     }
 
-    /// Stores a `textDocument/diagnostic` report as `file`'s pulled slot,
-    /// next to whatever the server pushed for it.
-    ///
-    /// The report is discarded unless `stamp`'s ticket is newer than the one
-    /// stored, the server's diagnostics were not cleared since the stamp was
-    /// issued, and `check` says the document still has the stamped version.
-    /// Capacity evictions leave the written file's own slots alone and are
-    /// returned so the caller can tell their subscribers.
-    ///
-    /// A slot that was evicted between two pulls no longer carries a ticket,
-    /// so an older pull can then be stored; the next pull replaces it.
+    /// [`Self::store_pulled_diagnostics_with`], always taking the snapshot.
     #[cfg(test)]
     pub(crate) fn store_pulled_diagnostics(
         &mut self,
@@ -1665,9 +1663,21 @@ impl NotificationCache {
         )
     }
 
-    /// As [`Self::store_pulled_diagnostics`], taking the "before" snapshot of
-    /// a replaced slot only when `before` says so: cloning a file's entries
-    /// is wasted when no subscriber will compare views.
+    /// Stores a `textDocument/diagnostic` report as `file`'s pulled slot,
+    /// next to whatever the server pushed for it.
+    ///
+    /// The report is discarded unless `stamp`'s ticket is newer than the one
+    /// stored, the server's diagnostics were not cleared since the stamp was
+    /// issued, and `check` says the document still has the stamped version.
+    /// Capacity evictions leave the written file's own slots alone and are
+    /// returned so the caller can tell their subscribers.
+    ///
+    /// A slot that was evicted between two pulls no longer carries a ticket,
+    /// so an older pull can then be stored; the next pull replaces it.
+    ///
+    /// The "before" snapshot of a replaced slot is taken only when `before`
+    /// says so: cloning a file's entries is wasted when no subscriber will
+    /// compare views.
     pub(crate) fn store_pulled_diagnostics_with(
         &mut self,
         server_id: &ServerId,
@@ -2405,6 +2415,27 @@ impl NotificationCache {
             }
             None => DiagnosticsAvailability::Pending,
         }
+    }
+
+    /// One URI per file with cached diagnostics, the canonical spelling where
+    /// the server published under it, to read each with
+    /// [`Self::diagnostic_sources`].
+    pub(crate) fn diagnostic_files(&self) -> Vec<Uri> {
+        self.files
+            .iter()
+            .map(|(file, slots)| {
+                slots
+                    .iter()
+                    .filter(|slot| slot.uri == *file)
+                    .find_map(|slot| self.entries.get(slot))
+                    .map_or_else(|| Uri::from(file.0.clone()), |entry| entry.uri.clone())
+            })
+            .collect()
+    }
+
+    /// Whether capacity eviction dropped diagnostics that are still unknown.
+    pub(crate) fn has_lost_diagnostics(&self) -> bool {
+        self.eviction_marks.any_lost()
     }
 
     /// Server that published the currently cached diagnostics for `uri`, if

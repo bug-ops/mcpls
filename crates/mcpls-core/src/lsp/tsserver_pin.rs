@@ -39,7 +39,8 @@ use serde::{Deserialize, Serialize};
 use crate::bridge::WorkspaceRoots;
 use crate::config::{
     BuiltinServer, CommandStem, HostOs, InitializationOptions, LanguageId, LaunchCommand,
-    LspServerConfig, ServerArgs, ServerCommand, ServerId,
+    LspServerConfig, RootConsent, RootUri, ServerArgs, ServerCommand, ServerId,
+    is_typescript_or_javascript,
 };
 use crate::error::{InitFailureHint, UntrustedRefusal};
 use crate::lsp::command_path::resolve_named;
@@ -53,6 +54,7 @@ const SERVER_STEM: &str = "typescript-language-server";
 const NODE_MODULES: &str = "node_modules";
 const TYPESCRIPT_RELATIVE: &str = "node_modules/typescript";
 const TSSERVER_IN_PACKAGE: &str = "lib/tsserver.js";
+const TSSERVER_FILE_NAME: &str = "tsserver.js";
 const TSSERVER_RELATIVE: &str = "node_modules/typescript/lib/tsserver.js";
 const NATIVE_TSC_NAME: &str = "tsc";
 const NATIVE_TSC_WINDOWS_SHIM: &str = "tsc.cmd";
@@ -743,7 +745,9 @@ pub fn select_typescript_server(
     roots: &WorkspaceRoots,
     parent_env: impl ParentEnv,
 ) -> Option<TypescriptServerChoice> {
-    if config.command.is_explicit() {
+    if config.command.is_explicit()
+        || !BuiltinServer::TypescriptLanguageServer.matches_command(config.command.as_str())
+    {
         return None;
     }
     let kept = |reason| Some(TypescriptServerChoice::Tsserver(reason));
@@ -917,6 +921,62 @@ pub fn configured_tsserver_path(options: Option<&InitializationOptions>) -> Opti
     UserTsserverPath::of(options).path().map(Path::to_path_buf)
 }
 
+/// Which tsserver a server will be told to run, decided once for both the
+/// untrusted-mode check and the pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TsserverPin {
+    /// The launch does not name typescript-language-server.
+    NotTypescript,
+    /// mcpls passes this canonical path.
+    Automatic(PathBuf),
+    /// The user's `tsserver.path`, canonicalized: an absolute path to an
+    /// existing `tsserver.js` of a package with a version.
+    User(PathBuf),
+    /// The server is left to find a tsserver itself.
+    Missing,
+}
+
+impl TsserverPin {
+    fn of(
+        config: &LspServerConfig,
+        user: &UserTsserverPath,
+        resolution: Option<&TsserverResolution>,
+    ) -> Self {
+        let Some(resolution) = resolution else {
+            return Self::NotTypescript;
+        };
+        match user {
+            UserTsserverPath::Path(path) => {
+                usable_user_tsserver(path).map_or(Self::Missing, Self::User)
+            }
+            UserTsserverPath::Invalid => Self::Missing,
+            // Options without `tsserver.path` are never merged with a pin.
+            UserTsserverPath::Absent if config.initialization_options.is_some() => Self::Missing,
+            UserTsserverPath::Absent => match resolution {
+                TsserverResolution::Pinned(tsserver) => Self::Automatic(tsserver.clone()),
+                TsserverResolution::Unresolved(_) => Self::Missing,
+            },
+        }
+    }
+}
+
+/// The canonical file a user's `tsserver.path` leads to, when the server will
+/// really run it: it ignores a path it cannot use and then takes the
+/// workspace's TypeScript.
+fn usable_user_tsserver(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let tsserver = dunce::canonicalize(path).ok()?;
+    let usable = tsserver
+        .file_name()
+        .is_some_and(|name| name == TSSERVER_FILE_NAME)
+        && tsserver.to_str().is_some()
+        && tsserver.is_file()
+        && is_valid_typescript_install(&tsserver);
+    usable.then_some(tsserver)
+}
+
 /// The tsserver decision for one server, resolved once.
 ///
 /// The path untrusted mode checks against the workspace is, by construction,
@@ -927,6 +987,7 @@ pub struct TypescriptPlan {
     config: LspServerConfig,
     user: UserTsserverPath,
     resolution: Option<TsserverResolution>,
+    pin: TsserverPin,
     /// The server package, when the launch leads to one.
     server_dir: Option<PathBuf>,
 }
@@ -950,24 +1011,27 @@ pub fn plan_typescript(config: LspServerConfig, parent_env: impl ParentEnv) -> T
         ),
         unresolved @ TsserverResolution::Unresolved(_) => unresolved,
     });
+    let pin = TsserverPin::of(&config, &user, resolution.as_ref());
     TypescriptPlan {
         config,
         user,
         resolution,
+        pin,
         server_dir: server_dir.flatten(),
     }
 }
 
 impl TypescriptPlan {
     /// The refusal untrusted mode owes this plan, if any: a pin inside the
-    /// boundary, or a launcher no tsserver can be pinned for. Startup and
-    /// respawn both vet through here.
+    /// boundary, a launcher no tsserver can be pinned for, or `rootUri`
+    /// consented to without a tsserver pinned outside the boundary. Startup
+    /// and respawn both vet through here.
     ///
     /// # Errors
     ///
-    /// [`UntrustedRefusal::WorkspaceTsserver`] or
-    /// [`UntrustedRefusal::UnpinnedTypescriptLauncher`], the latter naming
-    /// the command as configured.
+    /// [`UntrustedRefusal::WorkspaceTsserver`],
+    /// [`UntrustedRefusal::UnpinnedTypescriptLauncher`], naming the command as
+    /// configured, or [`UntrustedRefusal::RootWithoutTsserverPin`].
     pub fn vet_untrusted(&self, vetting: &UntrustedVetting) -> Result<(), UntrustedRefusal> {
         if let Some(tsserver) = self.pin_inside(vetting.boundary().roots()) {
             return Err(UntrustedRefusal::WorkspaceTsserver { tsserver });
@@ -977,7 +1041,33 @@ impl TypescriptPlan {
                 command: vetting.configured().clone(),
             });
         }
+        if self.would_run_workspace_tsserver(vetting) {
+            return Err(UntrustedRefusal::RootWithoutTsserverPin {
+                entry: vetting.entry().clone(),
+            });
+        }
         Ok(())
+    }
+
+    /// Whether the server gets `rootUri` by the user's consent and no tsserver
+    /// outside the boundary is pinned for it.
+    fn would_run_workspace_tsserver(&self, vetting: &UntrustedVetting) -> bool {
+        let given_root = vetting.root_consent() == RootConsent::Send
+            && matches!(self.config.root_uri, RootUri::Workspace | RootUri::PerRoot);
+        given_root
+            && match &self.pin {
+                TsserverPin::Missing => true,
+                TsserverPin::User(tsserver) => {
+                    vetting.boundary().roots().contains_canonical(tsserver)
+                }
+                // ASSUMPTION: a launcher that does not name the server may still
+                // start one, and not even a user path is known to reach it.
+                TsserverPin::NotTypescript => {
+                    is_typescript_or_javascript(&self.config.language_id)
+                        && !runs_native_tsc_lsp(&self.config)
+                }
+                TsserverPin::Automatic(_) => false,
+            }
     }
 
     /// The canonical tsserver that would be pinned, when it lies inside
@@ -1031,12 +1121,18 @@ impl TypescriptPlan {
             mut config,
             user,
             resolution,
+            pin,
             server_dir,
         } = self;
         let server = &config.language_id;
         let root_uri = RootUriDisposition::of(config.root_uri, trust, roots);
         if user == UserTsserverPath::Invalid {
             tracing::warn!(%server, "initialization_options.tsserver.path is not a string");
+        }
+        // Untrusted mode vetted the canonical file, so the server is given that
+        // and not a spelling a link can later point elsewhere.
+        if let (TsserverPin::User(tsserver), Some(_)) = (&pin, trust.vetting()) {
+            set_tsserver_path(&mut config.initialization_options, tsserver);
         }
         let Some(resolution) = resolution.filter(|_| user == UserTsserverPath::Absent) else {
             return (config, None);
@@ -1046,12 +1142,11 @@ impl TypescriptPlan {
             warn_pin_skipped(server, exposure);
             return (config, None);
         }
-        let tsserver = match resolution {
-            TsserverResolution::Pinned(tsserver) => tsserver,
-            TsserverResolution::Unresolved(reason) => {
+        let TsserverPin::Automatic(tsserver) = pin else {
+            if let TsserverResolution::Unresolved(reason) = resolution {
                 warn_unpinned(server, reason, exposure);
-                return (config, None);
             }
+            return (config, None);
         };
         if roots.contains_canonical(&tsserver) {
             tracing::warn!(
@@ -1070,6 +1165,37 @@ impl TypescriptPlan {
         config.initialization_options = options.map(InitializationOptions::from);
         (config, pinned)
     }
+}
+
+/// Replaces the `tsserver.path` set in `options` with `tsserver`.
+fn set_tsserver_path(options: &mut Option<InitializationOptions>, tsserver: &Path) {
+    let Some(mut value) = options.take().map(InitializationOptions::into_value) else {
+        return;
+    };
+    if let (Some(slot), Some(tsserver)) =
+        (value.pointer_mut(TSSERVER_PATH_POINTER), tsserver.to_str())
+    {
+        *slot = tsserver.into();
+    }
+    *options = Some(value.into());
+}
+
+/// Whether `config` starts the language server built into TypeScript 7, which
+/// loads no tsserver: `--lsp` given to the `bin/tsc` of a native `typescript`
+/// package, directly or through a script interpreter.
+fn runs_native_tsc_lsp(config: &LspServerConfig) -> bool {
+    let mut args = config.args.iter().map(String::as_str);
+    let program = if is_script_interpreter(&CommandStem::of(config.command.as_str())) {
+        args.next()
+    } else {
+        Some(config.command.as_str())
+    };
+    args.next() == Some("--lsp")
+        && program
+            .map(Path::new)
+            .filter(|program| program.is_absolute())
+            .and_then(|program| dunce::canonicalize(program).ok())
+            .is_some_and(|program| native_package_of(&program).is_some())
 }
 
 /// Warns that user-supplied options without `tsserver.path` skipped the pin.
@@ -1104,8 +1230,7 @@ enum Exposure {
     ServerMayBeWorkspaceCode,
     /// It is installed outside the workspace and gets no `rootUri`.
     OutsideWorkspace,
-    /// As [`Self::OutsideWorkspace`], in untrusted mode, where no entry can
-    /// ask for `rootUri`.
+    /// As [`Self::OutsideWorkspace`], in untrusted mode.
     OutsideUntrustedWorkspace,
 }
 
@@ -2043,6 +2168,7 @@ mod tests {
             SpawnTrust::Untrusted(UntrustedVetting::new(
                 roots.clone(),
                 ServerCommand::from_static(SERVER_STEM),
+                ServerId::from_static("typescript"),
             ))
         } else {
             SpawnTrust::Trusted

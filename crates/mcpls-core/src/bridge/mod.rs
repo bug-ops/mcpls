@@ -79,10 +79,10 @@ pub use translator::{
 };
 pub(crate) use translator::{
     CallHierarchyPrepareResult, ChangeFlush, CodeActionsResult, DiagnosticsRole, FileWatchWiring,
-    IncomingCallsResult, InlayHintsResult, Interest, MAX_COMPANION_FILES, MAX_SWEPT_FILES_PER_TICK,
-    NotificationReceivers, NotificationWiring, OutgoingCallsResult, SWEEP_INTERVAL,
-    ServerLogsResult, ServerMessagesResult, SignatureHelpResult, SweepContext, SweepMemo,
-    ToolSupportSnapshot, WorkspaceSymbolResult,
+    IncomingCallsResult, InlayHintsResult, Interest, MAX_COMPANION_FILES, MAX_DIAGNOSTIC_FILES,
+    MAX_SWEPT_FILES_PER_TICK, NotificationReceivers, NotificationWiring, OutgoingCallsResult,
+    SWEEP_INTERVAL, ServerLogsResult, ServerMessagesResult, SignatureHelpResult, SweepContext,
+    SweepMemo, ToolSupportSnapshot, WorkspaceDiagnosticsResult, WorkspaceSymbolResult,
 };
 #[cfg(test)]
 pub(crate) use workspace_roots::{CanonicalizeFn, ProcessCwd};

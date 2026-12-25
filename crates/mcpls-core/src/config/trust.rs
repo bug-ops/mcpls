@@ -75,7 +75,24 @@ impl WorkspaceTrust {
     }
 }
 
-/// The servers a user explicitly allowed in an untrusted workspace.
+/// Whether an allowed server is given `rootUri` in an untrusted workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RootConsent {
+    /// It gets no `rootUri`.
+    #[default]
+    Withhold,
+    /// The user consented with `--allow-root-uri`, so an entry that asks for
+    /// `rootUri` gets it.
+    Send,
+}
+
+/// Root consent was given for a server that is not allowed to start.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+#[error("`{0}` is not an allowed server")]
+pub struct ServerNotAllowed(pub ServerId);
+
+/// The servers a user explicitly allowed in an untrusted workspace, each with
+/// its [`RootConsent`].
 ///
 /// Duplicates are dropped, keeping the first occurrence, so the order the user
 /// gave is preserved for error messages.
@@ -86,36 +103,82 @@ impl WorkspaceTrust {
 /// use mcpls_core::config::{ServerAllowlist, ServerId};
 ///
 /// let list = ServerAllowlist::new(["rust", "rust", "go"].map(ServerId::from_static));
-/// assert_eq!(list.as_slice().len(), 2);
+/// assert_eq!(list.ids().len(), 2);
 /// assert!(list.contains(&ServerId::from_static("go")));
 /// assert!(!ServerAllowlist::default().contains(&ServerId::from_static("go")));
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ServerAllowlist(Vec<ServerId>);
+pub struct ServerAllowlist(Vec<AllowedServer>);
+
+/// One server the user allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AllowedServer {
+    id: ServerId,
+    root_uri: RootConsent,
+}
 
 impl ServerAllowlist {
     /// Collects `allowed`, dropping repeated ids.
     #[must_use]
     pub fn new(allowed: impl IntoIterator<Item = ServerId>) -> Self {
-        let mut ids: Vec<ServerId> = Vec::new();
+        let mut servers: Vec<AllowedServer> = Vec::new();
         for id in allowed {
-            if !ids.contains(&id) {
-                ids.push(id);
+            if !servers.iter().any(|server| server.id == id) {
+                servers.push(AllowedServer {
+                    id,
+                    root_uri: RootConsent::Withhold,
+                });
             }
         }
-        Self(ids)
+        Self(servers)
+    }
+
+    /// The list with `rootUri` consented for the allowed server `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerNotAllowed`] when `id` is not in the list.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mcpls_core::config::{RootConsent, ServerAllowlist, ServerId};
+    ///
+    /// let php = ServerId::from_static("php");
+    /// let list = ServerAllowlist::new([php.clone()]);
+    /// assert_eq!(list.root_consent(&php), RootConsent::Withhold);
+    /// let list = list.allow_root_uri(&php).unwrap();
+    /// assert_eq!(list.root_consent(&php), RootConsent::Send);
+    /// assert!(list.allow_root_uri(&ServerId::from_static("go")).is_err());
+    /// ```
+    pub fn allow_root_uri(mut self, id: &ServerId) -> Result<Self, ServerNotAllowed> {
+        let server = self
+            .0
+            .iter_mut()
+            .find(|server| server.id == *id)
+            .ok_or_else(|| ServerNotAllowed(id.clone()))?;
+        server.root_uri = RootConsent::Send;
+        Ok(self)
+    }
+
+    /// The consent given for `id`; [`RootConsent::Withhold`] when not allowed.
+    #[must_use]
+    pub fn root_consent(&self, id: &ServerId) -> RootConsent {
+        self.0
+            .iter()
+            .find(|server| server.id == *id)
+            .map_or_default(|server| server.root_uri)
     }
 
     /// Whether `id` was allowed.
     #[must_use]
     pub fn contains(&self, id: &ServerId) -> bool {
-        self.0.contains(id)
+        self.ids().any(|allowed| allowed == id)
     }
 
     /// The allowed ids, in the order they were first given.
-    #[must_use]
-    pub fn as_slice(&self) -> &[ServerId] {
-        &self.0
+    pub fn ids(&self) -> impl ExactSizeIterator<Item = &ServerId> {
+        self.0.iter().map(|server| &server.id)
     }
 }
 
@@ -140,6 +203,6 @@ mod tests {
     #[test]
     fn test_allowlist_deduplicates_keeping_first_occurrence() {
         let list = ServerAllowlist::new(["b", "a", "b", "a"].map(ServerId::from_static));
-        assert_eq!(list.as_slice(), ["b", "a"].map(ServerId::from_static));
+        assert!(list.ids().eq(&["b", "a"].map(ServerId::from_static)));
     }
 }

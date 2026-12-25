@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::bridge::{
     CodeActionKindFilter, CompletionTrigger, FoldingKindFilter, HierarchyItem, InvalidTextField,
-    KindFilterField, KindFilterInput, LocationContext, LogLevel, MAX_RESTART_SERVER_IDS,
-    MAX_SERVER_ID_BYTES, NewName, Position, Position2D, Range, RestartTarget, ResultContext,
-    ServerIds, ServerIdsError, SymbolKindFilter, SymbolName, SymbolQuery, SymbolTarget, TabSize,
-    TextField,
+    KindFilterField, KindFilterInput, LocationContext, LogLevel, MAX_DIAGNOSTIC_FILES,
+    MAX_RESTART_SERVER_IDS, MAX_SERVER_ID_BYTES, NewName, Position, Position2D, Range,
+    ReportedSeverity, RestartTarget, ResultContext, ServerIds, ServerIdsError, SymbolKindFilter,
+    SymbolName, SymbolQuery, SymbolTarget, TabSize, TextField,
 };
 use crate::error::Error;
 
@@ -496,6 +496,19 @@ target_wire! {
     }
 }
 
+/// Parameters for the `get_file_rename_edits` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Parameters for the edits that go with renaming a file.")]
+pub struct FileRenameParams {
+    /// Absolute path of the existing file.
+    #[schemars(description = "Absolute path of the existing file.")]
+    pub old_path: PathBuf,
+    /// Absolute path the file is going to have; it need not exist.
+    #[schemars(description = "Absolute path the file is going to have; it need not exist.")]
+    pub new_path: PathBuf,
+}
+
 /// Parameters for the `rename_symbol` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(try_from = "RenameWire")]
@@ -882,6 +895,30 @@ pub struct CachedDiagnosticsParams {
     pub file_path: PathBuf,
 }
 
+/// Parameters for the `get_workspace_diagnostics` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(description = "Parameters for counting cached diagnostics across the workspace.")]
+pub struct WorkspaceDiagnosticsParams {
+    /// Least severe level to count (default: hint, which counts all).
+    #[schemars(description = "Least severe level to count (default: hint, so all).")]
+    #[serde(default = "default_min_severity")]
+    pub min_severity: ReportedSeverity,
+    /// Most files to list (default: 50, at most 200).
+    #[schemars(description = "Most files to list (default: 50, at most 200).")]
+    #[schemars(range(max = MAX_DIAGNOSTIC_FILES))]
+    #[serde(default = "default_file_limit")]
+    pub limit: usize,
+}
+
+const fn default_min_severity() -> ReportedSeverity {
+    ReportedSeverity::Hint
+}
+
+const fn default_file_limit() -> usize {
+    50
+}
+
 /// Parameters for the `get_server_logs` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -933,8 +970,11 @@ const fn default_message_limit() -> usize {
 #[serde(deny_unknown_fields)]
 #[schemars(description = "Parameters for reporting which tools are usable for which languages.")]
 pub struct ToolSupportParams {
-    /// Restrict the report to the language of this file.
-    #[schemars(description = "Absolute path to a file; restricts the report to its language.")]
+    /// Restrict the report to the language of this file and, for a `per_root`
+    /// server, to the instance of its root.
+    #[schemars(
+        description = "Absolute path to a file; limits the report to its language and its root's `per_root` instance."
+    )]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<PathBuf>,
 }
@@ -949,7 +989,7 @@ pub struct ToolSupportParams {
 struct RestartServerWire {
     /// Ids of the servers to restart.
     #[schemars(
-        description = "Ids of the servers to restart; an unknown id is rejected with the list of configured ids. Non-empty."
+        description = "Ids of the servers to restart; a `per_root` server's configured id restarts all its instances. An unknown id is rejected with the list of configured ids. Non-empty."
     )]
     #[schemars(length(max = MAX_RESTART_SERVER_IDS), inner(length(max = MAX_SERVER_ID_BYTES)))]
     #[serde(default)]
@@ -1416,6 +1456,12 @@ mod tests {
         ));
         assert!(accepts::<ServerLogsParams>(&json!({}), "min_level"));
         assert!(accepts::<ServerLogsParams>(&json!({}), "server"));
+        for field in ["min_severity", "limit"] {
+            assert!(
+                !accepts::<WorkspaceDiagnosticsParams>(&json!({}), field),
+                "{field}"
+            );
+        }
         assert!(accepts::<ServerMessagesParams>(&json!({}), "server"));
         for field in ["tab_size", "insert_spaces"] {
             assert!(accepts::<FormatDocumentParams>(&file, field), "{field}");

@@ -9,8 +9,9 @@ use tracing::{debug, info};
 
 use super::availability::{DiagnosticsAnswer, DiagnosticsAvailability, DiagnosticsOrigin};
 use super::dto::{
-    Diagnostic, DiagnosticTagKind, DiagnosticsResult, DocumentDiagnosticsResult, Location,
-    LocationUri, RelatedDiagnostic, ServerLogsResult, ServerMessagesResult,
+    Diagnostic, DiagnosticTagKind, DiagnosticsResult, DocumentDiagnosticsResult,
+    FileDiagnosticCounts, Location, LocationUri, MAX_DIAGNOSTIC_FILES, RelatedDiagnostic,
+    ServerLogsResult, ServerMessagesResult, SeverityCounts, WorkspaceDiagnosticsResult,
 };
 use super::enclosing::{Contextualized, ResultContext};
 use super::encoding_ctx::EncodingCtx;
@@ -763,6 +764,62 @@ impl Translator {
                 diagnostics: Vec::new(),
                 positions_degraded: None,
             },
+        }
+    }
+
+    /// Counts the cached diagnostics of every file at least as severe as
+    /// `min_severity` and lists the first `limit` files, at most
+    /// [`MAX_DIAGNOSTIC_FILES`].
+    ///
+    /// The cache is locked once for the list of files and once per file, so the
+    /// diagnostics pump is never held up for the whole cache.
+    pub(crate) async fn handle_workspace_diagnostics(
+        cache: &Mutex<NotificationCache>,
+        workspace_roots: &WorkspaceRoots,
+        min_severity: ReportedSeverity,
+        limit: usize,
+    ) -> WorkspaceDiagnosticsResult {
+        let (uris, evicted) = {
+            let cache = cache.lock().await;
+            (cache.diagnostic_files(), cache.has_lost_diagnostics())
+        };
+        let mut files = Vec::new();
+        let mut totals = SeverityCounts::default();
+        for uri in uris {
+            let sources = cache.lock().await.diagnostic_sources(&uri);
+            let Some(info) = sources.merge() else {
+                continue;
+            };
+            let mut counts = SeverityCounts::default();
+            for severity in info.diagnostics.iter().map(ReportedSeverity::of) {
+                if severity <= min_severity {
+                    counts.count(severity);
+                }
+            }
+            if counts.is_zero() {
+                continue;
+            }
+            totals.add(counts);
+            let file_path = workspace_roots.publication_path(&uri).map_or_else(
+                || uri.as_ref().to_owned(),
+                |path| path.to_string_lossy().into_owned(),
+            );
+            files.push(FileDiagnosticCounts { file_path, counts });
+        }
+        files.sort_unstable_by(|a, b| {
+            b.counts
+                .error
+                .cmp(&a.counts.error)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+        });
+        let total_files = files.len();
+        files.truncate(limit.min(MAX_DIAGNOSTIC_FILES));
+        WorkspaceDiagnosticsResult {
+            truncated: files.len() < total_files,
+            files,
+            totals,
+            total_files,
+            evicted,
         }
     }
 
@@ -1910,5 +1967,133 @@ mod tests {
             result.is_err(),
             "pull error with no cache data must propagate, got {result:?}"
         );
+    }
+
+    fn severity_diagnostic(
+        line: u32,
+        severity: Option<lsp_types::DiagnosticSeverity>,
+    ) -> lsp_types::Diagnostic {
+        let at = lsp_types::Position { line, character: 0 };
+        lsp_types::Diagnostic {
+            range: lsp_types::Range { start: at, end: at },
+            severity,
+            message: format!("problem on line {line}").into(),
+            code: None,
+            source: None,
+            code_description: None,
+            tags: None,
+            related_information: None,
+            data: None,
+        }
+    }
+
+    async fn workspace_counts(
+        cache: &Mutex<NotificationCache>,
+        min_severity: ReportedSeverity,
+        limit: usize,
+    ) -> WorkspaceDiagnosticsResult {
+        Translator::handle_workspace_diagnostics(
+            cache,
+            &WorkspaceRoots::default(),
+            min_severity,
+            limit,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_workspace_diagnostics_counts_orders_and_truncates() {
+        use lsp_types::DiagnosticSeverity as Severity;
+
+        let dir = TempDir::new().unwrap();
+        let server = ServerId::from_static("rust");
+        let mut cache = NotificationCache::new();
+        for (name, severities) in [
+            ("a.rs", vec![Some(Severity::Warning), None]),
+            ("b.rs", vec![Some(Severity::Error), Some(Severity::Hint)]),
+            ("c.rs", vec![Some(Severity::Error), Some(Severity::Error)]),
+            ("clean.rs", Vec::new()),
+        ] {
+            let diagnostics = (0..).zip(severities);
+            cache.store_diagnostics(
+                &server,
+                &path_to_uri(&dir.path().join(name)).unwrap(),
+                None,
+                diagnostics
+                    .map(|(line, severity)| severity_diagnostic(line, severity))
+                    .collect(),
+            );
+        }
+        let cache = Mutex::new(cache);
+        let paths = |result: &WorkspaceDiagnosticsResult| -> Vec<String> {
+            result
+                .files
+                .iter()
+                .map(|file| file.file_path.clone())
+                .collect()
+        };
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+
+        let all = workspace_counts(&cache, ReportedSeverity::Hint, 50).await;
+        assert_eq!(paths(&all), [path("c.rs"), path("b.rs"), path("a.rs")]);
+        assert_eq!(
+            all.totals,
+            SeverityCounts {
+                error: 3,
+                warning: 1,
+                information: 1,
+                hint: 1
+            }
+        );
+        assert_eq!(
+            (all.total_files, all.truncated, all.evicted),
+            (3, false, false)
+        );
+
+        let errors = workspace_counts(&cache, ReportedSeverity::Error, 1).await;
+        assert_eq!(paths(&errors), [path("c.rs")]);
+        assert_eq!(errors.totals.error, 3);
+        assert_eq!(errors.totals.warning, 0);
+        assert_eq!((errors.total_files, errors.truncated), (2, true));
+    }
+
+    /// The counts are those of the merged view, so a problem that was both
+    /// pushed and pulled is counted once.
+    #[tokio::test]
+    async fn test_workspace_diagnostics_counts_the_merged_view() {
+        let dir = TempDir::new().unwrap();
+        let server = ServerId::from_static("rust");
+        let uri = path_to_uri(&dir.path().join("a.rs")).unwrap();
+        let problem = severity_diagnostic(0, Some(lsp_types::DiagnosticSeverity::Error));
+        let mut cache = NotificationCache::new();
+        cache.store_diagnostics(&server, &uri, None, vec![problem.clone()]);
+        cache.store_pulled_for_test(&server, &uri, vec![problem]);
+        let merged = cache.diagnostic_sources(&uri).merge().unwrap();
+
+        let result = workspace_counts(&Mutex::new(cache), ReportedSeverity::Hint, usize::MAX).await;
+
+        assert_eq!(result.totals.error, merged.diagnostics.len());
+        assert_eq!(result.totals.error, 1);
+    }
+
+    #[tokio::test]
+    async fn test_workspace_diagnostics_reports_lost_diagnostics_and_the_file_cap() {
+        let dir = TempDir::new().unwrap();
+        let server = ServerId::from_static("rust");
+        let mut cache = NotificationCache::new();
+        for index in 0..=crate::bridge::notifications::MAX_DIAGNOSTIC_ENTRIES {
+            cache.store_diagnostics(
+                &server,
+                &path_to_uri(&dir.path().join(format!("{index}.rs"))).unwrap(),
+                None,
+                vec![severity_diagnostic(0, None)],
+            );
+        }
+
+        let result = workspace_counts(&Mutex::new(cache), ReportedSeverity::Hint, usize::MAX).await;
+
+        assert!(result.evicted);
+        assert!(result.truncated);
+        assert_eq!(result.files.len(), MAX_DIAGNOSTIC_FILES);
     }
 }

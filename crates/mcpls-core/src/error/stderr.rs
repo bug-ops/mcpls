@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::config::BuiltinServer;
+use crate::config::{BuiltinServer, ServerId};
 use crate::redaction::Redactions;
 
 /// What a failed server startup wrote to stderr, bounded and sanitized.
@@ -209,16 +209,19 @@ impl fmt::Display for StderrSuffix<'_> {
 /// let text = InitFailureHint::NativeTypescriptOnly.to_string();
 /// assert!(text.contains("TypeScript 7"));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InitFailureHint {
     /// typescript-language-server has no `tsserver` to start, and TypeScript 7
     /// or later, which ships none, is installed next to it or in the
     /// workspace.
     NativeTypescriptOnly,
-    /// The workspace is untrusted, so the server got no `rootUri`. A possible
+    /// The workspace is untrusted and the server got no `rootUri`. A possible
     /// cause of the failure: some servers require one to initialize.
-    RootUriWithheldUntrusted,
+    RootUriWithheldUntrusted {
+        /// The entry's id, as `--allow-server` and `--allow-root-uri` name it.
+        entry: ServerId,
+    },
 }
 
 impl fmt::Display for InitFailureHint {
@@ -235,10 +238,12 @@ impl fmt::Display for InitFailureHint {
                  workspace-supplied code)",
                 BuiltinServer::TypescriptLanguageServer.install_hint()
             ),
-            Self::RootUriWithheldUntrusted => f.write_str(
+            Self::RootUriWithheldUntrusted { entry } => write!(
+                f,
                 "mcpls sent no rootUri because the workspace is untrusted; if this server \
-                 requires one, as phpactor does, it cannot start in this mode. Run mcpls \
-                 without `--workspace-trust untrusted` only if you trust the workspace",
+                 requires one, as phpactor does, pass `--allow-root-uri {entry}` only if you \
+                 trust the workspace: it lets the server read and run code of every \
+                 workspace root it covers"
             ),
         }
     }
@@ -249,11 +254,11 @@ pub(super) struct HintSuffix<'a>(pub(super) &'a Option<InitFailureHint>);
 
 impl fmt::Display for HintSuffix<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.map_or(Ok(()), |hint| write!(f, "; {hint}"))
+        self.0.as_ref().map_or(Ok(()), |hint| write!(f, "; {hint}"))
     }
 }
 
-/// `Display` suffix for [`Error::ServerExitedDuringInit`] carrying the exit
+/// `Display` suffix for [`Error::ServerExitedDuringInit`](crate::error::Error::ServerExitedDuringInit) carrying the exit
 /// status and, for builtin servers with a known early-exit cause, a hint.
 pub(super) struct EarlyExitDetail<'a>(pub(super) &'a str, pub(super) Option<i32>);
 

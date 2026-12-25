@@ -66,3 +66,13 @@ test(a_write_inside_a_moved_directory_is_reported) \
 priority = 100
 threads-required = "num-cpus"
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# A lost event fails one of them at its 3 min deadline, and only two attempts
+# fit the 10 min of the unit test job (#1143). Same filter as above.
+[[profile.ci.overrides]]
+filter = """
+test(a_write_inside_a_moved_directory_is_reported) \
+| test(the_native_source_reports_create_modify_delete_and_a_move) \
+| (package(mcpls) & binary(lifecycle_acceptance) & test(/^watching::/))
+"""
+retries = 1

@@ -360,6 +360,7 @@ impl fmt::Display for FailedToStart<'_> {
                     | UntrustedRefusal::UnresolvedWrappedProgram { .. }
                     | UntrustedRefusal::WrappedProgramPathContainsEquals { .. }
                     | UntrustedRefusal::UnpinnedTypescriptLauncher { .. }
+                    | UntrustedRefusal::RootWithoutTsserverPin { .. }
                     | UntrustedRefusal::NonUtf8Path { .. }
                     | UntrustedRefusal::BlankResolvedPath { .. }
                     | UntrustedRefusal::NulInResolvedPath { .. }
@@ -577,10 +578,12 @@ pub enum ConfigError {
         path: PathBuf,
     },
 
-    /// `selection = "auto"` on an entry that is not typescript-language-server.
+    /// `selection = "auto"` on an entry that is neither
+    /// typescript-language-server nor pyright-langserver.
     #[error(
-        "selection = \"auto\" is only valid for typescript-language-server entries (language \
-         '{language}'); remove `selection` to use `command` as written"
+        "selection = \"auto\" is only valid for typescript-language-server and \
+         pyright-langserver entries (language '{language}'); remove `selection` to use \
+         `command` as written"
     )]
     SelectionAutoOnNonTypescript {
         /// The language of the offending entry.
@@ -1133,6 +1136,20 @@ pub enum Error {
     #[error("not a regular file: {}", EchoedPath::new(.0))]
     NotARegularFile(PathBuf),
 
+    /// A document is not valid UTF-8, which is the only encoding mcpls reads
+    /// (LSP documents are exchanged as text, and no transcoding is done).
+    #[error(
+        "{} is not valid UTF-8 (first invalid byte at byte offset {valid_up_to}); \
+         only UTF-8 files are supported",
+        EchoedPath::new(.path)
+    )]
+    NotUtf8 {
+        /// The file that was read.
+        path: PathBuf,
+        /// How many leading bytes of it are valid UTF-8.
+        valid_up_to: usize,
+    },
+
     /// All configured LSP servers failed to initialize.
     #[error("all LSP servers failed to initialize: {}", FailureList(failures))]
     AllServersFailedToInit {
@@ -1150,6 +1167,20 @@ pub enum Error {
         /// The missing LSP capability, naming the `ServerCapabilities` field
         /// mcpls checked.
         capability: Capability,
+    },
+
+    /// The routed server supports `workspace/willRenameFiles`, but none of the
+    /// filters it registered covers the file, so asking it would be answered
+    /// with no edits and read as nothing to update.
+    #[error(
+        "server '{server_id}' supports willRename, but no filter it registered covers {}",
+        EchoedPath::new(.path)
+    )]
+    RenameNotCovered {
+        /// Routing identity of the server.
+        server_id: ServerId,
+        /// The file that was to be renamed.
+        path: PathBuf,
     },
 
     /// The routed server has an active signal indicating its initial
@@ -1216,6 +1247,7 @@ impl Error {
             | Self::MalformedPath { .. }
             | Self::PathOutsideWorkspace(_)
             | Self::NotARegularFile(_)
+            | Self::NotUtf8 { .. }
             | Self::NoResolvableListenUris
             | Self::ResourceUri(_)
             | Self::InvalidPositionInput(_)
@@ -1331,7 +1363,8 @@ impl Error {
             // variant's doc comment.
             | Self::SubscriptionLimitReached { .. }
             | Self::AllServersFailedToInit { .. }
-            | Self::CapabilityNotSupported { .. } => McpErrorKind::Internal,
+            | Self::CapabilityNotSupported { .. }
+            | Self::RenameNotCovered { .. } => McpErrorKind::Internal,
         }
     }
 
@@ -1394,8 +1427,10 @@ impl Error {
             | Self::ListenFilterTooLarge { .. }
             | Self::FileSizeLimitExceeded { .. }
             | Self::NotARegularFile(..)
+            | Self::NotUtf8 { .. }
             | Self::AllServersFailedToInit { .. }
             | Self::CapabilityNotSupported { .. }
+            | Self::RenameNotCovered { .. }
             | Self::WorkspaceIndexing { .. } => false,
         }
     }
@@ -2221,7 +2256,7 @@ mod tests {
         let failed = Error::LspInitFailed {
             phase: InitPhase::Initialize,
             cause: Box::new(Error::Io(std::io::Error::other("x"))),
-            hint,
+            hint: hint.clone(),
             stderr: stderr.clone(),
         }
         .to_string();

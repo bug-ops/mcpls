@@ -79,6 +79,20 @@ mcpls does not return a rename that it can tell may be partial. It waits for the
 
 An ambiguous `symbol_name` never produces edits; mcpls returns the candidates instead.
 
+## get_file_rename_edits
+
+Returns the edits a server wants applied when a file is renamed or moved, such as updated imports. mcpls sends `workspace/willRenameFiles` and writes nothing: it neither applies the edits nor renames the file.
+
+Arguments: `old_path` (an existing file under a workspace root) and `new_path` (under a workspace root; it need not exist).
+
+```json
+{ "old_path": "/work/app/src/utils.ts", "new_path": "/work/app/src/helpers/utils.ts" }
+```
+
+The result has the shape of `rename_symbol`: `changes` in the order to apply them, and `dropped` when some were withheld, with the same rules. Apply the edits, then rename the file. An empty `changes` means the server has nothing to update.
+
+Only a server that registered for the old file can answer, so an empty result is never returned for another file: a server without `willRename` is refused with the capability error, and one whose filters do not cover `old_path` (rust-analyzer covers Rust sources, not `Cargo.toml`) is refused with an error naming that path. A directory is rejected, as is a `new_path` outside the workspace, on a protected path or containing `..`. Like `rename_symbol`, it does not return edits that it can tell may be partial: it waits for the server's load, asks again when the server was loading while it answered, and fails with the retryable "still indexing" error (`-32050`) when no settled answer can be had. The limits described for `rename_symbol` apply here too.
+
 ## get_code_actions
 
 Returns the quick fixes, refactorings and source actions available for a range, with their edits.

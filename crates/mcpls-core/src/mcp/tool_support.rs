@@ -92,6 +92,8 @@ pub enum McpTool {
     GetSubtypes,
     /// `prepare_rename`: whether a position can be renamed.
     PrepareRename,
+    /// `get_file_rename_edits`: the edits a server wants when a file is renamed.
+    GetFileRenameEdits,
     /// `get_document_highlights`: occurrences of a symbol within its file.
     GetDocumentHighlights,
     /// `format_range`: proposes formatting edits for a range.
@@ -102,6 +104,8 @@ pub enum McpTool {
     GetFoldingRanges,
     /// `get_cached_diagnostics`: diagnostics the server already published.
     GetCachedDiagnostics,
+    /// `get_workspace_diagnostics`: counts of the published diagnostics of every file.
+    GetWorkspaceDiagnostics,
     /// `get_server_logs`: recent language server log messages.
     GetServerLogs,
     /// `get_server_messages`: recent messages language servers showed.
@@ -124,7 +128,7 @@ pub enum McpTool {
 
 impl McpTool {
     /// Every tool, in registration order.
-    pub(crate) const ALL: [Self; 31] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::GetHover,
         Self::GetDefinition,
         Self::GetReferences,
@@ -142,11 +146,13 @@ impl McpTool {
         Self::GetSupertypes,
         Self::GetSubtypes,
         Self::PrepareRename,
+        Self::GetFileRenameEdits,
         Self::GetDocumentHighlights,
         Self::FormatRange,
         Self::GetSelectionRanges,
         Self::GetFoldingRanges,
         Self::GetCachedDiagnostics,
+        Self::GetWorkspaceDiagnostics,
         Self::GetServerLogs,
         Self::GetServerMessages,
         Self::GetSignatureHelp,
@@ -206,6 +212,7 @@ impl McpTool {
             Self::GetSupertypes => ("get_supertypes", Document(ToolKind::TypeHierarchy)),
             Self::GetSubtypes => ("get_subtypes", Document(ToolKind::TypeHierarchy)),
             Self::PrepareRename => ("prepare_rename", Document(ToolKind::Rename)),
+            Self::GetFileRenameEdits => ("get_file_rename_edits", Document(ToolKind::Rename)),
             Self::GetDocumentHighlights => (
                 "get_document_highlights",
                 Document(ToolKind::DocumentHighlights),
@@ -216,6 +223,7 @@ impl McpTool {
             }
             Self::GetFoldingRanges => ("get_folding_ranges", Document(ToolKind::FoldingRange)),
             Self::GetCachedDiagnostics => ("get_cached_diagnostics", Local),
+            Self::GetWorkspaceDiagnostics => ("get_workspace_diagnostics", Local),
             Self::GetServerLogs => ("get_server_logs", Local),
             Self::GetServerMessages => ("get_server_messages", Local),
             Self::GetSignatureHelp => ("get_signature_help", Document(ToolKind::SignatureHelp)),
@@ -250,6 +258,7 @@ impl McpTool {
     pub(super) const fn capability(self) -> Option<Capability> {
         match self {
             Self::PrepareRename => Some(Capability::PrepareRename),
+            Self::GetFileRenameEdits => Some(Capability::WillRenameFiles),
             _ => match self.spec().backend {
                 ToolBackend::Document(kind) | ToolBackend::Workspace(kind) => {
                     Capability::for_tool(kind)
@@ -683,15 +692,11 @@ impl ToolSupportReport {
                     ToolBackend::Document(kind) => {
                         let routes: Vec<_> = languages
                             .iter()
-                            .map(|language| {
-                                (
-                                    language.clone(),
-                                    snapshot.document_support_gated(
-                                        language,
-                                        kind,
-                                        tool.capability(),
-                                    ),
-                                )
+                            .flat_map(|language| {
+                                snapshot
+                                    .document_supports(language, kind, tool.capability())
+                                    .into_iter()
+                                    .map(|support| (language.clone(), support))
                             })
                             .collect();
                         let coverage = ToolCoverage::from_routes(routes.iter().map(|(_, s)| s));
@@ -1058,7 +1063,7 @@ mod tests {
             assert_eq!(json.matches(&full).count(), 1, "{full}");
         }
         assert!(json.contains("same message as under `get_hover`"), "{json}");
-        assert!(json.len() < 16 * 1024, "{} bytes", json.len());
+        assert!(json.len() < 17 * 1024, "{} bytes", json.len());
     }
 
     #[test]

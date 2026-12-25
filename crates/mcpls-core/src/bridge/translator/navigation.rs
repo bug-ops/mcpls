@@ -425,8 +425,8 @@ impl GotoResponse for lsp_types::DeclarationResponse {
 impl SettledRequest for lsp_types::DefinitionRequest {
     const UNSETTLED: Unsettled = Unsettled::Answer;
 
-    fn work_done(params: &mut Self::Params) -> &mut lsp_types::WorkDoneProgressParams {
-        &mut params.work_done_progress_params
+    fn work_done(params: &mut Self::Params) -> Option<&mut lsp_types::WorkDoneProgressParams> {
+        Some(&mut params.work_done_progress_params)
     }
 
     fn is_empty(result: &Self::Result) -> bool {

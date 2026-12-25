@@ -3,17 +3,18 @@
 //! [`TranslatorBuilder::build`] hands out the shared handle with the
 //! translator's own self handle already in place.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 use super::watching::FileWatchWiring;
-use super::{NotificationWiring, Translator};
+use super::{EntryServers, NotificationWiring, Translator};
 use crate::bridge::state::ResourceLimits;
 use crate::bridge::{NotificationCache, WorkspaceRoots};
 use crate::config::{
-    FilePattern, IndexingReadyTimeoutSecs, LanguageMap, ServerId, ToolRouter, WorkspaceTrust,
+    FilePattern, IndexingReadyTimeoutSecs, LanguageMap, ServerId, ServerStartConcurrency,
+    ToolRouter, WorkspaceTrust,
 };
 use crate::error::ServerSpawnFailure;
 use crate::redaction::Redactions;
@@ -104,6 +105,26 @@ impl TranslatorBuilder {
         let router = Arc::new(router);
         self.translator.configured_router = Arc::clone(&router);
         self.translator.router = Arc::new(StdMutex::new(router));
+        self
+    }
+
+    /// Says which servers `per_root` entries run and under which ids entries
+    /// are known.
+    pub(crate) fn with_entry_servers(
+        mut self,
+        split: HashSet<ServerId>,
+        aliases: HashMap<ServerId, Vec<ServerId>>,
+    ) -> Self {
+        self.translator.entry_servers = EntryServers { split, aliases };
+        self
+    }
+
+    /// Bounds how many servers a workspace symbol search starts at once.
+    pub(crate) fn with_max_concurrent_server_starts(
+        mut self,
+        limit: ServerStartConcurrency,
+    ) -> Self {
+        self.translator.search_starts = Arc::new(Semaphore::new(limit.get()));
         self
     }
 

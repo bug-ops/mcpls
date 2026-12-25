@@ -131,6 +131,10 @@ struct Connected {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_backstop(None)
+    }
+
+    fn with_backstop(backstop: Option<Duration>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let fleet = Arc::new(FakeFleet::default());
@@ -151,6 +155,7 @@ impl Harness {
             }),
             roots: vec![root.clone()],
             mode: WatchMode::Recursive,
+            backstop,
             active: Arc::clone(&active),
         };
         let handle = spawn_engine(setup, received, CancellationToken::new());
@@ -508,7 +513,7 @@ impl Engine {
     /// Stops watching and sets the mode the next start uses.
     fn stop_in(&mut self, mode: WatchMode) {
         self.setup.mode = mode;
-        self.watching = Watching::Stopped;
+        self.watching = Watching::stopped();
     }
 
     /// Makes `batches` the walk of a per-directory watch.
@@ -563,6 +568,7 @@ fn driven_engine_in(root: &Path, mode: WatchMode) -> (Engine, Arc<FakeFleet>) {
         }),
         roots: vec![root.to_path_buf()],
         mode,
+        backstop: None,
         active: Arc::default(),
     };
     let mut engine = Engine::new(setup);
@@ -648,7 +654,7 @@ async fn a_file_created_during_enumeration_is_reported_after_it() {
         (connection, root.clone()),
         RootCoverage::Covered { owed: None },
     );
-    engine.watching = Watching::Stopped;
+    engine.watching = Watching::stopped();
 
     engine.start_watching().await;
     std::fs::write(root.join("sub/early"), "x").unwrap();
@@ -691,6 +697,7 @@ async fn a_write_inside_a_moved_directory_is_reported() {
         }),
         roots: vec![root.clone()],
         mode: WatchMode::of_platform(),
+        backstop: None,
         active: Arc::default(),
     };
     let handle = spawn_engine(setup, received, CancellationToken::new());
@@ -757,7 +764,7 @@ async fn a_source_that_cannot_start_leaves_every_root_to_sweeps() {
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
     engine.setup.source = Arc::new(|_| None);
-    engine.watching = Watching::Stopped;
+    engine.watching = Watching::stopped();
     registered(&fleet, &root, Takes::All);
 
     engine.reconcile().await;
@@ -780,7 +787,7 @@ async fn a_sweep_of_an_unwatched_root_reports_a_known_file_that_is_gone() {
     let root = dunce::canonicalize(dir.path()).unwrap();
     let (mut engine, fleet) = driven_engine(&root);
     engine.setup.source = Arc::new(|_| None);
-    engine.watching = Watching::Stopped;
+    engine.watching = Watching::stopped();
     let (_, mut received) = registered(&fleet, &root, Takes::All);
     engine.known.insert(root.join("gone"), SystemTime::now());
 
@@ -1750,6 +1757,7 @@ fn roots_inside_roots_are_watched_once() {
 
 mod acceptance;
 mod acceptance_pending;
+mod backstop;
 #[cfg(target_os = "linux")]
 #[path = "linux_tests.rs"]
 mod linux_tests;

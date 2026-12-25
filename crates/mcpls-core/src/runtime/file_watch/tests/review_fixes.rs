@@ -293,7 +293,7 @@ fn unaccounted_since(engine: &mut Engine, root: &Path, dir: &Path) -> SystemTime
     let partial = engine.watching.partial_mut().expect("watching");
     match &partial.unreadable[root] {
         RootGaps::Recorded(known) => known[dir],
-        RootGaps::Overflowed => panic!("overflowed"),
+        RootGaps::Overflowed(_) => panic!("overflowed"),
     }
 }
 

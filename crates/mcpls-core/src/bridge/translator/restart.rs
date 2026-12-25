@@ -264,9 +264,11 @@ impl RestartFailure {
             | Error::ListenStreamsExhausted { .. }
             | Error::ListenFilterTooLarge { .. }
             | Error::FileSizeLimitExceeded { .. }
+            | Error::NotUtf8 { .. }
             | Error::NotARegularFile(_)
             | Error::AllServersFailedToInit { .. }
             | Error::CapabilityNotSupported { .. }
+            | Error::RenameNotCovered { .. }
             | Error::WorkspaceIndexing { .. } => Self::InitializeFailed { message },
         }
     }
@@ -648,21 +650,7 @@ impl Translator {
         let named = matches!(target, RestartTarget::Servers(_));
         let ids = match target {
             RestartTarget::All => known,
-            RestartTarget::Servers(requested) => {
-                let unknown: Vec<ServerId> = requested
-                    .as_slice()
-                    .iter()
-                    .filter(|id| !known.contains(id))
-                    .cloned()
-                    .collect();
-                if !unknown.is_empty() {
-                    return Err(Error::UnknownServers {
-                        unknown,
-                        configured: known,
-                    });
-                }
-                requested.0
-            }
+            RestartTarget::Servers(requested) => self.resolve_restart_ids(requested, known)?,
         };
 
         // Snapshotted for every id up front: ids queued behind the
@@ -687,6 +675,40 @@ impl Translator {
             .await;
         servers.sort_by(|a, b| a.server_id.as_str().cmp(b.server_id.as_str()));
         Ok(RestartServerResult { servers })
+    }
+
+    /// The servers `requested` names, each once: an entry id stands for every
+    /// server the entry runs.
+    fn resolve_restart_ids(
+        &self,
+        requested: ServerIds,
+        known: Vec<ServerId>,
+    ) -> Result<Vec<ServerId>> {
+        let mut ids = Vec::new();
+        let mut unknown = Vec::new();
+        for id in requested.0 {
+            let named = if known.contains(&id) {
+                std::slice::from_ref(&id)
+            } else if let Some(instances) = self.entry_servers.aliases.get(&id) {
+                instances.as_slice()
+            } else {
+                unknown.push(id);
+                continue;
+            };
+            for server in named {
+                if !ids.contains(server) {
+                    ids.push(server.clone());
+                }
+            }
+        }
+        if unknown.is_empty() {
+            Ok(ids)
+        } else {
+            Err(Error::UnknownServers {
+                unknown,
+                configured: known,
+            })
+        }
     }
 
     /// A restart of a server that is not running: naming it starts it,
@@ -1197,7 +1219,11 @@ mod tests {
             .clone();
         let command = init.server_config().command.server_command().clone();
         let mut init = init.with_trust(crate::lsp::SpawnTrust::Untrusted(
-            crate::lsp::vetting::UntrustedVetting::new(boundary, command),
+            crate::lsp::vetting::UntrustedVetting::new(
+                boundary,
+                command,
+                ServerId::from_static("rust"),
+            ),
         ));
         let config = init.server_config_mut();
         config.args = crate::config::ServerArgs::new(
