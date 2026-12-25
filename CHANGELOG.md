@@ -7,87 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-25
+
 ### Security
 
-- A phpactor entry starts one server per matching workspace root (up to 8) and runs the PHP code of each, where v0.11.0 sent no `rootUri` and phpactor did not start; `root_uri = "workspace"` keeps one server on the first root (#1144, #1156).
-- Require `serde_json` 1.0.157 or later to address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659. Refresh both lockfiles to replace the yanked Serde 1.0.229 packages with 1.0.230.
+- Servers now receive `rootUri`, so jdtls, elixir-ls, OmniSharp and phpactor load the workspace and may run its code, phpactor in up to 8 matching roots; untrusted workspaces send none (#1132, #1156).
+- Require `serde_json` 1.0.157 or later (RUSTSEC-2026-0649, -0650, -0659) and ban `ring` in `cargo-deny` (#1095, #1179).
 
 ### Added
 
-- `root_uri = "per_root"` runs one server per matching workspace root, at most 8, and is the default for phpactor entries (#1144, #1156).
-- `--allow-root-uri <id>` sends `rootUri` to an allowed server in an untrusted workspace; a TypeScript server needs a tsserver outside the workspace (#1145, #1156).
-- An auto-selected pyright entry, the default for Python, runs `ty server` when pyright is not installed and `ty` is on `PATH`, and `ty.toml` marks a Python project; untrusted mode sets `TY_UV=off` (#1077, #1156).
-- `get_workspace_diagnostics` reports per-file diagnostic counts for the whole workspace (#981, #1156).
+- `get_workspace_diagnostics` reports per-file diagnostic counts for the workspace and marks outdated entries `stale` (#981, #1156, #1179).
 - `get_file_rename_edits` returns the server's edits for a file rename (#982, #1156).
-- An ignored test against the real typescript-language-server, run by the CI e2e job, checks that `workspaceFolders` alone do not run the workspace tsserver (#1139, #1147).
-- `[[lsp_servers]]` key `root_uri` (`"workspace"` or `"none"`); TypeScript and JavaScript entries default to `"none"` (#1132, #1147).
-- `get_completions` items carry `insert_text` and `additional_edits`, the result lists `unresolved_items`, and the first five items without documentation are resolved for `detail`, `documentation` and additional edits (#1006, #989, #1075).
-- `get_completions` items carry an optional `replace_range`, so a dot completion from typescript-language-server no longer inserts a second dot (#1091, #1095).
-- Linux file-watch scenarios (event kinds, deep chains, unreadable subtrees, stop and re-register during a sweep) run in the unit tests (#1094, #1095).
+- `[[lsp_servers]]` key `root_uri`: `"workspace"`, `"none"` or `"per_root"` (one server per matching root, at most 8, default for phpactor) (#1132, #1147, #1156).
+- `--allow-root-uri <id>` sends `rootUri` to an allowed server in an untrusted workspace (#1145, #1156).
+- The default Python entry runs `ty server` when pyright is missing and `ty` is on `PATH` (#1077, #1156).
+- `get_completions` items carry `insert_text`, `additional_edits` and `replace_range`, and the first items without documentation are resolved (#1006, #989, #1091, #1075, #1095).
 
 ### Changed
 
-- **Breaking:** `FileDiagnosticCounts` gains `stale`, `ToolKind::ALL` is an array, `ToolKind::as_str` takes `self`, and `Translator::handle_server_messages` no longer returns a `Result` (#1162, #1159, #1160, #1179).
+- **Breaking:** `initialize` sends `rootUri` to every server except TypeScript and JavaScript entries, which opt in with `root_uri = "workspace"` (#1132, #1140, #1147).
 - **Breaking:** hover and go-to tools wait for a loading server and can fail with `-32050` (#1151, #1179).
-- **Breaking:** `rename_symbol`, `get_code_actions` and `get_file_rename_edits` can fail with the retryable `-32056` when a changed open document cannot be resynced (#1161, #1179).
-- The Docker image builds and runs on Debian trixie (#1165, #1179).
-- CI runs a TypeScript 7 native server and typescript-language-server 6, and the release and book tools are updated (#1164, #1166, #1179).
-- Internal cleanups: typed planning and registration states, shared definitions, and `tokio-util` `AbortOnDrop` (#1158, #1159, #1160, #1167, #1179).
-- **Breaking:** `RootUri` gains the variant `PerRoot`, the new default for phpactor entries (#1144, #1156).
-- **Breaking:** `ServerAllowlist::as_slice` is replaced by `ServerAllowlist::ids`, an iterator (#1145, #1156).
-- **Breaking:** `InitFailureHint` is no longer `Copy`, and `RootUriWithheldUntrusted` names the server entry (#1145, #1156).
-- CI lints Linux, macOS and Windows targets, checks private intra-doc links, and tests the latest typescript-language-server weekly; a flaky log-capture test is fixed (#1096, #1097, #1099, #1146, #1156).
-- **Breaking:** servers get `rootUri` by default, except `typescript`, `javascript`, `typescriptreact` and `javascriptreact` entries (any letter case), which opt in with `root_uri = "workspace"`; set `root_uri = "none"` on a TypeScript server configured under another `language_id` (#1140, #1147).
-- mcpls warns when a server without workspace folder support is given more than one workspace root (#1133, #1147).
-- A failed `initialize` in an untrusted workspace says that `rootUri` was withheld (`InitFailureHint::RootUriWithheldUntrusted`) (#1135, #1147).
-- Servers that take their project from `rootUri` (jdtls, elixir-ls, OmniSharp) load the first workspace root and may run its build files (#1132).
-- **Breaking:** the public `LspServerConfig` gains `root_uri` (#1132).
-- **Breaking:** `Translator::new()` is replaced by `Translator::builder().build()`, which returns `Arc<Translator>`; setters moved to `TranslatorBuilder`, and an unwired on-demand start fails with `OnDemandFailure::NotWired` (#1082, #1095).
-- **Breaking:** the public `Completion` gains `replace_range` (#1091, #1095).
-- **Breaking:** `IndentationRequest.insert_spaces` is replaced by `style: Option<IndentStyle>`; the MCP wire format is unchanged (#1085, #1095).
-- `cargo-deny` bans `ring`, and the lockfiles take the compatible rmcp, jiff and http fixes (#1090, #1076, #1095).
-- A server's watcher registrations compile off the message loop and are answered after their snapshot is installed, and relative bases match in linear time (#1089, #1095).
-- Before a server starts, recently modified files are fingerprinted so its first sweep does not resend unchanged files (#1049, #1095).
-- The file-watch engine keeps stopped, failed and watching as one typed state and builds sweep plans through per-cause constructors (#1079, #1080, #1087, #1095).
-- `IndexingTracker` and `LoadWindow` share one progress token book, config entries are addressed through `EntryIndex`, and deadline arithmetic, drop guards and sample helpers are shared (#1081, #1083, #1084, #1085, #1086, #1095).
-- **Breaking:** `Translator::is_diagnostics_route` is removed; use `Translator::diagnostics_role` (#965, #1075).
-- **Breaking:** the public `Completion` gains `insert_text` and `additional_edits`, and `CompletionsResult` gains `unresolved_items` (#1006, #989, #1075).
-- Completion `detail` is redacted and bounded like documentation and shares the per-call budget (#1022, #1075).
+- **Breaking:** `rename_symbol`, `get_code_actions` and `get_file_rename_edits` can fail with the retryable `-32056` when an open document cannot be resynced (#1161, #1179).
+- **Breaking:** `Translator::new()` and its setters are replaced by `Translator::builder()`, and `is_diagnostics_route` by `diagnostics_role` (#1082, #965, #1075, #1095).
+- **Breaking:** public API fields: `Completion`, `CompletionsResult` and `LspServerConfig` gain fields, and `IndentationRequest.insert_spaces` is replaced by `style` (#1006, #1085, #1091, #1132, #1075, #1095).
+- **Breaking:** public API signatures: `ToolKind::ALL` is an array, `ToolKind::as_str` takes `self`, `handle_server_messages` returns no `Result`, and `ServerAllowlist::as_slice` is replaced by `ids` (#1145, #1159, #1160, #1156, #1179).
+- **Breaking:** public enums: `OnDemandFailure` gains `NotWired`, `InitFailureHint` is no longer `Copy`, and new variants shift the numeric values of `McpTool`, `BackgroundTask` and `UntrustedRefusal` (#1082, #1145, #1095, #1156).
+- Completion `detail` is redacted and bounded like documentation (#1022, #1075).
 - Tool descriptions, error hints, the skill and the default instructions name only exposed tools, under the configured prefix (#1036, #1075).
-- Servers that register together share one walk of a root, and each hears of changes since its own registration (#1053, #1075).
-- A very large appearing directory is reported once, and all its subdirectories are watched before listing (#1054, #1075).
-- The `ServerStatus` schema description no longer suggests `restart_server` for an unavailable route (#1075).
+- mcpls warns when a server without workspace folder support is given several workspace roots (#1133, #1147).
+- File watching does less repeated work and keeps watcher registration off the message loop (#1049, #1053, #1054, #1089, #1075, #1095).
+- The Docker image builds and runs on Debian trixie (#1165, #1179).
+- Dependencies: `rmcp` 3.15 (#1095, #1179).
 
 ### Fixed
 
-- `get_references` without the declaration keeps imports, re-exports and implementations on TypeScript 7.1 (#1163, #1179).
-- Open documents edited on disk are resynced before requests that depend on them, so renames and references no longer use old content (#1161, #1179).
-- `get_workspace_diagnostics` resyncs changed documents and marks outdated entries `stale` (#1162, #1179).
-- `workspace_symbol_search` waits for a just-started server to enumerate its project (#1169, #1179).
-- Hover and go-to right after startup no longer return a premature answer (#1151, #1179).
-- The first request after `restart_server` no longer waits about 30 s (#1152, #1179).
-- A failed file sweep is queued again (#1157, #1179).
-- Files that are not valid UTF-8 fail with an invalid-params error naming the limitation instead of an internal I/O error (#985, #1156).
-- On macOS a fully watched root is swept every 5 minutes, so a change that FSEvents loses silently still reaches language servers (#1143, #1156).
-- File watching keeps unreadable directories across a stop, so changes made in them are reported once readable (#1098, #1156).
-- Process-level file watching and on-demand start tests run on Windows (#1069, #1156).
-- tsserver pin warnings rule out a workspace tsserver only for a server installed outside the workspace that gets no `rootUri`, and name `root_uri = "none"` when it gets one (#1137, #1147).
-- File watching tests run first and alone under nextest and wait longer for late OS events, and the spec states that the ordering covers only delivered events (#1141, #1134, #1147).
-- `initialize` sends the first workspace root as `rootUri`, so servers without workspace folder support, such as phpactor, start; untrusted workspaces send none (#1132).
-- On Linux, file watching stops its enumeration on request, retries and reports directories it could not watch, no longer loses files in a quickly created deep chain, and no longer counts an unreadable subtree as a complete sweep (#1078, #1092, #1093, #1088, #1095).
-- Stopping watchers keeps queued recovery sweeps, and a deletion made while a server's first sweep was stopped is told to it after it registers again (#1073, #1074, #1095).
-- A `[workspace]` table without `language_extensions` keeps the 30 built-in mappings (#1067, #1075).
-- Push diagnostics published under a percent-encoded or differently cased spelling of a file are returned through its canonical path (#1072, #1075).
-- An atomic save of a never-reported file is delivered as changed to watchers without the create kind (#1058, #1075).
-- A server that registers again hears of deletions made while it had no watchers and another server watched (#1056, #1075).
-- On Linux, a server that registers again no longer receives the whole session's modifications, and a stopped first sweep is run again or owed to the next one (#1055, #1075).
-- `get_references` without the declaration no longer waits for the definition after a references error, and waits for it at most as long as the references took (#1052, #1075).
-- Requests that mcpls sends with a progress token no longer extend the load window or reach the diagnostics pump (#1023, #1075).
-- Resource subscriptions on a share addressed as `localhost` receive `resources/updated` (#1047, #1075).
-- HTTP `skills/get` URI bounding leaves bodies that rmcp rejects unchanged (#1050, #1075).
-- Diagnostics with tags, rule links or related information keep the cheap cache size estimate (#1031, #1075).
-- Internal: respawn and restart use tokio time, hierarchy items share one conversion, and file-watching and lifecycle tests poll to a deadline (#966, #963, #1032, #1068, #1059, #1030, #1075).
-- `mcpls-core` passes clippy 1.101, which rejected two existing expressions (#1138, #1142).
+- Open documents edited on disk are resynced before dependent requests, so renames and references no longer use old content (#1161, #1179).
+- Requests right after server startup or `restart_server` no longer answer prematurely or stall for about 30 s (#1151, #1152, #1169, #1179).
+- `get_references` without the declaration keeps imports, re-exports and implementations on TypeScript 7.1, and no longer outlives a failed references request (#1163, #1052, #1075, #1179).
+- File watching no longer loses changes on Linux, on macOS, across watcher stops and re-registration, or after a failed sweep (#1055, #1056, #1058, #1073, #1074, #1078, #1088, #1092, #1093, #1098, #1143, #1157, #1075, #1095, #1156, #1179).
+- Files that are not valid UTF-8 fail with an error naming the limitation (#985, #1156).
+- Diagnostics published under another spelling of a file path are returned, and large diagnostics keep a cheap size estimate (#1031, #1072, #1075).
+- A `[workspace]` table without `language_extensions` keeps the built-in mappings (#1067, #1075).
+- HTTP transport: `localhost` share URIs receive resource updates, and rejected `skills/get` bodies are left unchanged (#1047, #1050, #1075).
+- mcpls progress tokens no longer extend the load window or reach the diagnostics pump (#1023, #1075).
 
 ## [0.11.0] - 2026-11-30
 
@@ -1120,7 +1082,8 @@ Add to `~/.claude/mcp.json`:
 - Workspace auto-discovery
 - LSP server auto-detection and installation
 
-[Unreleased]: https://github.com/bug-ops/mcpls/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/bug-ops/mcpls/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/bug-ops/mcpls/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/bug-ops/mcpls/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/bug-ops/mcpls/compare/v0.9.1...v0.10.0
 [0.9.1]: https://github.com/bug-ops/mcpls/compare/v0.9.0...v0.9.1

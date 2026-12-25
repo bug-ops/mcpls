@@ -72,7 +72,8 @@ the project already accepts a flag as a valid way to disclose the state without 
 | Largely file-local | `get_document_highlights` | No recorded decision | no (see section 11) |
 
 `workspace_symbol_search` and `get_diagnostics` bypass the gate chokepoint by design; the latter
-already has the flag.
+already has the flag. Since #1169 `workspace_symbol_search` also waits, before asking, for the server to
+enumerate its project ([[bridge/006-lsp-indexing-readiness-gate/spec|bridge/006]] FR-025).
 
 ### Goal
 

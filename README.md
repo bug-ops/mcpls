@@ -22,7 +22,7 @@ The full documentation is the mcpls book: **<https://bug-ops.github.io/mcpls/>**
 
 | Topic | Chapter |
 |-------|---------|
-| Upgrade from 0.10 | [Upgrading to 0.11](https://bug-ops.github.io/mcpls/reference/upgrading.html) |
+| Upgrade from 0.10 or 0.11 | [Upgrading to 0.12](https://bug-ops.github.io/mcpls/reference/upgrading.html) |
 | Install and first run | [Installation](https://bug-ops.github.io/mcpls/getting-started/installation.html) |
 | Connect Claude Code or another client | [Connect an AI Client](https://bug-ops.github.io/mcpls/getting-started/connect-client.html) |
 | Configure language servers | [Configuration](https://bug-ops.github.io/mcpls/guide/configuration.html) |
@@ -86,13 +86,14 @@ Rust projects need no configuration. Other languages and clients are covered in 
 
 - **Type information and documentation** at any position
 - **Cross-references, definitions, implementations** across the whole workspace
-- **Real diagnostics** from the compiler, not guesses
-- **Rename and code-action edits** returned for the client to apply
+- **Real diagnostics** from the compiler, not guesses, per file or counted across the workspace
+- **Rename, file-rename and code-action edits** returned for the client to apply
 - **Opt-in context on locations**: the enclosing symbol or its bounded source text (`context: "symbol_source"`) next to each reference, definition or implementation
 - **Call and type hierarchies**, formatting, inlay hints, selection and folding ranges
 - **Workspace symbol search across every language server** of a polyglot project, with each symbol tagged by its server
 - **Address code by symbol name** as well as by position, and restart language servers on demand
 - **Several language servers at once**, started concurrently and stopped with mcpls, with graceful degradation when one fails
+- **Multi-root workspaces**: run one server per root for servers that analyze a single project, such as phpactor
 - **Light on polyglot repositories**: optionally start a server on its first request and stop it when idle
 - **Keeps up with changes on disk**: reports them to the language servers that ask for it (trusted workspaces)
 - **stdio by default**, optional HTTP transport with Host and Origin allowlists and resource subscriptions

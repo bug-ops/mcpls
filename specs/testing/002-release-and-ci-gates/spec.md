@@ -19,7 +19,7 @@ related:
 > [!info] Metadata
 > **Type**: enhancement (retroactive)
 > **Priority**: P3
-> **Issues**: #905, #904 (shipped in #908, #923, #920); #1014; #1041, #1044, #1040; #1097, #1099, #1146
+> **Issues**: #905, #904 (shipped in #908, #923, #920); #1014; #1041, #1044, #1040; #1097, #1099, #1146; #1090, #1139, #1163, #1164
 
 > [!warning] Verified only by a release
 > The release workflow runs on a tag, so FR-003 (toolchain selection), FR-010 and FR-012 have not run on
@@ -60,8 +60,10 @@ a checked and attested container image.
 | FR-011 | THE Dockerfile base images SHALL be pinned by multi-platform digest and updated by Dependabot, with a 7-day cooldown | must |
 | FR-012 | AFTER the image is published THE release workflow SHALL append a Docker section (digest pull and attestation verify commands) to the release notes, once, after the other notes, and even if crates.io publishing failed | should |
 | FR-013 | CI SHALL run clippy with warnings denied for `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, so platform-specific code is linted (#1097) | must |
-| FR-014 | A weekly and manually dispatchable job (not a required check) SHALL install the latest `typescript-language-server` with `typescript@6` and run the `typescript_workspace_folders` test, so an upstream release that takes tsserver from `workspaceFolders` is noticed (#1146) | must |
+| FR-014 | A weekly and manually dispatchable job (not a required check) SHALL install the latest `typescript-language-server` with `typescript@6` and run the `typescript_workspace_folders` test, so an upstream release that takes tsserver from `workspaceFolders` is noticed (#1146). It SHALL then install the latest `typescript` and run the `typescript_native_e2e` tests, so a change in what the native `tsc` reports is noticed (#1163) | must |
 | FR-015 | CI SHALL build the workspace documentation with private items and warnings denied, in addition to the public builds, so a broken link on a private item fails (#1099) | must |
+| FR-016 | THE e2e CI job SHALL run the ignored tests against a real, version-pinned `typescript-language-server` with TypeScript 6, then replace TypeScript with a pinned 7.x release and run the `typescript_native_e2e` tests against the native `tsc` (#1139, #1164) | must |
+| FR-017 | `cargo-deny` SHALL ban the `ring` crate, which has no post-quantum key exchange, and CI SHALL run it for the workspace and the fuzz crate (#1090) | must |
 
 ## 3. Non-Functional Requirements
 

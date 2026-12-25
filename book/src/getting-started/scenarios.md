@@ -30,11 +30,17 @@ Add "and tell me which function each usage is inside" and the assistant passes `
 
 mcpls returns the edits; it does not write them. The assistant applies them with its own file tools, after you approve. If the result contains a `dropped` field, some edits were withheld (for example files outside the workspace) and the rename is incomplete, so the assistant should say so before applying anything.
 
+## Move a file
+
+> Move `src/utils.ts` to `src/helpers/utils.ts` and keep the imports working.
+
+`get_file_rename_edits` returns the edits the language server wants, such as updated imports. The assistant applies them and then moves the file. Not every server supports this.
+
 ## Fix compiler errors
 
-> Fix the errors in `src/lib.rs`.
+> Which files have errors? Fix the ones in `src/lib.rs`.
 
-`get_diagnostics` provides the exact messages and ranges. `get_code_actions` can add the quick fixes the language server offers, such as adding a missing import.
+`get_workspace_diagnostics` counts the published diagnostics per file, and `get_diagnostics` provides the exact messages and ranges for one file. `get_code_actions` can add the quick fixes the language server offers, such as adding a missing import.
 
 ## Navigate to the right implementation
 

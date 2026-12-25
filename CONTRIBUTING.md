@@ -29,12 +29,12 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 
 3. Run tests:
    ```bash
-   cargo nextest run
+   cargo nextest run --workspace --all-features
    ```
 
 4. Run clippy:
    ```bash
-   cargo clippy --all-targets --all-features -- -D warnings
+   cargo clippy --all-targets --all-features --workspace -- -D warnings
    ```
 
 ### Warnings Fail the Build
@@ -91,11 +91,52 @@ docs(readme): add pyright configuration example
 
 1. Create a feature branch from `main`
 2. Make your changes with clear, focused commits
-3. Ensure all tests pass: `cargo nextest run`
-4. Ensure clippy is happy: `cargo clippy --all-targets --all-features -- -D warnings`
-5. Ensure code is formatted: `cargo +nightly fmt --check`
-6. Update documentation if needed
-7. Submit a pull request
+3. Run the [local checks](#local-checks)
+4. Update documentation if needed
+5. Submit a pull request
+
+### Local Checks
+
+These commands mirror CI:
+
+```bash
+cargo +nightly fmt --all -- --check
+cargo clippy --all-targets --all-features --workspace -- -D warnings
+python3 scripts/check-tracing-messages.py
+scripts/test-check-tracing-messages.sh
+cargo nextest run --workspace --all-features --lib --bins
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo check -p mcpls --locked
+cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
+```
+
+`fuzz/` has its own lockfile. When you change the dependencies of `mcpls-core`, refresh it with `cargo check --manifest-path fuzz/Cargo.toml --all-targets`.
+
+CI also does the following, so avoid platform-specific assumptions:
+
+- runs Clippy for Linux, macOS and Windows targets (add `--target <triple>` to check one locally);
+- runs the tests on all three systems and checks the build with Rust 1.100;
+- builds the documentation with private items (`cargo doc --no-deps --workspace --all-features --document-private-items`) and runs `cargo test --doc --workspace --all-features`.
+
+### End-to-End Tests
+
+Tests that need real language servers are ignored by default. CI installs rust-analyzer, Node.js 24, `typescript-language-server@6.1.0` and `typescript@6.0.3`, then runs:
+
+```bash
+rustup component add rust-analyzer rust-src
+npm install --global --ignore-scripts typescript-language-server@6.1.0 typescript@6.0.3
+cargo build -p mcpls
+cargo nextest run --workspace --all-features --run-ignored ignored-only -E 'kind(test) and not binary(typescript_native_e2e)'
+```
+
+The native TypeScript server tests replace the global TypeScript 6 with TypeScript 7:
+
+```bash
+npm install --global --ignore-scripts typescript@7.1.2
+cargo nextest run --workspace --all-features --run-ignored ignored-only -E 'binary(typescript_native_e2e)'
+```
+
+A weekly job repeats the TypeScript checks against the latest releases.
 
 ### PR Checklist
 
@@ -115,12 +156,16 @@ mcpls/
 │   │   │   ├── lsp/    # LSP client implementation
 │   │   │   ├── mcp/    # MCP tool definitions
 │   │   │   ├── bridge/ # Translation layer
-│   │   │   └── config/ # Configuration types
+│   │   │   ├── config/ # Configuration types
+│   │   │   ├── runtime/ # Startup, shutdown, file watching
+│   │   │   └── transport/ # stdio and HTTP
 │   │   └── tests/
 │   └── mcpls-cli/      # CLI application
 ├── book/               # User documentation (mdBook)
 ├── specs/              # Specifications
-└── tests/fixtures/
+├── skills/             # Agent Skill for operating mcpls
+├── fuzz/               # Fuzz targets (separate lockfile)
+└── scripts/            # Install and CI scripts
 ```
 
 ## Coding Guidelines
@@ -153,11 +198,11 @@ mcpls/
 
 ## Architecture Decisions
 
-Major architectural decisions are documented in `docs/adr/`. When proposing significant changes:
+Specifications and design decisions live in [`specs/`](specs/), grouped by functional block and indexed in [`specs/MOC-specs.md`](specs/MOC-specs.md). When proposing significant changes:
 
-1. Create a new ADR document
+1. Add or update the spec for the affected block
 2. Describe the context, decision, and consequences
-3. Reference the ADR in your PR
+3. Reference the spec in your PR
 
 ## Releasing
 
