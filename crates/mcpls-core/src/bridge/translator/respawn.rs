@@ -270,6 +270,7 @@ impl Translator {
             RespawnConfig::Unvetted(config),
             BackoffPolicy::Honor,
             NotificationRouting::Discard,
+            SyncHistoryReset::Forget,
         )
         .await
     }
@@ -316,6 +317,7 @@ impl Translator {
         config: RespawnConfig,
         backoff: BackoffPolicy,
         routing: NotificationRouting<'_>,
+        sync_history: SyncHistoryReset,
     ) -> Result<()> {
         if backoff == BackoffPolicy::Honor
             && let Some(remaining) = self.respawn_backoff_remaining(id)
@@ -352,8 +354,15 @@ impl Translator {
             Some(cache) => Some(cache.lock().await),
             None => None,
         };
-        let (old_client, cleared) =
-            self.commit_respawn(attempt, new_server, receivers, routing, &language_id, cache);
+        let (old_client, cleared) = self.commit_respawn(
+            attempt,
+            new_server,
+            receivers,
+            routing,
+            sync_history,
+            &language_id,
+            cache,
+        );
 
         // Must finish once begun, even if the caller goes away: the old
         // waiters need their error and subscribers their invalidation.
@@ -379,12 +388,17 @@ impl Translator {
     /// in. Has no await point, so it cannot be abandoned half-done.
     ///
     /// Returns the replaced client and the diagnostics keys cleared for it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "synchronous commit helper takes each pre-acquired resource explicitly so it has no await point"
+    )]
     fn commit_respawn(
         &self,
         attempt: AttemptGuard<'_>,
         new_server: LspServer,
         mut receivers: NotificationReceivers,
         routing: NotificationRouting<'_>,
+        sync_history: SyncHistoryReset,
         language_id: &LanguageId,
         cache: Option<tokio::sync::MutexGuard<'_, NotificationCache>>,
     ) -> (Option<LspClient>, Vec<DiagnosticsKey>) {
@@ -439,7 +453,9 @@ impl Translator {
             }
         };
         let old_client = self.swap_in(id, new_server, &consumer);
-        self.document_tracker.forget_server(id);
+        if sync_history == SyncHistoryReset::Forget {
+            self.document_tracker.forget_server(id);
+        }
         self.raise_watch_signal();
         (old_client, cleared)
     }
@@ -514,6 +530,17 @@ pub(super) enum RespawnConfig {
     Vetted(VettedInitConfig),
 }
 
+/// Whether [`Translator::respawn_locked`] is replacing a prior server process
+/// whose document sync history must be forgotten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncHistoryReset {
+    /// Initial on-demand start: no prior process existed, so do not mark the
+    /// server as restarted (any earlier idle stop already forgot its history).
+    Keep,
+    /// Respawn or explicit restart: forget the old process's sync history.
+    Forget,
+}
+
 /// Whether [`Translator::respawn_locked`] honours the crash-loop backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackoffPolicy {
@@ -564,6 +591,7 @@ mod tests {
             crate::lsp::fake_lsp_server(),
             receivers,
             NotificationRouting::Discard,
+            SyncHistoryReset::Forget,
             &LanguageId::from_static("python"),
             Some(cache.lock().await),
         );
@@ -1695,6 +1723,7 @@ sleep 1
                     RespawnConfig::Unvetted(config),
                     BackoffPolicy::Bypass,
                     NotificationRouting::Discard,
+                    SyncHistoryReset::Forget,
                 )
                 .await
                 .unwrap();
