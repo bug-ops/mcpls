@@ -20,7 +20,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use super::Translator;
-use super::respawn::{BackoffPolicy, RespawnConfig};
+use super::respawn::{BackoffPolicy, RespawnConfig, SyncHistoryReset};
 use super::servers::{Backend, IdleState, Phase};
 use crate::bridge::indexing::IndexingReset;
 use crate::bridge::{
@@ -960,6 +960,7 @@ impl Translator {
                 RespawnConfig::Vetted(vetted),
                 BackoffPolicy::Bypass,
                 NotificationRouting::Pump(wiring.as_ref()),
+                SyncHistoryReset::Forget,
             )
             .await;
         // Counted from completion too, so a slow restart cannot be chained at once.

@@ -14,7 +14,7 @@ use tokio::time::{Instant, timeout_at};
 use tracing::{debug, error, warn};
 
 use super::Translator;
-use super::respawn::{BackoffPolicy, RespawnConfig};
+use super::respawn::{BackoffPolicy, RespawnConfig, SyncHistoryReset};
 use super::restart::{
     NotificationRouting, PushDelivery, RESTART_EXIT_GRACE, RESTART_HANDSHAKE_BUDGET,
     reset_server_cache,
@@ -253,6 +253,7 @@ impl Translator {
                 RespawnConfig::Unvetted(init),
                 BackoffPolicy::Bypass,
                 NotificationRouting::Pump(wiring),
+                SyncHistoryReset::Keep,
             )
             .await;
         match started {
@@ -903,6 +904,31 @@ done
                 "{outcomes:?}"
             );
             assert_eq!(translator.registered_server_count(), 2);
+            translator.shutdown_servers().await;
+        }
+
+        /// #1172: starting an on-demand server for the first time must not set
+        /// `index_coverage.server_restarted`.
+        #[tokio::test]
+        async fn first_on_demand_start_does_not_report_server_restarted() {
+            let dir = tempfile::tempdir().unwrap();
+            let translator = instances(vec![symbol_server(dir.path(), 1, false)]).await;
+
+            let query = WorkspaceQuery::new("x").unwrap();
+            let result = translator
+                .handle_workspace_symbol(query, None, 10)
+                .await
+                .unwrap();
+
+            assert!(result.symbols.is_empty());
+            let coverage = result
+                .index_coverage
+                .as_ref()
+                .expect("empty workspace symbol search reports index_coverage");
+            assert!(
+                !coverage.server_restarted,
+                "first on-demand start must not report server_restarted: {coverage:?}"
+            );
             translator.shutdown_servers().await;
         }
 
